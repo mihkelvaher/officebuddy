@@ -631,3 +631,151 @@ fn saves_detect_conflicts_and_keep_file_identity() {
     assert!(err.starts_with("CONFLICT:"), "{err}");
     officebuddy_lib::office::write_cells_checked(&e.state, &x, &change(), Some(mtime(&x))).unwrap();
 }
+
+#[test]
+fn transform_each_rewrites_paragraphs_in_one_proposal() {
+    let fake = FakeLlm::start();
+    let env = Env::new(|_| {});
+    env.state.llm.set_server_url(ModelRole::Chat, Some(&fake.url));
+    let conv = store::create_conversation(&env.state.db.lock(), "").unwrap();
+    let path = env.write("draft.md", "Saved version").to_string_lossy().into_owned();
+    let paragraphs = ["First paragraph.", "Täpne sõnastus.", "Two lines\nin this paragraph."];
+    let doc = OpenDoc {
+        path: path.clone(), kind: "markdown".into(), text: paragraphs.join("\n\n"),
+        editable: true, active: true, dirty: true,
+    };
+    let instruction = "Use uppercase.";
+    fake.push(sse_tool_call("rewrite", "transform_each", &json!({
+        "path": path, "unit": "paragraph", "instruction": instruction
+    })));
+    for paragraph in paragraphs {
+        fake.push(sse_text(&[&paragraph.to_uppercase()]));
+    }
+    fake.push(sse_text(&["Ready for review."]));
+
+    let events = send(&env, &conv.id, instruction, vec![doc], vec![]);
+    assert_eq!(types(&events), ["userMessage", "assistantStart", "toolStart", "toolEnd", "proposal", "delta", "titleChanged", "done"]);
+    let events = events.lock().unwrap();
+    assert_eq!(events[3]["call"]["result"], "Rewrote 3 of 3 paragraphs.");
+    assert_eq!(events[5]["text"], "Ready for review.");
+    let proposal = &events[4]["proposal"];
+    assert_eq!(proposal["path"], path);
+    assert_eq!(proposal["kind"], "text");
+    let hunks = proposal["hunks"].as_array().unwrap();
+    assert_eq!(hunks.len(), paragraphs.len());
+    for (hunk, old) in hunks.iter().zip(paragraphs) {
+        assert_eq!(hunk["oldText"], old);
+        assert_eq!(hunk["newText"], old.to_uppercase());
+        assert_eq!(hunk["status"], "pending");
+    }
+    assert_eq!(std::fs::read_to_string(path).unwrap(), "Saved version");
+    let requests = fake.chat_requests();
+    assert_eq!(requests.len(), paragraphs.len() + 2);
+    assert!(requests[0]["tools"].as_array().unwrap().iter().any(|t| t["function"]["name"] == "transform_each"));
+    for (req, old) in requests[1..].iter().zip(paragraphs) {
+        assert!(req.get("tools").is_none());
+        assert!((req["temperature"].as_f64().unwrap() - 0.2).abs() < 0.00001);
+        assert_eq!(req["messages"], json!([
+            {"role":"system","content":"Rewrite the given text according to the instruction. Reply with only the rewritten text, nothing else."},
+            {"role":"user","content":format!("Instruction: {instruction}\n\nText:\n{old}")}
+        ]));
+    }
+}
+
+#[test]
+fn transform_each_updates_only_the_selected_cells_in_the_working_copy() {
+    let fake = FakeLlm::start();
+    let env = Env::new(|_| {});
+    env.state.llm.set_server_url(ModelRole::Chat, Some(&fake.url));
+    let conv = store::create_conversation(&env.state.db.lock(), "").unwrap();
+    let doc = OpenDoc {
+        path: "budget.xlsx".into(), kind: "spreadsheet".into(),
+        text: "## Sheet: Budget\n\tA\tB\n1\tName\tNote\n2\tfirst\tsame\n4\tsecond\tsame\n7\tthird\tKEEP".into(),
+        editable: true, active: true, dirty: true,
+    };
+    fake.push(sse_tool_call("rewrite", "transform_each", &json!({
+        "path": doc.path, "unit": "column", "column": "B", "instruction": "Use uppercase."
+    })));
+    for answer in ["```text\nSAME\n```", "\"SAME\"", " KEEP "] {
+        fake.push(sse_text(&[answer]));
+    }
+    fake.push(sse_tool_call("read", "read_file", &json!({"path": doc.path})));
+    fake.push(sse_text(&["Ready."]));
+
+    let events = send(&env, &conv.id, "Use uppercase in column B.", vec![doc], vec![]);
+    let events = events.lock().unwrap();
+    let proposals: Vec<_> = events.iter().filter_map(|e| e.get("proposal")).collect();
+    assert_eq!(proposals.len(), 1);
+    let p = proposals[0];
+    assert_eq!(p["kind"], "cells");
+    assert_eq!(p["summary"], "Rewrote 2 of 3 cells.");
+    let hunks = p["hunks"].as_array().unwrap();
+    assert_eq!(hunks.len(), 2);
+    for (h, cell) in hunks.iter().zip(["B2", "B4"]) {
+        assert_eq!(h["cell"], json!({"sheet":"Budget","cell":cell,"value":"SAME"}));
+    }
+    let read = events.iter().find(|e| e["type"] == "toolEnd" && e["call"]["name"] == "read_file").unwrap();
+    let view = read["call"]["result"].as_str().unwrap();
+    assert!(view.contains("1\tName\tNote") && view.contains("2\tfirst\tSAME") && view.contains("4\tsecond\tSAME") && view.contains("7\tthird\tKEEP"), "{view}");
+}
+
+#[test]
+fn transform_each_cancel_discards_finished_units() {
+    let fake = FakeLlm::start();
+    let env = Env::new(|_| {});
+    env.state.llm.set_server_url(ModelRole::Chat, Some(&fake.url));
+    let conv = store::create_conversation(&env.state.db.lock(), "").unwrap();
+    let doc = OpenDoc {
+        path: "draft.txt".into(), kind: "text".into(), text: "First\nSecond\nThird".into(),
+        editable: true, active: true, dirty: true,
+    };
+    fake.push(sse_tool_call("rewrite", "transform_each", &json!({
+        "path": doc.path, "unit": "line", "instruction": "Use uppercase."
+    })));
+    fake.push(sse_text(&["FIRST"]));
+    let mut slow = sse_text(&["SEC"]);
+    slow.insert(1, json!({"_sleep_ms": 5000}));
+    fake.push(slow);
+
+    let (ch, events) = channel();
+    let handle = chat::start_message(env.state.clone(), conv.id.clone(), "Use uppercase.".into(), vec![], vec![doc], ch).unwrap();
+    env.wait_for(10, "the second rewrite to start", |_| fake.chat_requests().len() >= 3);
+    env.state.chat.cancel(&conv.id);
+    tauri::async_runtime::block_on(handle).unwrap();
+    assert_eq!(fake.chat_requests().len(), 3);
+    assert_eq!(types(&events), ["userMessage", "assistantStart", "toolStart", "toolEnd", "titleChanged", "done"]);
+    assert_eq!(events.lock().unwrap()[3]["call"]["result"], "Cancelled by the user.");
+    let messages = store::get_messages(&env.state.db.lock(), &conv.id).unwrap();
+    assert!(messages.last().unwrap().proposals.is_none());
+}
+
+#[test]
+fn transform_each_skips_ambiguous_lines_and_reports_the_limit() {
+    let fake = FakeLlm::start();
+    let env = Env::new(|_| {});
+    env.state.llm.set_server_url(ModelRole::Chat, Some(&fake.url));
+    let conv = store::create_conversation(&env.state.db.lock(), "").unwrap();
+    let doc = OpenDoc {
+        path: "notes.txt".into(), kind: "text".into(), text: "repeat\n  unique  \nrepeat".into(),
+        editable: true, active: true, dirty: true,
+    };
+    fake.push(sse_tool_call("rewrite", "transform_each", &json!({
+        "path": doc.path, "unit": "line", "instruction": "Use uppercase.", "max_units": 2
+    })));
+    fake.push(sse_text(&["REPEAT"]));
+    fake.push(sse_text(&["UNIQUE"]));
+    fake.push(sse_tool_call("read", "read_file", &json!({"path": doc.path})));
+    fake.push(sse_text(&["Ready."]));
+
+    let events = send(&env, &conv.id, "Use uppercase.", vec![doc], vec![]);
+    let events = events.lock().unwrap();
+    let proposal = &events.iter().find(|e| e["type"] == "proposal").unwrap()["proposal"];
+    let summary = proposal["summary"].as_str().unwrap();
+    assert!(summary.contains("Rewrote 1 of 2 lines.") && summary.contains("Skipped 1") && summary.contains("limit"), "{summary}");
+    let hunks = proposal["hunks"].as_array().unwrap();
+    assert_eq!(hunks.len(), 1);
+    assert_eq!(hunks[0]["oldText"], "  unique  ");
+    assert_eq!(hunks[0]["newText"], "  UNIQUE  ");
+    let read = events.iter().find(|e| e["type"] == "toolEnd" && e["call"]["name"] == "read_file").unwrap();
+    assert!(read["call"]["result"].as_str().unwrap().contains("1| repeat\n2|   UNIQUE  \n3| repeat"));
+}

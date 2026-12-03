@@ -7,6 +7,7 @@ pub mod history;
 pub mod prompt;
 pub mod store;
 pub mod tools;
+mod transform;
 pub mod types;
 
 use crate::error::{msg, CmdResult};

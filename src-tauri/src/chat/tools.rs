@@ -1,5 +1,5 @@
 //! Tools exposed to the model (no shell). Read tools: search_files, read_file, list_folder.
-//! Write tools produce proposals only: edit_file, replace_in_files, set_cells.
+//! Write tools produce proposals only: edit_file, replace_in_files, set_cells, transform_each.
 //! remember / define_term suggest memory entries (UI asks the user).
 
 use super::edit::{self, ReplaceOpts};
@@ -10,6 +10,7 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use tokio_util::sync::CancellationToken;
 
 pub const RESULT_CAP: usize = 4000;
 const READ_LINES: usize = 200;
@@ -41,6 +42,12 @@ pub fn tool_schemas(docs: &[OpenDoc]) -> Vec<Value> {
           json!({"path":{"type":"string"},"sheet":{"type":"string"},"cells":{"type":"array","items":{"type":"object","properties":{
               "cell":{"type":"string","description":"Like B3"},"value":{"type":["string","number","boolean","null"]}},"required":["cell","value"]}}}),
           &["path","sheet","cells"]));
+    }
+    if docs.iter().any(|d| d.text_editable() || d.cells_editable()) {
+        t.push(f("transform_each", "Apply one instruction to every paragraph, line, or cell in a column of an open file, e.g. translate, shorten, or fix tone. The user reviews all changes.",
+          json!({"path":{"type":"string"},"instruction":{"type":"string"},"unit":{"type":"string","enum":["paragraph","line","column"]},
+                 "column":{"type":"string","description":"Column letter, e.g. C"},"sheet":{"type":"string"},"max_units":{"type":"integer","minimum":1,"maximum":60}}),
+          &["path","instruction","unit"]));
     }
     t.push(f("remember", "Suggest saving a lasting fact about the user or their work. The user decides.",
         json!({"text":{"type":"string"}}), &["text"]));
@@ -345,7 +352,7 @@ impl ToolCtx {
         self.new_proposals.push(prop);
     }
 
-    pub async fn execute(&mut self, name: &str, args: &Value) -> ToolOutput {
+    pub async fn execute(&mut self, name: &str, args: &Value, cancel: &CancellationToken) -> ToolOutput {
         let r = match name {
             "search_files" => self.search_files(args).await,
             "read_file" => self.read_file(args).await,
@@ -372,6 +379,12 @@ impl ToolCtx {
                     Err(e) => Err(format!("replace_in_files failed: {e}")),
                 }
             }
+            "transform_each" => super::transform::run(&self.state, &mut self.docs, args, cancel).await.map(|(proposal, summary)| {
+                if let Some(p) = proposal {
+                    self.propose(p);
+                }
+                summary
+            }),
             "set_cells" => do_set_cells(&self.docs, args).map(|(p, msg)| {
                 self.propose(p);
                 msg
@@ -645,6 +658,15 @@ mod tests {
 
     fn doc(path: &str, kind: &str, text: &str, editable: bool) -> OpenDoc {
         OpenDoc { path: path.into(), kind: kind.into(), text: text.into(), editable, active: false, dirty: false }
+    }
+
+    #[test]
+    fn transform_each_requires_an_open_editable_document() {
+        let offered = |docs: &[OpenDoc]| tool_schemas(docs).iter().any(|t| t["function"]["name"] == "transform_each");
+        assert!(!offered(&[]));
+        assert!(!offered(&[doc("a.md", "markdown", "", false), doc("a.pdf", "pdf", "", true)]));
+        assert!(offered(&[doc("a.docx", "docx", "", true)]));
+        assert!(offered(&[doc("a.xlsx", "spreadsheet", "", true)]));
     }
 
     #[test]

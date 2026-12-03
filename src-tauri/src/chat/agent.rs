@@ -284,7 +284,7 @@ pub async fn run(state: Arc<AppState>, input: RunInput, channel: Channel<ChatEve
                         if *n > 2 {
                             tools::ToolOutput { text: "You already made this exact call twice. Use the earlier result, try something different, or answer the user.".into(), is_error: true }
                         } else {
-                            ctx.execute(&name, &a).await
+                            ctx.execute(&name, &a, &cancel).await
                         }
                     }
                 }
