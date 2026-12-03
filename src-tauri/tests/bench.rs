@@ -52,8 +52,8 @@ fn bench_index_and_search() {
             last = n;
             stable_since = Instant::now();
             done_at = Instant::now();
-        } else if n > 0 && stable_since.elapsed() > Duration::from_millis(1500) {
-            break;
+        } else if (n > 0 && stable_since.elapsed() > Duration::from_millis(1500)) || (n == 0 && t0.elapsed() > Duration::from_secs(5)) {
+            break; // n == 0: nothing supported in the folder
         }
         assert!(t0.elapsed() < Duration::from_secs(1800), "timeout");
     }
