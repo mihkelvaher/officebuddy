@@ -1,0 +1,777 @@
+//! Local AI: hardware detection, model catalog, downloads, and `llama-server` sidecars
+//! (one for chat, one for embeddings) started lazily and stopped when idle.
+
+pub mod catalog;
+pub mod client;
+pub mod commands;
+pub mod download;
+pub mod hardware;
+pub mod runtime;
+
+pub use catalog::{CatalogModel, Fit, ModelRole};
+pub use download::DownloadProgress;
+pub use hardware::Hardware;
+
+use crate::{paths::DataPaths, settings::Settings};
+use anyhow::{anyhow, bail, Context};
+use futures_util::StreamExt;
+use parking_lot::Mutex;
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, VecDeque};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Weak};
+use std::time::{Duration, Instant};
+use tauri::{AppHandle, Emitter};
+use tokio_util::sync::CancellationToken;
+
+// ───────────────────────────── public types (contract) ─────────────────────────────
+
+#[derive(Debug, Clone, Default)]
+pub struct ChatRequest {
+    pub messages: Vec<serde_json::Value>,
+    pub tools: Vec<serde_json::Value>,
+    pub temperature: Option<f32>,
+    pub max_tokens: Option<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum ChatDelta {
+    Content(String),
+    Reasoning(String),
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ToolCall {
+    pub id: String,
+    pub name: String,
+    /// Raw JSON arguments string as produced by the model.
+    pub arguments: String,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ChatResponse {
+    pub content: String,
+    pub reasoning: Option<String>,
+    pub tool_calls: Vec<ToolCall>,
+    /// "stop" | "length" | "tool_calls" | "cancelled"
+    pub finish_reason: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum ServerState {
+    #[default]
+    Stopped,
+    Starting,
+    Ready,
+    Error,
+}
+
+#[derive(Debug, Clone, Serialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct RuntimeStatus {
+    pub installed: bool,
+    pub version: Option<String>,
+    pub variant: Option<String>,
+    pub chat: ServerState,
+    pub embed: ServerState,
+    pub chat_model: Option<String>,
+    pub embed_model: Option<String>,
+    pub error: Option<String>,
+}
+
+// ───────────────────────────── path helpers ─────────────────────────────
+
+/// Path stored in settings: relative (forward slashes) when inside the data dir, else absolute.
+pub fn relativize(root: &Path, p: &Path) -> String {
+    match p.strip_prefix(root) {
+        Ok(rel) if !rel.as_os_str().is_empty() => rel
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy().into_owned())
+            .collect::<Vec<_>>()
+            .join("/"),
+        _ => p.to_string_lossy().into_owned(),
+    }
+}
+
+/// Inverse of [`relativize`].
+pub fn resolve_model_path(root: &Path, stored: &str) -> PathBuf {
+    let p = Path::new(stored);
+    if p.is_absolute() || stored.starts_with('/') || stored.starts_with('\\') {
+        p.to_path_buf()
+    } else {
+        stored.split('/').fold(root.to_path_buf(), |acc, part| acc.join(part))
+    }
+}
+
+fn file_name(p: &Path) -> String {
+    p.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default()
+}
+
+// ───────────────────────────── servers ─────────────────────────────
+
+const TAIL_LINES: usize = 50;
+const HEALTH_TIMEOUT: Duration = Duration::from_secs(120);
+const EMBED_BATCH: usize = 16;
+
+struct Proc {
+    child: tokio::process::Child,
+    port: u16,
+    model: PathBuf,
+    binary: PathBuf,
+}
+
+struct Server {
+    start_lock: tokio::sync::Mutex<()>,
+    proc: Mutex<Option<Proc>>,
+    state: Mutex<(ServerState, Option<String>)>,
+    last_used: Mutex<Instant>,
+    busy: AtomicUsize,
+}
+
+impl Server {
+    fn new(_role: ModelRole) -> Self {
+        Self {
+            start_lock: tokio::sync::Mutex::new(()),
+            proc: Mutex::new(None),
+            state: Mutex::new((ServerState::Stopped, None)),
+            last_used: Mutex::new(Instant::now()),
+            busy: AtomicUsize::new(0),
+        }
+    }
+    fn kill(&self) -> bool {
+        if let Some(mut p) = self.proc.lock().take() {
+            let _ = p.child.start_kill();
+            return true;
+        }
+        false
+    }
+}
+
+/// Marks a server busy (not idle-unloadable) for the guard's lifetime.
+struct Busy<'a>(&'a Server);
+impl<'a> Busy<'a> {
+    fn new(s: &'a Server) -> Self {
+        s.busy.fetch_add(1, Ordering::SeqCst);
+        *s.last_used.lock() = Instant::now();
+        Self(s)
+    }
+}
+impl Drop for Busy<'_> {
+    fn drop(&mut self) {
+        *self.0.last_used.lock() = Instant::now();
+        self.0.busy.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+struct SpawnError {
+    msg: String,
+    exited: bool,
+}
+
+struct Inner {
+    paths: DataPaths,
+    settings: Mutex<Settings>,
+    app: Mutex<Option<AppHandle>>,
+    /// Loopback client (no read timeout: CPU prompt processing can be slow).
+    local: reqwest::Client,
+    /// Internet client for downloads.
+    net: reqwest::Client,
+    chat: Server,
+    embed: Server,
+    downloads: Mutex<HashMap<String, CancellationToken>>,
+    qcache: Mutex<client::LruCache<Vec<f32>>>,
+    idle_started: AtomicBool,
+}
+
+impl Inner {
+    fn server(&self, role: ModelRole) -> &Server {
+        match role {
+            ModelRole::Chat => &self.chat,
+            ModelRole::Embed => &self.embed,
+        }
+    }
+
+    fn model_path(&self, role: ModelRole) -> Option<PathBuf> {
+        let s = self.settings.lock();
+        let stored = match role {
+            ModelRole::Chat => s.chat_model.clone(),
+            ModelRole::Embed => s.embed_model.clone(),
+        }?;
+        let stored = stored.trim().to_string();
+        (!stored.is_empty()).then(|| resolve_model_path(&self.paths.root, &stored))
+    }
+
+    fn set_state(&self, role: ModelRole, st: ServerState, err: Option<String>) {
+        *self.server(role).state.lock() = (st, err);
+        self.emit_status();
+    }
+
+    fn status(&self) -> RuntimeStatus {
+        let rt = runtime::find(&self.paths);
+        let (chat, chat_err) = self.chat.state.lock().clone();
+        let (embed, embed_err) = self.embed.state.lock().clone();
+        RuntimeStatus {
+            installed: rt.is_some(),
+            version: rt.as_ref().and_then(|r| r.version.clone()),
+            variant: rt.map(|r| r.variant),
+            chat,
+            embed,
+            chat_model: self.model_path(ModelRole::Chat).map(|p| file_name(&p)),
+            embed_model: self.model_path(ModelRole::Embed).map(|p| file_name(&p)),
+            error: chat_err.or(embed_err),
+        }
+    }
+
+    fn emit_status(&self) {
+        let app = self.app.lock().clone();
+        if let Some(app) = app {
+            let _ = app.emit("runtime-status", self.status());
+        }
+    }
+
+    fn stop(&self, role: ModelRole) {
+        let srv = self.server(role);
+        let killed = srv.kill();
+        let changed = {
+            let mut st = srv.state.lock();
+            let was = st.0;
+            if was != ServerState::Stopped {
+                *st = (ServerState::Stopped, None);
+            }
+            was != ServerState::Stopped
+        };
+        if killed || changed {
+            self.emit_status();
+        }
+    }
+
+    fn threads(&self, role: ModelRole) -> usize {
+        let max = self.settings.lock().max_threads as usize;
+        let cores = hardware::core_count();
+        let n = if max > 0 { max } else { cores.min(8) };
+        match role {
+            ModelRole::Chat => n.max(1),
+            ModelRole::Embed => n.min(cores).clamp(1, 8),
+        }
+    }
+
+    async fn spawn(&self, role: ModelRole, rt: &runtime::RuntimeInfo, model: &Path) -> Result<Proc, SpawnError> {
+        use std::io::Write;
+        use tokio::io::AsyncBufReadExt;
+        let err = |msg: String| SpawnError { msg, exited: false };
+        let port = runtime::free_port().map_err(|e| err(format!("No free network port: {e}")))?;
+        let ngl = rt.gpu_layers();
+        let args = match role {
+            ModelRole::Chat => {
+                let ctx = self.settings.lock().chat_context;
+                runtime::chat_args(model, port, ctx, self.threads(role), ngl)
+            }
+            ModelRole::Embed => runtime::embed_args(model, port, self.threads(role), ngl),
+        };
+        let log_path = self.paths.logs().join(format!("llama-{}.log", role.as_str()));
+        let log = Arc::new(Mutex::new(std::fs::File::create(&log_path).ok()));
+        if let Some(f) = log.lock().as_mut() {
+            let _ = writeln!(f, "$ {} {}", rt.binary.display(), args.join(" "));
+        }
+        let mut cmd = tokio::process::Command::new(&rt.binary);
+        cmd.args(&args)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true);
+        if let Some(dir) = rt.binary.parent() {
+            cmd.current_dir(dir);
+        }
+        runtime::no_window(&mut cmd);
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| err(format!("Could not start the AI engine ({}): {e}", rt.binary.display())))?;
+
+        let tail: Arc<Mutex<VecDeque<String>>> = Arc::new(Mutex::new(VecDeque::new()));
+        fn pump<R: tokio::io::AsyncRead + Unpin + Send + 'static>(
+            r: R,
+            tail: Arc<Mutex<VecDeque<String>>>,
+            log: Arc<Mutex<Option<std::fs::File>>>,
+        ) {
+            tauri::async_runtime::spawn(async move {
+                let mut lines = tokio::io::BufReader::new(r).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    if let Some(f) = log.lock().as_mut() {
+                        let _ = writeln!(f, "{line}");
+                    }
+                    let mut t = tail.lock();
+                    if t.len() >= TAIL_LINES {
+                        t.pop_front();
+                    }
+                    t.push_back(line);
+                }
+            });
+        }
+        if let Some(out) = child.stdout.take() {
+            pump(out, tail.clone(), log.clone());
+        }
+        if let Some(errp) = child.stderr.take() {
+            pump(errp, tail.clone(), log.clone());
+        }
+        let tail_text = |tail: &Arc<Mutex<VecDeque<String>>>| tail.lock().iter().cloned().collect::<Vec<_>>().join("\n");
+
+        let url = format!("http://127.0.0.1:{port}/health");
+        let deadline = Instant::now() + HEALTH_TIMEOUT;
+        loop {
+            if let Ok(Some(st)) = child.try_wait() {
+                tokio::time::sleep(Duration::from_millis(200)).await; // let readers drain
+                return Err(SpawnError {
+                    msg: format!(
+                        "The AI engine stopped while loading the model ({st}). Details:\n{}",
+                        tail_text(&tail)
+                    ),
+                    exited: true,
+                });
+            }
+            if Instant::now() > deadline {
+                let _ = child.start_kill();
+                return Err(err(format!(
+                    "The AI engine took too long to load the model. Details:\n{}",
+                    tail_text(&tail)
+                )));
+            }
+            if let Ok(r) = self.local.get(&url).timeout(Duration::from_secs(2)).send().await {
+                if r.status().as_u16() == 200 {
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        }
+        Ok(Proc { child, port, model: model.to_path_buf(), binary: rt.binary.clone() })
+    }
+}
+
+fn start_idle_watcher(inner: &Arc<Inner>) {
+    if inner.idle_started.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let weak: Weak<Inner> = Arc::downgrade(inner);
+    tauri::async_runtime::spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            let Some(inner) = weak.upgrade() else { break };
+            let idle = inner.settings.lock().model_idle_unload_secs;
+            for role in [ModelRole::Chat, ModelRole::Embed] {
+                let srv = inner.server(role);
+                // Crash detection.
+                let crashed = {
+                    let mut p = srv.proc.lock();
+                    match p.as_mut().map(|pr| pr.child.try_wait()) {
+                        Some(Ok(Some(_))) | Some(Err(_)) => {
+                            p.take();
+                            true
+                        }
+                        _ => false,
+                    }
+                };
+                if crashed {
+                    inner.set_state(role, ServerState::Error, Some("The AI engine stopped unexpectedly. It will restart when needed.".into()));
+                    continue;
+                }
+                if idle == 0 || srv.busy.load(Ordering::SeqCst) > 0 || srv.proc.lock().is_none() {
+                    continue;
+                }
+                if srv.last_used.lock().elapsed() >= Duration::from_secs(idle) {
+                    if let Ok(_g) = srv.start_lock.try_lock() {
+                        if srv.busy.load(Ordering::SeqCst) == 0 {
+                            log::info!("unloading idle {} model", role.as_str());
+                            inner.stop(role);
+                        }
+                    }
+                }
+            }
+        }
+    });
+}
+
+fn is_connect_error(e: &reqwest::Error) -> bool {
+    e.is_connect() || e.is_request() && !e.is_timeout()
+}
+
+/// Extract a readable error message from a llama-server error body.
+fn server_error(status: u16, body: &str) -> String {
+    let msg = serde_json::from_str::<serde_json::Value>(body)
+        .ok()
+        .and_then(|v| v.pointer("/error/message").and_then(|m| m.as_str()).map(String::from))
+        .unwrap_or_else(|| body.chars().take(500).collect());
+    format!("AI engine error (HTTP {status}): {msg}")
+}
+
+// ───────────────────────────── LlmManager ─────────────────────────────
+
+pub struct LlmManager {
+    inner: Arc<Inner>,
+}
+
+impl LlmManager {
+    pub const EMBED_DIMS: usize = 768;
+
+    pub fn new(paths: DataPaths, settings: Settings) -> Self {
+        let local = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(5))
+            .no_proxy()
+            .build()
+            .unwrap_or_default();
+        Self {
+            inner: Arc::new(Inner {
+                paths,
+                settings: Mutex::new(settings),
+                app: Mutex::new(None),
+                local,
+                net: download::client(),
+                chat: Server::new(ModelRole::Chat),
+                embed: Server::new(ModelRole::Embed),
+                downloads: Mutex::new(HashMap::new()),
+                qcache: Mutex::new(client::LruCache::new(64)),
+                idle_started: AtomicBool::new(false),
+            }),
+        }
+    }
+
+    /// Enables "runtime-status" events. Orchestrator calls this in `setup`.
+    pub fn attach_app(&self, app: AppHandle) {
+        *self.inner.app.lock() = Some(app);
+    }
+
+    pub fn paths(&self) -> &DataPaths {
+        &self.inner.paths
+    }
+
+    pub fn update_settings(&self, s: &Settings) {
+        let before = [ModelRole::Chat, ModelRole::Embed].map(|r| self.inner.model_path(r));
+        let old_ctx = {
+            let mut cur = self.inner.settings.lock();
+            let old = cur.chat_context;
+            *cur = s.clone();
+            old
+        };
+        let after = [ModelRole::Chat, ModelRole::Embed].map(|r| self.inner.model_path(r));
+        if before[0] != after[0] || old_ctx != s.chat_context {
+            self.inner.stop(ModelRole::Chat);
+        }
+        if before[1] != after[1] {
+            self.inner.qcache.lock().clear();
+            self.inner.stop(ModelRole::Embed);
+        }
+        self.inner.emit_status();
+    }
+
+    /// Path of the configured model for a role (resolved; may not exist).
+    pub fn model_path(&self, role: ModelRole) -> Option<PathBuf> {
+        self.inner.model_path(role)
+    }
+
+    /// "<file_name>|768|v1" when an embed model is configured, present, and the runtime is installed.
+    pub fn embed_fingerprint(&self) -> Option<String> {
+        let p = self.inner.model_path(ModelRole::Embed)?;
+        if !p.is_file() || runtime::find(&self.inner.paths).is_none() {
+            return None;
+        }
+        Some(format!("{}|{}|v1", file_name(&p), Self::EMBED_DIMS))
+    }
+
+    pub fn status(&self) -> RuntimeStatus {
+        self.inner.status()
+    }
+
+    pub fn emit_status(&self) {
+        self.inner.emit_status();
+    }
+
+    /// Stop both servers (runtime binary changed, etc.).
+    pub fn stop_all(&self) {
+        self.inner.stop(ModelRole::Chat);
+        self.inner.stop(ModelRole::Embed);
+    }
+
+    /// Kill child servers and cancel downloads. Orchestrator calls this on app exit.
+    pub fn shutdown(&self) {
+        self.inner.chat.kill();
+        self.inner.embed.kill();
+        for (_, t) in self.inner.downloads.lock().drain() {
+            t.cancel();
+        }
+    }
+
+    /// Register a running download; None if one with this id is already running.
+    pub fn register_download(&self, id: &str) -> Option<CancellationToken> {
+        let mut d = self.inner.downloads.lock();
+        if d.contains_key(id) {
+            return None;
+        }
+        let t = CancellationToken::new();
+        d.insert(id.to_string(), t.clone());
+        Some(t)
+    }
+    pub fn finish_download(&self, id: &str) {
+        self.inner.downloads.lock().remove(id);
+    }
+    pub fn cancel_download(&self, id: &str) -> bool {
+        match self.inner.downloads.lock().get(id) {
+            Some(t) => {
+                t.cancel();
+                true
+            }
+            None => false,
+        }
+    }
+    pub fn net_client(&self) -> reqwest::Client {
+        self.inner.net.clone()
+    }
+
+    /// Ensure the server for `role` runs; returns its port.
+    async fn ensure(&self, role: ModelRole) -> anyhow::Result<u16> {
+        let inner = &self.inner;
+        let srv = inner.server(role);
+        let _g = srv.start_lock.lock().await;
+        let model = inner.model_path(role).ok_or_else(|| match role {
+            ModelRole::Chat => anyhow!("No assistant model is set up yet. Choose one in Settings → Models."),
+            ModelRole::Embed => anyhow!("No search model is set up yet. Choose one in Settings → Models."),
+        })?;
+        if !model.is_file() {
+            bail!("The model file is missing: {}", model.display());
+        }
+        let rt = runtime::find(&inner.paths)
+            .ok_or_else(|| anyhow!("The AI engine is not installed yet. Install it in Settings → Models."))?;
+        {
+            let mut p = srv.proc.lock();
+            if let Some(pr) = p.as_mut() {
+                let alive = matches!(pr.child.try_wait(), Ok(None));
+                if alive && pr.model == model && pr.binary == rt.binary {
+                    return Ok(pr.port);
+                }
+                let _ = pr.child.start_kill();
+                *p = None;
+            }
+        }
+        inner.set_state(role, ServerState::Starting, None);
+        let mut attempt = 0;
+        let res = loop {
+            attempt += 1;
+            match inner.spawn(role, &rt, &model).await {
+                Ok(p) => break Ok(p),
+                Err(e) if e.exited && attempt < 2 => {
+                    log::warn!("{} server exited while starting, retrying: {}", role.as_str(), e.msg);
+                    continue;
+                }
+                Err(e) => break Err(e.msg),
+            }
+        };
+        match res {
+            Ok(p) => {
+                let port = p.port;
+                *srv.proc.lock() = Some(p);
+                *srv.last_used.lock() = Instant::now();
+                inner.set_state(role, ServerState::Ready, None);
+                start_idle_watcher(inner);
+                Ok(port)
+            }
+            Err(msg) => {
+                inner.set_state(role, ServerState::Error, Some(msg.clone()));
+                Err(anyhow!(msg))
+            }
+        }
+    }
+
+    /// POST JSON to a role's server, restarting it once if the connection fails (crash).
+    async fn post(&self, role: ModelRole, path: &str, body: &serde_json::Value, timeout: Option<Duration>) -> anyhow::Result<reqwest::Response> {
+        let mut retried = false;
+        loop {
+            let port = self.ensure(role).await?;
+            let mut req = self.inner.local.post(format!("http://127.0.0.1:{port}{path}")).json(body);
+            if let Some(t) = timeout {
+                req = req.timeout(t);
+            }
+            match req.send().await {
+                Ok(r) => return Ok(r),
+                Err(e) if is_connect_error(&e) && !retried => {
+                    retried = true;
+                    log::warn!("{} server unreachable, restarting: {e}", role.as_str());
+                    self.inner.stop(role);
+                }
+                Err(e) => return Err(anyhow!("Could not reach the AI engine: {e}")),
+            }
+        }
+    }
+
+    async fn embed_raw(&self, inputs: &[String]) -> anyhow::Result<Vec<Vec<f32>>> {
+        let body = serde_json::json!({ "input": inputs, "encoding_format": "float" });
+        let resp = self
+            .post(ModelRole::Embed, "/v1/embeddings", &body, Some(Duration::from_secs(600)))
+            .await?;
+        let status = resp.status().as_u16();
+        let text = resp.text().await.context("reading embeddings")?;
+        if status != 200 {
+            bail!(server_error(status, &text));
+        }
+        let v: serde_json::Value = serde_json::from_str(&text).context("parsing embeddings")?;
+        let out = client::parse_embeddings(&v, inputs.len())?;
+        if let Some(d) = out.first().map(|v| v.len()) {
+            if d != Self::EMBED_DIMS {
+                bail!("This search model makes {d}-number vectors; OfficeBuddy needs {}. Please choose EmbeddingGemma.", Self::EMBED_DIMS);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Embed a batch; on failure (e.g. input too long) fall back to one-by-one with shorter text.
+    async fn embed_batch(&self, inputs: &[String], shorter: &[String]) -> anyhow::Result<Vec<Vec<f32>>> {
+        match self.embed_raw(inputs).await {
+            Ok(v) => Ok(v),
+            Err(e) if e.to_string().starts_with("AI engine error") => {
+                let mut out = Vec::with_capacity(inputs.len());
+                for (full, short) in inputs.iter().zip(shorter) {
+                    match self.embed_raw(std::slice::from_ref(full)).await {
+                        Ok(mut v) => out.push(v.remove(0)),
+                        Err(_) => out.push(self.embed_raw(std::slice::from_ref(short)).await?.remove(0)),
+                    }
+                }
+                Ok(out)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Document embeddings, L2-normalized. Prompt: "title: {title|none} | text: {text}".
+    pub async fn embed_documents(&self, items: &[(Option<String>, String)]) -> anyhow::Result<Vec<Vec<f32>>> {
+        if items.is_empty() {
+            return Ok(vec![]);
+        }
+        let _busy = Busy::new(&self.inner.embed);
+        let full: Vec<String> = items
+            .iter()
+            .map(|(t, x)| client::doc_prompt(t.as_deref(), x, client::EMBED_MAX_CHARS))
+            .collect();
+        let short: Vec<String> = items.iter().map(|(t, x)| client::doc_prompt(t.as_deref(), x, 1500)).collect();
+        let mut out = Vec::with_capacity(items.len());
+        for (f, s) in full.chunks(EMBED_BATCH).zip(short.chunks(EMBED_BATCH)) {
+            out.extend(self.embed_batch(f, s).await?);
+        }
+        Ok(out)
+    }
+
+    /// Query embedding. Prompt: "task: search result | query: {q}". Small LRU cache.
+    pub async fn embed_query(&self, q: &str) -> anyhow::Result<Vec<f32>> {
+        if let Some(v) = self.inner.qcache.lock().get(q) {
+            return Ok(v);
+        }
+        let _busy = Busy::new(&self.inner.embed);
+        let v = self.embed_raw(&[client::query_prompt(q)]).await?.remove(0);
+        self.inner.qcache.lock().put(q.to_string(), v.clone());
+        Ok(v)
+    }
+
+    /// OpenAI-compatible streaming chat against the chat llama-server (native tool calling via --jinja).
+    /// On cancel returns the partial response with `finish_reason == "cancelled"`.
+    pub async fn chat(
+        &self,
+        req: ChatRequest,
+        cancel: CancellationToken,
+        on_delta: &mut (dyn FnMut(ChatDelta) + Send),
+    ) -> anyhow::Result<ChatResponse> {
+        let _busy = Busy::new(&self.inner.chat);
+        let temperature = req.temperature.unwrap_or_else(|| self.inner.settings.lock().chat_temperature);
+        let mut body = serde_json::json!({
+            "messages": req.messages,
+            "stream": true,
+            "temperature": temperature,
+            "cache_prompt": true,
+        });
+        if let Some(m) = req.max_tokens {
+            body["max_tokens"] = m.into();
+        }
+        if !req.tools.is_empty() {
+            body["tools"] = serde_json::Value::Array(req.tools);
+            body["tool_choice"] = "auto".into();
+        }
+        let resp = tokio::select! {
+            _ = cancel.cancelled() => return Ok(client::SseAccumulator::new().finish(true)),
+            r = self.post(ModelRole::Chat, "/v1/chat/completions", &body, None) => r?,
+        };
+        let status = resp.status().as_u16();
+        if status != 200 {
+            let text = resp.text().await.unwrap_or_default();
+            bail!(server_error(status, &text));
+        }
+        let mut acc = client::SseAccumulator::new();
+        let mut pending: Vec<u8> = Vec::new();
+        let mut stream = resp.bytes_stream();
+        loop {
+            let next = tokio::select! {
+                _ = cancel.cancelled() => {
+                    drop(stream);
+                    return Ok(acc.finish(true));
+                }
+                n = stream.next() => n,
+            };
+            match next {
+                None => break,
+                Some(Err(e)) => bail!("The answer was interrupted: {e}"),
+                Some(Ok(bytes)) => {
+                    pending.extend_from_slice(&bytes);
+                    if let Some(pos) = pending.iter().rposition(|b| *b == b'\n') {
+                        let text = String::from_utf8_lossy(&pending[..=pos]).into_owned();
+                        pending.drain(..=pos);
+                        for d in acc.feed(&text) {
+                            on_delta(d);
+                        }
+                    }
+                    if acc.done || acc.error.is_some() {
+                        break;
+                    }
+                }
+            }
+        }
+        if !pending.is_empty() {
+            for d in acc.feed(&String::from_utf8_lossy(&pending)) {
+                on_delta(d);
+            }
+        }
+        for d in acc.flush() {
+            on_delta(d);
+        }
+        if let Some(e) = acc.error.take() {
+            bail!("AI engine error: {e}");
+        }
+        Ok(acc.finish(false))
+    }
+}
+
+impl Drop for LlmManager {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn relativize_paths() {
+        let root = Path::new("/data/officebuddy_data");
+        assert_eq!(relativize(root, Path::new("/data/officebuddy_data/models/a.gguf")), "models/a.gguf");
+        assert_eq!(relativize(root, Path::new("/other/a.gguf")), "/other/a.gguf");
+        assert_eq!(relativize(root, root), root.to_string_lossy());
+        assert_eq!(resolve_model_path(root, "models/a.gguf"), root.join("models").join("a.gguf"));
+        assert_eq!(resolve_model_path(root, "/other/a.gguf"), PathBuf::from("/other/a.gguf"));
+        let p = root.join("models").join("b.gguf");
+        assert_eq!(resolve_model_path(root, &relativize(root, &p)), p);
+    }
+
+    #[test]
+    fn server_error_message() {
+        assert_eq!(
+            server_error(400, r#"{"error":{"code":400,"message":"input is too large"}}"#),
+            "AI engine error (HTTP 400): input is too large"
+        );
+        assert_eq!(server_error(500, "boom"), "AI engine error (HTTP 500): boom");
+    }
+}

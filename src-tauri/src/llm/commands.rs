@@ -1,0 +1,363 @@
+//! Tauri commands for api.ts section `llm/`.
+
+use super::catalog::{self, CatalogModel, ModelRole};
+use super::download::{self, DlError, DlState, DownloadProgress, DownloadSpec};
+use super::hardware::{self, Hardware};
+use super::runtime;
+use super::{relativize, resolve_model_path, RuntimeStatus};
+use crate::error::{msg, CmdResult};
+use crate::state::AppState;
+use serde::Serialize;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use tauri::{AppHandle, Emitter, State};
+
+const GIB: u64 = 1024 * 1024 * 1024;
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalModel {
+    pub path: String,
+    pub file_name: String,
+    pub size_bytes: u64,
+    pub role: Option<ModelRole>,
+    pub catalog_id: Option<String>,
+    pub in_data_dir: bool,
+}
+
+fn gb(b: u64) -> String {
+    format!("{:.1}", b as f64 / GIB as f64)
+}
+
+/// Save the active model for a role (stored relative to the data dir when inside it).
+pub fn set_role_model(state: &AppState, role: ModelRole, path: Option<&Path>) -> anyhow::Result<()> {
+    let mut s = state.settings();
+    let v = path.map(|p| relativize(&state.paths.root, p));
+    match role {
+        ModelRole::Chat => s.chat_model = v,
+        ModelRole::Embed => s.embed_model = v,
+    }
+    state.save_settings(s.clone())?;
+    state.llm.update_settings(&s);
+    state.indexer.notify_settings_changed();
+    Ok(())
+}
+
+fn configured(state: &AppState, role: ModelRole) -> Option<PathBuf> {
+    let s = state.settings();
+    let v = match role {
+        ModelRole::Chat => s.chat_model,
+        ModelRole::Embed => s.embed_model,
+    }?;
+    (!v.trim().is_empty()).then(|| resolve_model_path(&state.paths.root, v.trim()))
+}
+
+fn same_path(a: &Path, b: &Path) -> bool {
+    a == b || matches!((std::fs::canonicalize(a), std::fs::canonicalize(b)), (Ok(x), Ok(y)) if x == y)
+}
+
+fn local_model(state: &AppState, p: &Path) -> LocalModel {
+    let name = p.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
+    let entry = catalog::find_by_file(&name);
+    let role = entry.map(|e| e.role).or_else(|| {
+        if configured(state, ModelRole::Chat).is_some_and(|c| same_path(&c, p)) {
+            Some(ModelRole::Chat)
+        } else if configured(state, ModelRole::Embed).is_some_and(|c| same_path(&c, p)) {
+            Some(ModelRole::Embed)
+        } else if name.to_lowercase().contains("embed") {
+            Some(ModelRole::Embed)
+        } else {
+            None
+        }
+    });
+    LocalModel {
+        path: p.to_string_lossy().into_owned(),
+        file_name: name,
+        size_bytes: std::fs::metadata(p).map(|m| m.len()).unwrap_or(0),
+        role,
+        catalog_id: entry.map(|e| e.id.to_string()),
+        in_data_dir: state.paths.is_inside(p),
+    }
+}
+
+fn emit_progress(app: &AppHandle, p: DownloadProgress) {
+    let _ = app.emit("download-progress", p);
+}
+
+fn final_progress(id: &str, label: &str, received: u64, state: DlState, error: Option<String>) -> DownloadProgress {
+    DownloadProgress { id: id.into(), label: label.into(), received, total: received, state, error }
+}
+
+#[tauri::command]
+pub async fn hardware_info(state: State<'_, Arc<AppState>>) -> CmdResult<Hardware> {
+    let paths = state.paths.clone();
+    let hw = tauri::async_runtime::spawn_blocking(move || {
+        let variant = runtime::find(&paths).map(|r| r.variant);
+        hardware::detect(&paths.root, variant.as_deref())
+    })
+    .await
+    .map_err(|e| msg(e.to_string()))?;
+    Ok(hw)
+}
+
+#[tauri::command]
+pub async fn model_catalog(state: State<'_, Arc<AppState>>) -> CmdResult<Vec<CatalogModel>> {
+    let paths = state.paths.clone();
+    let list = tauri::async_runtime::spawn_blocking(move || {
+        let variant = runtime::find(&paths).map(|r| r.variant);
+        let hw = hardware::detect(&paths.root, variant.as_deref());
+        catalog::build(&hw, &paths.models())
+    })
+    .await
+    .map_err(|e| msg(e.to_string()))?;
+    Ok(list)
+}
+
+#[tauri::command]
+pub fn list_local_models(state: State<'_, Arc<AppState>>) -> CmdResult<Vec<LocalModel>> {
+    let mut paths: Vec<PathBuf> = Vec::new();
+    if let Ok(rd) = std::fs::read_dir(state.paths.models()) {
+        for e in rd.flatten() {
+            let p = e.path();
+            let name = e.file_name().to_string_lossy().to_lowercase();
+            if p.is_file() && name.ends_with(".gguf") && !name.starts_with("mmproj") {
+                paths.push(p);
+            }
+        }
+    }
+    for role in [ModelRole::Chat, ModelRole::Embed] {
+        if let Some(p) = configured(&state, role) {
+            if p.is_file() && !paths.iter().any(|x| same_path(x, &p)) {
+                paths.push(p);
+            }
+        }
+    }
+    paths.sort();
+    Ok(paths.iter().map(|p| local_model(&state, p)).collect())
+}
+
+fn is_gguf(p: &Path) -> bool {
+    use std::io::Read;
+    let mut magic = [0u8; 4];
+    std::fs::File::open(p).and_then(|mut f| f.read_exact(&mut magic)).is_ok() && &magic == b"GGUF"
+}
+
+#[tauri::command]
+pub async fn add_model_from_disk(
+    state: State<'_, Arc<AppState>>,
+    path: String,
+    role: ModelRole,
+    copy: bool,
+) -> CmdResult<LocalModel> {
+    let src = PathBuf::from(&path);
+    if !src.is_file() {
+        return Err(msg("That file could not be found."));
+    }
+    if !is_gguf(&src) {
+        return Err(msg("That file is not a model file OfficeBuddy can use (a .gguf file is needed)."));
+    }
+    let models = state.paths.models();
+    let target = if copy && !src.starts_with(&models) {
+        let name = src.file_name().ok_or_else(|| msg("Invalid file name"))?;
+        let dest = models.join(name);
+        let size = std::fs::metadata(&src)?.len();
+        let existing = std::fs::metadata(&dest).map(|m| m.len()).ok();
+        if existing != Some(size) {
+            let free = hardware::free_disk_bytes(&models).unwrap_or(u64::MAX);
+            if free < size + GIB {
+                return Err(msg(format!(
+                    "Not enough free disk space to copy the model: needs {} GB, {} GB free.",
+                    gb(size + GIB),
+                    gb(free)
+                )));
+            }
+            tokio::fs::create_dir_all(&models).await?;
+            let tmp = download::partial_path(&dest);
+            tokio::fs::copy(&src, &tmp).await?;
+            tokio::fs::rename(&tmp, &dest).await?;
+        }
+        dest
+    } else {
+        src
+    };
+    set_role_model(&state, role, Some(&target))?;
+    Ok(local_model(&state, &target))
+}
+
+#[tauri::command]
+pub fn set_active_model(state: State<'_, Arc<AppState>>, role: ModelRole, path: Option<String>) -> CmdResult<()> {
+    let p = match path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(s) => {
+            let p = resolve_model_path(&state.paths.root, s);
+            if !p.is_file() {
+                return Err(msg("That model file could not be found."));
+            }
+            Some(p)
+        }
+        None => None,
+    };
+    set_role_model(&state, role, p.as_deref())?;
+    Ok(())
+}
+
+/// Deletes model files inside officebuddy_data/models; files elsewhere are only unregistered.
+#[tauri::command]
+pub fn delete_model(state: State<'_, Arc<AppState>>, path: String) -> CmdResult<()> {
+    let p = resolve_model_path(&state.paths.root, &path);
+    for role in [ModelRole::Chat, ModelRole::Embed] {
+        if configured(&state, role).is_some_and(|c| same_path(&c, &p)) {
+            set_role_model(&state, role, None)?;
+        }
+    }
+    if p.starts_with(state.paths.models()) {
+        if p.is_file() {
+            std::fs::remove_file(&p)?;
+        }
+        let _ = std::fs::remove_file(download::partial_path(&p));
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn download_model(app: AppHandle, state: State<'_, Arc<AppState>>, catalog_id: String) -> CmdResult<String> {
+    let entry = catalog::find(&catalog_id).ok_or_else(|| msg(format!("Unknown model: {catalog_id}")))?;
+    let id = format!("model:{}", entry.id);
+    let dest = state.paths.models().join(entry.file);
+    let label = entry.name.to_string();
+    let role = entry.role;
+
+    if dest.is_file() {
+        if configured(&state, role).is_none() {
+            set_role_model(&state, role, Some(&dest))?;
+        }
+        let size = std::fs::metadata(&dest).map(|m| m.len()).unwrap_or(0);
+        emit_progress(&app, final_progress(&id, &label, size, DlState::Done, None));
+        return Ok(id);
+    }
+    let have = std::fs::metadata(download::partial_path(&dest)).map(|m| m.len()).unwrap_or(0);
+    let need = entry.size_bytes.saturating_sub(have) + GIB;
+    if let Some(free) = hardware::free_disk_bytes(&state.paths.models()) {
+        if free < need {
+            return Err(msg(format!(
+                "Not enough free disk space: the download needs about {} GB, but only {} GB is free.",
+                gb(need),
+                gb(free)
+            )));
+        }
+    }
+    let Some(token) = state.llm.register_download(&id) else {
+        return Ok(id); // already running
+    };
+    let spec = DownloadSpec {
+        id: id.clone(),
+        label: label.clone(),
+        url: catalog::download_url(entry),
+        dest,
+        size: Some(entry.size_bytes),
+        exact_size: entry.sha256.is_some(),
+        sha256: entry.sha256.map(String::from),
+    };
+    let st: Arc<AppState> = state.inner().clone();
+    let id2 = id.clone();
+    tauri::async_runtime::spawn(async move {
+        let app2 = app.clone();
+        // "done" is emitted only after settings are updated.
+        let report = move |p: DownloadProgress| {
+            if p.state != DlState::Done {
+                emit_progress(&app2, p);
+            }
+        };
+        let res = download::download(&st.llm.net_client(), &spec, &token, &report).await;
+        st.llm.finish_download(&id2);
+        let ev = match res {
+            Ok(path) => {
+                let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+                let mut err = None;
+                if configured(&st, role).is_none() {
+                    if let Err(e) = set_role_model(&st, role, Some(&path)) {
+                        err = Some(e.to_string());
+                    }
+                }
+                st.llm.emit_status();
+                final_progress(&id2, &label, size, if err.is_some() { DlState::Error } else { DlState::Done }, err)
+            }
+            Err(DlError::Cancelled) => final_progress(&id2, &label, 0, DlState::Cancelled, None),
+            Err(DlError::Failed(m)) => final_progress(&id2, &label, 0, DlState::Error, Some(m)),
+        };
+        emit_progress(&app, ev);
+    });
+    Ok(id)
+}
+
+#[tauri::command]
+pub fn cancel_download(state: State<'_, Arc<AppState>>, id: String) -> CmdResult<()> {
+    state.llm.cancel_download(&id);
+    Ok(())
+}
+
+#[tauri::command]
+pub fn runtime_status(state: State<'_, Arc<AppState>>) -> RuntimeStatus {
+    state.llm.status()
+}
+
+/// Downloads the pinned llama.cpp build for this platform. Returns the download id ("runtime").
+#[tauri::command]
+pub async fn install_runtime(app: AppHandle, state: State<'_, Arc<AppState>>) -> CmdResult<String> {
+    let id = "runtime".to_string();
+    if let Some(free) = hardware::free_disk_bytes(&state.paths.runtime()) {
+        if free < GIB {
+            return Err(msg(format!("Not enough free disk space: needs about 1 GB, {} GB free.", gb(free))));
+        }
+    }
+    let Some(token) = state.llm.register_download(&id) else {
+        return Ok(id);
+    };
+    let st: Arc<AppState> = state.inner().clone();
+    let id2 = id.clone();
+    tauri::async_runtime::spawn(async move {
+        let label = "AI engine (llama.cpp)";
+        let app2 = app.clone();
+        let report = move |p: DownloadProgress| {
+            if p.state != DlState::Done {
+                emit_progress(&app2, p);
+            }
+        };
+        let variant = runtime::default_variant();
+        // Servers must not hold the old binary while it is replaced.
+        st.llm.stop_all();
+        let res = runtime::install(&st.paths, &st.llm.net_client(), variant, &id2, &token, &report).await;
+        st.llm.finish_download(&id2);
+        let ev = match res {
+            Ok(_) => final_progress(&id2, label, 0, DlState::Done, None),
+            Err(DlError::Cancelled) => final_progress(&id2, label, 0, DlState::Cancelled, None),
+            Err(DlError::Failed(m)) => final_progress(&id2, label, 0, DlState::Error, Some(m)),
+        };
+        st.llm.emit_status();
+        emit_progress(&app, ev);
+    });
+    Ok(id)
+}
+
+/// Use a llama-server binary already on disk (stored in runtime/runtime.json).
+#[tauri::command]
+pub async fn set_runtime_from_disk(state: State<'_, Arc<AppState>>, path: String) -> CmdResult<RuntimeStatus> {
+    let bin = PathBuf::from(&path);
+    if !bin.is_file() {
+        return Err(msg("That file could not be found."));
+    }
+    let name = bin.file_name().map(|f| f.to_string_lossy().to_lowercase()).unwrap_or_default();
+    if !name.starts_with("llama-server") {
+        return Err(msg("Please choose the llama-server program (llama-server or llama-server.exe)."));
+    }
+    if let Some(dir) = bin.parent() {
+        runtime::prepare_binary(dir, &bin).await;
+    }
+    let version = runtime::probe_version(&bin)
+        .await
+        .ok_or_else(|| msg("That program did not start correctly. Is it a llama-server build for this computer?"))?;
+    let info = runtime::RuntimeInfo { binary: bin, variant: runtime::VARIANT_CUSTOM.into(), version: Some(version) };
+    runtime::write_config(&state.paths, &info)?;
+    state.llm.stop_all();
+    state.llm.emit_status();
+    Ok(state.llm.status())
+}

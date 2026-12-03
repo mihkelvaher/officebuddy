@@ -47,16 +47,44 @@ fn set_open_files(state: tauri::State<'_, Arc<AppState>>, paths: Vec<String>) {
     *state.open_files.write() = paths.into_iter().collect();
 }
 
+/// App menu without the default "Close Window" (Cmd+W) accelerator, so Cmd/Ctrl+W closes editor tabs.
+/// The Edit menu is required on macOS for copy/paste shortcuts inside the webview.
+fn build_menu(app: &tauri::AppHandle) -> tauri::Result<tauri::menu::Menu<tauri::Wry>> {
+    use tauri::menu::{Menu, PredefinedMenuItem as P, Submenu};
+    let app_menu = Submenu::with_items(app, "OfficeBuddy", true, &[
+        &P::about(app, None, None)?,
+        &P::separator(app)?,
+        &P::hide(app, None)?,
+        &P::hide_others(app, None)?,
+        &P::separator(app)?,
+        &P::quit(app, None)?,
+    ])?;
+    let edit = Submenu::with_items(app, "Edit", true, &[
+        &P::undo(app, None)?,
+        &P::redo(app, None)?,
+        &P::separator(app)?,
+        &P::cut(app, None)?,
+        &P::copy(app, None)?,
+        &P::paste(app, None)?,
+        &P::select_all(app, None)?,
+    ])?;
+    let window = Submenu::with_items(app, "Window", true, &[&P::minimize(app, None)?, &P::fullscreen(app, None)?])?;
+    Menu::with_items(app, &[&app_menu, &edit, &window])
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
+            #[cfg(target_os = "macos")]
+            app.set_menu(build_menu(app.handle())?)?;
             let paths = paths::DataPaths::resolve()?;
             let db = db::open(&paths.db())?;
             let settings = settings::Settings::load(&paths.settings());
             let llm = Arc::new(llm::LlmManager::new(paths.clone(), settings.clone()));
+            llm.attach_app(app.handle().clone());
             let indexer = indexer::IndexerHandle::start(app.handle().clone(), paths.clone(), llm.clone())?;
             let lang = Arc::new(parking_lot::RwLock::new(lang::LangRegistry::new(&settings.languages, &paths)));
             let state = Arc::new(AppState {
@@ -126,8 +154,26 @@ pub fn run() {
             chat::list_glossary,
             chat::upsert_glossary,
             chat::delete_glossary,
-            // llm: pending workstream C
+            llm::commands::hardware_info,
+            llm::commands::model_catalog,
+            llm::commands::list_local_models,
+            llm::commands::add_model_from_disk,
+            llm::commands::set_active_model,
+            llm::commands::delete_model,
+            llm::commands::download_model,
+            llm::commands::cancel_download,
+            llm::commands::runtime_status,
+            llm::commands::install_runtime,
+            llm::commands::set_runtime_from_disk,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while building tauri application")
+        .run(|app, event| {
+            if let tauri::RunEvent::Exit = event {
+                if let Some(state) = app.try_state::<Arc<AppState>>() {
+                    state.chat.cancel_all();
+                    state.llm.shutdown();
+                }
+            }
+        });
 }

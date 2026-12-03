@@ -1,0 +1,266 @@
+//! Curated model catalog (no live Hugging Face search) + "does it fit" logic.
+//!
+//! Fit formula adapted from Unsloth Studio: required = size * 1.15 + 1 GB (weights + activations +
+//! KV cache at a few thousand tokens of context). Memory budget: Apple Silicon (unified memory,
+//! Metal) ~70 % of RAM; otherwise half of RAM (CPU inference, other apps need the rest).
+
+use super::hardware::Hardware;
+use serde::{Deserialize, Serialize};
+use std::path::Path;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Hash)]
+#[serde(rename_all = "lowercase")]
+pub enum ModelRole {
+    Chat,
+    Embed,
+}
+
+impl ModelRole {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ModelRole::Chat => "chat",
+            ModelRole::Embed => "embed",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Fit {
+    Great,
+    Ok,
+    Slow,
+    TooBig,
+}
+
+impl Fit {
+    pub fn label(self) -> &'static str {
+        match self {
+            Fit::Great => "Runs well on this computer",
+            Fit::Ok => "Will work, uses much of the memory",
+            Fit::Slow => "Will work, a bit slow",
+            Fit::TooBig => "Too large for this computer",
+        }
+    }
+}
+
+/// Static catalog entry.
+pub struct Entry {
+    pub id: &'static str,
+    pub role: ModelRole,
+    pub name: &'static str,
+    pub description: &'static str,
+    pub repo: &'static str,
+    pub file: &'static str,
+    /// Exact when `sha256` is Some, otherwise approximate (from the HF listing).
+    pub size_bytes: u64,
+    pub sha256: Option<&'static str>,
+    /// Default pick for the role when nothing better is recommended.
+    pub default: bool,
+}
+
+pub const CATALOG: &[Entry] = &[
+    Entry {
+        id: "gemma-4-e2b-qat-q4",
+        role: ModelRole::Chat,
+        name: "Gemma 4 E2B (small, fast)",
+        description: "Google's small assistant model. Quick answers, works on most laptops (8 GB memory is enough).",
+        repo: "unsloth/gemma-4-E2B-it-qat-GGUF",
+        file: "gemma-4-E2B-it-qat-UD-Q4_K_XL.gguf",
+        size_bytes: 2_620_000_000, // approximate
+        sha256: None,
+        default: true,
+    },
+    Entry {
+        id: "gemma-4-e4b-q4",
+        role: ModelRole::Chat,
+        name: "Gemma 4 E4B (smarter)",
+        description: "Larger version: better answers and writing, but slower. Needs 16 GB memory.",
+        repo: "unsloth/gemma-4-E4B-it-GGUF",
+        file: "gemma-4-E4B-it-Q4_K_M.gguf",
+        size_bytes: 4_980_000_000, // approximate
+        sha256: None,
+        default: false,
+    },
+    Entry {
+        id: "embeddinggemma-2-q8",
+        role: ModelRole::Embed,
+        name: "EmbeddingGemma 2 (search by meaning)",
+        description: "Lets search find documents by meaning, not just exact words. Small download.",
+        repo: "ggml-org/embeddinggemma-2-GGUF",
+        file: "embeddinggemma-2-Q8_0.gguf",
+        size_bytes: 309_855_456,
+        sha256: Some("2188ac1deca4b77dffefd603c2776a9d76d9d74ec01841392982ebb840b09135"),
+        default: true,
+    },
+    Entry {
+        id: "embeddinggemma-2-q4-lite",
+        role: ModelRole::Embed,
+        name: "EmbeddingGemma 2 Lite",
+        description: "Even smaller meaning-search model for computers with little memory. Slightly less accurate.",
+        repo: "unsloth/embeddinggemma-2-GGUF",
+        file: "embeddinggemma-2-UD-Q4_K_XL.gguf",
+        size_bytes: 176_000_000, // approximate
+        sha256: None,
+        default: false,
+    },
+];
+
+pub fn find(id: &str) -> Option<&'static Entry> {
+    CATALOG.iter().find(|e| e.id == id)
+}
+
+pub fn find_by_file(file_name: &str) -> Option<&'static Entry> {
+    CATALOG.iter().find(|e| e.file.eq_ignore_ascii_case(file_name))
+}
+
+pub fn download_url(e: &Entry) -> String {
+    format!("https://huggingface.co/{}/resolve/main/{}", e.repo, e.file)
+}
+
+const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+
+/// GB of memory a GGUF needs when loaded.
+pub fn required_gb(size_bytes: u64) -> f64 {
+    size_bytes as f64 / GIB * 1.15 + 1.0
+}
+
+/// Pure fit classifier. `unified` = Apple Silicon (Metal, unified memory). `accelerated` = any GPU.
+pub fn fit(size_bytes: u64, ram_gb: f64, unified: bool, accelerated: bool) -> Fit {
+    if ram_gb <= 0.0 {
+        return Fit::Ok;
+    }
+    let required = required_gb(size_bytes);
+    let budget = if unified { ram_gb * 0.70 } else { ram_gb * 0.50 };
+    let f = if required <= budget * 0.8 {
+        Fit::Great
+    } else if required <= budget {
+        Fit::Ok
+    } else if required <= ram_gb * 0.85 {
+        Fit::Slow
+    } else {
+        Fit::TooBig
+    };
+    // Without a GPU, big models answer slowly even when they fit.
+    if !accelerated && f == Fit::Great && size_bytes as f64 / GIB > 4.0 {
+        return Fit::Ok;
+    }
+    f
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CatalogModel {
+    pub id: String,
+    pub role: ModelRole,
+    pub name: String,
+    pub description: String,
+    pub repo: String,
+    pub file: String,
+    pub size_bytes: u64,
+    pub sha256: Option<String>,
+    pub fit: Fit,
+    pub fit_label: String,
+    pub recommended: bool,
+    pub installed: bool,
+}
+
+/// Catalog id recommended for this hardware and role.
+pub fn recommend(role: ModelRole, ram_gb: f64, unified: bool, accelerated: bool) -> &'static str {
+    match role {
+        ModelRole::Chat => {
+            let e4b = find("gemma-4-e4b-q4").unwrap();
+            if accelerated && ram_gb >= 15.5 && fit(e4b.size_bytes, ram_gb, unified, accelerated) == Fit::Great {
+                "gemma-4-e4b-q4"
+            } else {
+                "gemma-4-e2b-qat-q4"
+            }
+        }
+        ModelRole::Embed => {
+            if ram_gb > 0.0 && ram_gb < 6.0 {
+                "embeddinggemma-2-q4-lite"
+            } else {
+                "embeddinggemma-2-q8"
+            }
+        }
+    }
+}
+
+pub fn build(hw: &Hardware, models_dir: &Path) -> Vec<CatalogModel> {
+    let unified = hw.unified_memory();
+    let accelerated = hw.acceleration != super::hardware::Acceleration::Cpu;
+    CATALOG
+        .iter()
+        .map(|e| {
+            let f = fit(e.size_bytes, hw.ram_gb, unified, accelerated);
+            CatalogModel {
+                id: e.id.into(),
+                role: e.role,
+                name: e.name.into(),
+                description: e.description.into(),
+                repo: e.repo.into(),
+                file: e.file.into(),
+                size_bytes: e.size_bytes,
+                sha256: e.sha256.map(String::from),
+                fit: f,
+                fit_label: f.label().into(),
+                recommended: recommend(e.role, hw.ram_gb, unified, accelerated) == e.id,
+                installed: models_dir.join(e.file).is_file(),
+            }
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    const E2B: u64 = 2_620_000_000;
+    const E4B: u64 = 4_980_000_000;
+    const EMB: u64 = 309_855_456;
+
+    #[test]
+    fn required_formula() {
+        let r = required_gb(1024 * 1024 * 1024);
+        assert!((r - 2.15).abs() < 1e-9);
+    }
+
+    #[test]
+    fn fit_mac() {
+        assert_eq!(fit(E2B, 8.0, true, true), Fit::Great);
+        assert_eq!(fit(E4B, 8.0, true, true), Fit::Slow);
+        assert_eq!(fit(E4B, 16.0, true, true), Fit::Great);
+        assert_eq!(fit(EMB, 8.0, true, true), Fit::Great);
+    }
+
+    #[test]
+    fn fit_windows_cpu() {
+        assert_eq!(fit(E2B, 8.0, false, false), Fit::Ok);
+        assert_eq!(fit(E4B, 8.0, false, false), Fit::Slow);
+        assert_eq!(fit(E2B, 16.0, false, false), Fit::Great);
+        assert_eq!(fit(E4B, 16.0, false, false), Fit::Ok); // CPU big-model penalty
+        assert_eq!(fit(E2B, 4.0, false, false), Fit::TooBig);
+        assert_eq!(fit(E4B, 4.0, false, false), Fit::TooBig);
+    }
+
+    #[test]
+    fn recommendations() {
+        assert_eq!(recommend(ModelRole::Chat, 8.0, true, true), "gemma-4-e2b-qat-q4");
+        assert_eq!(recommend(ModelRole::Chat, 16.0, true, true), "gemma-4-e4b-q4");
+        assert_eq!(recommend(ModelRole::Chat, 16.0, false, false), "gemma-4-e2b-qat-q4");
+        assert_eq!(recommend(ModelRole::Chat, 32.0, false, false), "gemma-4-e2b-qat-q4");
+        assert_eq!(recommend(ModelRole::Embed, 8.0, false, false), "embeddinggemma-2-q8");
+        assert_eq!(recommend(ModelRole::Embed, 4.0, false, false), "embeddinggemma-2-q4-lite");
+    }
+
+    #[test]
+    fn catalog_sane() {
+        for role in [ModelRole::Chat, ModelRole::Embed] {
+            assert_eq!(CATALOG.iter().filter(|e| e.role == role && e.default).count(), 1);
+        }
+        assert!(CATALOG.iter().all(|e| e.file.ends_with(".gguf") && !e.file.contains("F16")));
+        assert_eq!(
+            download_url(find("embeddinggemma-2-q8").unwrap()),
+            "https://huggingface.co/ggml-org/embeddinggemma-2-GGUF/resolve/main/embeddinggemma-2-Q8_0.gguf"
+        );
+    }
+}
