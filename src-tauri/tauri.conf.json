@@ -12,9 +12,12 @@
   "app": {
     "windows": [
       {
-        "title": "officebuddy",
-        "width": 800,
-        "height": 600
+        "title": "OfficeBuddy",
+        "width": 1400,
+        "height": 900,
+        "minWidth": 900,
+        "minHeight": 560,
+        "dragDropEnabled": true
       }
     ],
     "security": {
