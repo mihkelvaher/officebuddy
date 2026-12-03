@@ -26,16 +26,18 @@ export type SaveResult = { ok: true; mtime: number } | { ok: false; reload: bool
 /**
  * Write with an mtime check. `write(expected)` must pass `expected` as expectedMtime to the backend.
  * On CONFLICT asks: Keep my version (overwrite) / Reload from disk / Cancel.
- * Other errors are shown and reported as { ok: false }.
+ * Errors the caller handles with another save method can be rethrown. All others are shown here.
  */
 export async function saveChecked(
   name: string,
   expectedMtime: number | null,
   write: (expected: number | null) => Promise<number>,
+  rethrow?: (error: unknown) => boolean,
 ): Promise<SaveResult> {
   try {
     return { ok: true, mtime: await write(expectedMtime) };
   } catch (e) {
+    if (rethrow?.(e)) throw e;
     if (!isConflict(e)) {
       ui.error(t("editor.err.save"), e);
       return { ok: false, reload: false };
@@ -51,6 +53,7 @@ export async function saveChecked(
   try {
     return { ok: true, mtime: await write(null) };
   } catch (e) {
+    if (rethrow?.(e)) throw e;
     ui.error(t("editor.err.save"), e);
     return { ok: false, reload: false };
   }

@@ -6,14 +6,15 @@
   import { Table, TableRow, TableCell, TableHeader } from "@tiptap/extension-table";
   import type { Mark, Node as PMNode } from "@tiptap/pm/model";
   import { TextSelection } from "@tiptap/pm/state";
-  import { duplicatePath, readBinaryFile, writeBinaryFile } from "$lib/api";
+  import { duplicatePath, readBinaryFile, writeBinaryFile, writeDocxText } from "$lib/api";
   import { workspace, type EditorTab } from "$lib/stores/workspace.svelte";
-  import { ui } from "$lib/stores/ui.svelte";
+  import { errText, ui } from "$lib/stores/ui.svelte";
   import Icon from "$lib/workbench/Icon.svelte";
   import { basename } from "$lib/workbench/paths";
   import { buildDocx } from "./docxExport";
   import { docText, findRange, findUnique, subRange } from "./pmText";
-  import { inspectDocx, type DocxFeature } from "./docxInspect";
+  import { changedBlocks, difference, docxEdits } from "./docxEdits";
+  import { inspectDocx, readDocxParagraphs, type DocxFeature } from "./docxInspect";
   import { fileMtime, isTooLarge, saveChecked } from "./fileSync";
   import TooLarge from "./TooLarge.svelte";
   import { t, tn } from "$lib/i18n";
@@ -24,6 +25,9 @@
   let host = $state<HTMLDivElement>();
   let editor: Editor | null = null;
   let saved: PMNode | null = null;
+  let original: string[] | null = null;
+  let structure = 0;
+  let savedStructure = 0;
   let loading = $state(true);
   let error = $state<string | null>(null);
   let lossy = $state<DocxFeature[]>([]); // content of the original file a save from here would drop
@@ -52,9 +56,10 @@
       // mtime first: if the file changes while we read it, the next save reports a conflict instead of overwriting
       const mt = await fileMtime(tab.path);
       const bytes = await readBinaryFile(tab.path);
+      const paragraphs = await readDocxParagraphs(tab.path).catch(() => null);
       const mammoth = (await import("mammoth")).default;
       const arrayBuffer = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer;
-      const res = await mammoth.convertToHtml({ arrayBuffer });
+      const res = await mammoth.convertToHtml({ arrayBuffer }, { ignoreEmptyParagraphs: false });
       const html = res.value;
       const l = new Set(await inspectDocx(bytes));
       if (/<img\b/i.test(html)) l.add("images");
@@ -65,11 +70,14 @@
       lossy = order.filter((f) => l.has(f));
       mtime = mt;
       if (editor) {
-        editor.commands.setContent(html, { emitUpdate: false });
+        editor.commands.setContent(html, { emitUpdate: false, parseOptions: { preserveWhitespace: "full" } });
       } else {
         createEditor(html);
       }
       saved = editor!.state.doc;
+      original = paragraphs;
+      savedStructure = structure;
+      showNotice = false;
       workspace.setDirty(tab.id, false);
     } catch (e) {
       error = String(e);
@@ -89,11 +97,14 @@
         TableCell,
       ],
       content: html,
+      parseOptions: { preserveWhitespace: "full" },
       editorProps: { attributes: { class: "doc-page", spellcheck: "true" } },
       onUpdate: ({ editor: ed }) => {
         workspace.setDirty(tab.id, !saved || !ed.state.doc.eq(saved));
       },
-      onTransaction: () => {
+      onTransaction: ({ transaction, appendedTransactions, editor: ed }) => {
+        if ([transaction, ...appendedTransactions].some(changedBlocks)) structure++;
+        if (structure !== savedStructure && saved && ed.state.doc.eq(saved)) savedStructure = structure;
         tickN++;
       },
       onSelectionUpdate: ({ editor: ed }) => reportSel(ed),
@@ -123,24 +134,73 @@
     });
   }
 
-  async function buildBytes(): Promise<Uint8Array | null> {
-    if (!editor) return null;
-    try {
-      return await buildDocx(editor.getJSON());
-    } catch (e) {
-      ui.error(t("editor.err.save"), e);
-      return null;
-    }
+  const needsRebuild = (e: unknown) => errText(e).startsWith("DOCX_REBUILD:");
+  const editsFor = (doc: PMNode) =>
+    saved && original && structure === savedStructure ? docxEdits(saved, doc, original) : null;
+
+  // A second edit can arrive while a snapshot or export is being written.
+  function markSaved(doc: PMNode, revision: number) {
+    saved = doc;
+    savedStructure = revision;
+    const clean = editor?.state.doc.eq(doc) ?? false;
+    workspace.setDirty(tab.id, !clean);
+    return clean;
   }
 
-  /** Write into a new file (Save as copy) — no mtime check, the file was just created. */
-  async function writeTo(path: string): Promise<boolean> {
+  function warning() {
+    return lossy.length
+      ? t("editor.docx.lossy.text", { what: lossyText() })
+      : t("editor.docx.rebuild");
+  }
+
+  async function save(): Promise<boolean> {
+    if (!editor || saving || loading) return false;
+    const doc = editor.state.doc;
+    const revision = structure;
+    const edits = editsFor(doc);
     saving = true;
     try {
-      const bytes = await buildBytes();
-      if (!bytes) return false;
-      await writeBinaryFile(path, bytes);
-      return true;
+      if (edits !== null) {
+        try {
+          const result = await saveChecked(tab.name, mtime, (exp) => writeDocxText(tab.path, edits, exp), needsRebuild);
+          if (!result.ok) {
+            if (result.reload) await load();
+            return false;
+          }
+          mtime = result.mtime;
+          for (const edit of edits) original![edit.paragraphIndex] = edit.newText;
+          showNotice = false;
+          ui.toast(t("editor.docx.kept"), "ok");
+          return markSaved(doc, revision);
+        } catch (e) {
+          if (!needsRebuild(e)) throw e;
+          if (!lossy.includes("fields") && errText(e).includes("Word field")) lossy = [...lossy, "fields"];
+        }
+      }
+      const choice = await ui.choose(t("editor.docx.lossy.title"), warning(), [
+        { id: "cancel", label: t("common.cancel") },
+        { id: "save", label: t("editor.docx.saveAnyway") },
+        { id: "copy", label: t("editor.docx.saveCopy"), kind: "primary" },
+      ]);
+      if (choice === "cancel") return false;
+      if (choice === "copy") {
+        await writeCopy(doc, null, true);
+        return false;
+      }
+      const bytes = await buildDocx(doc.toJSON());
+      const result = await saveChecked(tab.name, mtime, (exp) => writeBinaryFile(tab.path, bytes, exp));
+      if (!result.ok) {
+        if (result.reload) await load();
+        return false;
+      }
+      mtime = result.mtime;
+      // The exporter can add empty paragraphs after tables. Verify its actual output on the next save.
+      original = await readDocxParagraphs(tab.path).catch(() => null);
+      lossy = [];
+      try {
+        if (!localStorage.getItem(NOTICE_KEY)) showNotice = true;
+      } catch {}
+      return markSaved(doc, revision);
     } catch (e) {
       ui.error(t("editor.err.save"), e);
       return false;
@@ -149,57 +209,37 @@
     }
   }
 
-  async function save(): Promise<boolean> {
-    if (!editor) return false;
-    if (lossy.length) {
-      // "Save as copy" is the default (focused) choice: the original file stays untouched
-      const r = await ui.choose(
-        t("editor.docx.lossy.title"),
-        t("editor.docx.lossy.text", { what: lossyText() }),
-        [
-          { id: "cancel", label: t("common.cancel") },
-          { id: "save", label: t("editor.docx.saveAnyway") },
-          { id: "copy", label: t("editor.docx.saveCopy"), kind: "primary" },
-        ],
-      );
-      if (r === "cancel") return false;
-      if (r === "copy") {
-        await saveAsCopy();
-        return false;
+  async function writeCopy(doc: PMNode, edits: ReturnType<typeof docxEdits>, confirmed = false) {
+    const confirmCopy = () => ui.confirm(t("editor.docx.lossy.title"), warning(), t("editor.docx.saveCopy"));
+    if (!edits && !confirmed && !(await confirmCopy())) return;
+    const path = await duplicatePath(tab.path);
+    if (edits) {
+      try {
+        await writeDocxText(path, edits);
+      } catch (e) {
+        if (!needsRebuild(e)) throw e;
+        if (!(await confirmCopy())) {
+          ui.toast(t("editor.docx.copyOriginal", { name: basename(path) }));
+          return;
+        }
+        edits = null;
       }
     }
-    const doc = editor.state.doc;
-    saving = true;
-    try {
-      const bytes = await buildBytes();
-      if (!bytes) return false;
-      const r = await saveChecked(tab.name, mtime, (exp) => writeBinaryFile(tab.path, bytes, exp));
-      if (!r.ok) {
-        if (r.reload) await load();
-        return false;
-      }
-      mtime = r.mtime;
-    } finally {
-      saving = false;
-    }
-    saved = doc;
-    lossy = [];
-    if (editor) workspace.setDirty(tab.id, !editor.state.doc.eq(doc));
-    try {
-      if (!localStorage.getItem(NOTICE_KEY)) showNotice = true;
-    } catch {}
-    return true;
+    if (!edits) await writeBinaryFile(path, await buildDocx(doc.toJSON()));
+    ui.toast(t("editor.docx.copySaved", { name: basename(path) }), "ok");
+    await workspace.openFile(path, null, false);
   }
 
   async function saveAsCopy() {
+    if (!editor || saving || loading) return;
+    saving = true;
     try {
-      const np = await duplicatePath(tab.path);
-      if (await writeTo(np)) {
-        ui.toast(t("editor.docx.copySaved", { name: basename(np) }), "ok");
-        await workspace.openFile(np, null, false);
-      }
+      const doc = editor.state.doc;
+      await writeCopy(doc, editsFor(doc));
     } catch (e) {
       ui.error(t("editor.docx.err.copy"), e);
+    } finally {
+      saving = false;
     }
   }
 
@@ -221,18 +261,14 @@
     const { state } = editor;
     const m = findUnique(state.doc, oldText);
     if (!m) return false;
-    const max = Math.min(oldText.length, newText.length);
-    let pre = 0;
-    while (pre < max && oldText[pre] === newText[pre]) pre++;
-    let suf = 0;
-    while (suf < max - pre && oldText[oldText.length - 1 - suf] === newText[newText.length - 1 - suf]) suf++;
-    if (pre === oldText.length && pre === newText.length) return true; // nothing to change
-    const r = subRange(m, pre, oldText.length - suf);
+    const { start, oldEnd, newEnd } = difference(oldText, newText);
+    if (start === oldText.length && start === newText.length) return true;
+    const r = subRange(m, start, oldEnd);
     if (!r) return false;
-    const mid = newText.slice(pre, newText.length - suf);
+    const mid = newText.slice(start, newEnd);
     const schema = state.schema;
     const rFrom = state.doc.resolve(r.from);
-    const marks: readonly Mark[] = (r.from === r.to ? rFrom.marks() : rFrom.marksAcross(state.doc.resolve(r.to))) ?? rFrom.marks();
+    const marks: readonly Mark[] = rFrom.nodeAfter?.marks ?? rFrom.nodeBefore?.marks ?? [];
     const tr = state.tr.setStoredMarks(null);
     if (r.to > r.from) tr.delete(r.from, r.to);
     let pos = r.from;
@@ -245,7 +281,7 @@
         if (j > 0) {
           const br = schema.nodes.hardBreak;
           if (br) {
-            tr.insert(pos, br.create());
+            tr.insert(pos, br.create(null, null, marks));
             pos += 1;
           } else {
             line = " " + line;
@@ -357,11 +393,6 @@
       <button class="btn ghost small" onclick={() => (ui.historyPath = tab.path)}>{t("versions.title")}</button>
       <button class="icon-btn" title={t("common.dismiss")} onclick={dismissNotice}><Icon name="close" size={14} /></button>
     </div>
-  {:else if lossy.length && !loading}
-    <div class="notice warn">
-      <Icon name="warning" size={15} />
-      <span>{t("editor.docx.lossy.warn", { what: lossyText(), button: t("editor.docx.saveCopy") })}</span>
-    </div>
   {/if}
   {#if error && isTooLarge(error)}
     <TooLarge {tab} />
@@ -444,9 +475,6 @@
     padding: 6px 10px 6px 14px;
     background: var(--accent-soft);
     border-bottom: 1px solid var(--border);
-  }
-  .notice.warn {
-    background: color-mix(in srgb, var(--warn) 14%, var(--bg));
   }
   .notice span {
     flex: 1;

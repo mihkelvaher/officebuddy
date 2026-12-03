@@ -643,6 +643,23 @@ const handlers: Record<string, (a: Args) => unknown> = {
     }
     return touch(n);
   },
+  write_slide_text: (a) => {
+    const n = need(a.path);
+    if (!n.slides) throw "Could not read this presentation";
+    for (const e of a.edits as { slide: number; oldText: string; newText: string }[]) {
+      const sl = n.slides[e.slide - 1];
+      if (!sl) throw `Slide ${e.slide} not found`;
+      if (sl.title === e.oldText) sl.title = e.newText;
+      else if (sl.text.includes(e.oldText)) sl.text = sl.text.replace(e.oldText, e.newText);
+      else throw "The text to change was not found on that slide";
+    }
+    return touch(n);
+  },
+  // The mock can't parse real .docx zips: make the editor use its fallback (full rebuild) path.
+  read_docx_paragraphs: () => {
+    throw "Not available in the browser preview";
+  },
+  write_docx_text: (a) => touch(need(a.path)),
   read_slides: (a) => {
     const n = need(a.path);
     if (!n.slides) throw "Could not read this presentation";

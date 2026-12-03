@@ -1,5 +1,6 @@
 //! Spreadsheet editing and presentation previews.
 mod csv;
+pub mod docx;
 mod slides {
     include!("slides.rs");
     pub mod pptx {

@@ -1,3 +1,5 @@
+import { invoke } from "@tauri-apps/api/core";
+
 // Finds what a .docx contains that the simple editor can't keep when it re-writes the file.
 // Reads the zip central directory (entry names are plain text) and, when the browser can inflate
 // ("deflate-raw" DecompressionStream), also looks inside word/document.xml.
@@ -89,3 +91,6 @@ export async function inspectDocx(bytes: Uint8Array): Promise<DocxFeature[]> {
   const order: DocxFeature[] = ["headers", "footnotes", "comments", "textboxes", "images", "fonts", "tracked", "fields"];
   return order.filter((f) => found.has(f));
 }
+
+/** Opening paragraph order in the main document body, including empty and table-cell paragraphs. */
+export const readDocxParagraphs = (path: string) => invoke<string[]>("read_docx_paragraphs", { path });

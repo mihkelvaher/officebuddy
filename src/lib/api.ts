@@ -321,3 +321,7 @@ export const listLanguages = () => invoke<LanguageInfo[]>("list_languages");
 export const analyzeText = (text: string) => invoke<{ token: string; terms: string[] }[]>("analyze_text", { text });
 
 export type { UnlistenFn };
+
+export const writeDocxText = (
+  path: string, edits: { paragraphIndex: number; oldText: string; newText: string }[], expectedMtime?: number | null,
+) => invoke<number>("write_docx_text", { path, edits, expectedMtime: expectedMtime ?? null });
