@@ -4,10 +4,20 @@
     <meta charset="utf-8" />
     <link rel="icon" href="%sveltekit.assets%/favicon.png" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>Tauri + SvelteKit + Typescript App</title>
+    <title>OfficeBuddy</title>
+    <script>
+      // Apply the theme before first paint to avoid a white flash in dark mode.
+      (function () {
+        try {
+          var pref = localStorage.getItem("ob.theme") || "system";
+          var dark = pref === "dark" || (pref === "system" && matchMedia("(prefers-color-scheme: dark)").matches);
+          document.documentElement.setAttribute("data-theme", dark ? "dark" : "light");
+        } catch (e) {}
+      })();
+    </script>
     %sveltekit.head%
   </head>
-  <body data-sveltekit-preload-data="hover">
+  <body>
     <div style="display: contents">%sveltekit.body%</div>
   </body>
 </html>

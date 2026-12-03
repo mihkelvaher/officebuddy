@@ -51,7 +51,7 @@ rust-stemmers = "1"
 log = "0.4"
 half = "2"
 base64 = "0.22"
-tantivy-stemmers = "0.4"
+tantivy-stemmers = { version = "0.4", features = ["estonian_freienthal"] }
 encoding_rs = "0.8"
 tokio-util = "0.7"
 fs_extra = "1"
@@ -62,5 +62,5 @@ fs_extra = "1"
 codegen-units = 1
 lto = true
 opt-level = 3
-panic = "abort"
+panic = "unwind" # extract uses catch_unwind for PDF parser panics
 strip = true

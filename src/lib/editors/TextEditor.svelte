@@ -1,0 +1,464 @@
+<script lang="ts">
+  import { onMount } from "svelte";
+  import { EditorState, Compartment, StateField, StateEffect, RangeSetBuilder, type Text, type Extension } from "@codemirror/state";
+  import {
+    EditorView,
+    keymap,
+    lineNumbers,
+    highlightActiveLine,
+    highlightActiveLineGutter,
+    drawSelection,
+    Decoration,
+    WidgetType,
+    type DecorationSet,
+  } from "@codemirror/view";
+  import { defaultKeymap, history, historyKeymap, indentWithTab } from "@codemirror/commands";
+  import { search, searchKeymap, highlightSelectionMatches, openSearchPanel } from "@codemirror/search";
+  import { syntaxHighlighting, defaultHighlightStyle, bracketMatching } from "@codemirror/language";
+  import { markdown } from "@codemirror/lang-markdown";
+  import { json } from "@codemirror/lang-json";
+  import { html } from "@codemirror/lang-html";
+  import { xml } from "@codemirror/lang-xml";
+  import { readTextFile, writeTextFile, type EditProposal } from "$lib/api";
+  import { workspace, type EditorTab, type Locator } from "$lib/stores/workspace.svelte";
+  import { proposals } from "$lib/stores/proposals.svelte";
+  import { ui } from "$lib/stores/ui.svelte";
+  import Icon from "$lib/workbench/Icon.svelte";
+  import { extOf } from "$lib/workbench/paths";
+
+  let { tab, active }: { tab: EditorTab; active: boolean } = $props();
+
+  let host = $state<HTMLDivElement>();
+  let view: EditorView | null = null;
+  let saved: Text | null = null;
+  let loading = $state(true);
+  let error = $state<string | null>(null);
+  let encoding = $state("utf-8");
+  let wrap = $state(true);
+  let preview = $state(false);
+  let previewHtml = $state("");
+  const isMd = $derived(tab.kind === "markdown");
+  const wrapComp = new Compartment();
+
+  function langFor(path: string): Extension {
+    const ext = extOf(path);
+    if (ext === "md" || ext === "markdown" || ext === "mdown") return markdown();
+    if (ext === "json" || ext === "jsonc") return json();
+    if (ext === "html" || ext === "htm") return html();
+    if (ext === "xml" || ext === "svg") return xml();
+    return [];
+  }
+
+  // ── AI proposal decorations (pending hunks with inline Keep / Undo) ──
+  const setProposals = StateEffect.define<DecorationSet>();
+  const proposalField = StateField.define<DecorationSet>({
+    create: () => Decoration.none,
+    update(deco, tr) {
+      for (const e of tr.effects) if (e.is(setProposals)) return e.value;
+      return deco.map(tr.changes);
+    },
+    provide: (f) => EditorView.decorations.from(f),
+  });
+
+  class HunkWidget extends WidgetType {
+    proposalId: string;
+    hunkId: string;
+    newText: string;
+    constructor(proposalId: string, hunkId: string, newText: string) {
+      super();
+      this.proposalId = proposalId;
+      this.hunkId = hunkId;
+      this.newText = newText;
+    }
+    eq(o: HunkWidget) {
+      return o.hunkId === this.hunkId && o.newText === this.newText;
+    }
+    toDOM() {
+      const w = document.createElement("span");
+      w.className = "cm-hunk";
+      const ins = document.createElement("span");
+      ins.className = "cm-hunk-new";
+      ins.textContent = this.newText;
+      w.appendChild(ins);
+      const mk = (label: string, cls: string, decision: "accepted" | "rejected") => {
+        const b = document.createElement("button");
+        b.className = "cm-hunk-btn " + cls;
+        b.textContent = label;
+        b.onmousedown = (e) => e.preventDefault();
+        b.onclick = (e) => {
+          e.preventDefault();
+          void proposals.decide(this.proposalId, { [this.hunkId]: decision });
+        };
+        return b;
+      };
+      w.appendChild(mk("Keep", "keep", "accepted"));
+      w.appendChild(mk("Undo", "undo", "rejected"));
+      return w;
+    }
+    ignoreEvent() {
+      return true;
+    }
+  }
+
+  function buildProposalDecos(doc: Text, list: EditProposal[]): DecorationSet {
+    const text = doc.toString();
+    const ranges: { from: number; to: number; p: string; h: string; nt: string }[] = [];
+    for (const p of list) {
+      for (const h of p.hunks) {
+        if (h.status !== "pending" || h.oldText == null || h.newText == null || !h.oldText) continue;
+        const i = text.indexOf(h.oldText);
+        if (i < 0) continue;
+        ranges.push({ from: i, to: i + h.oldText.length, p: p.id, h: h.id, nt: h.newText });
+      }
+    }
+    ranges.sort((a, b) => a.from - b.from);
+    const b = new RangeSetBuilder<Decoration>();
+    let last = -1;
+    for (const r of ranges) {
+      if (r.from < last) continue;
+      b.add(r.from, r.to, Decoration.mark({ class: "cm-hunk-old" }));
+      b.add(r.to, r.to, Decoration.widget({ widget: new HunkWidget(r.p, r.h, r.nt), side: 1 }));
+      last = r.to;
+    }
+    return b.finish();
+  }
+
+  const pending = $derived(proposals.forPath(tab.path));
+  $effect(() => {
+    const list = pending;
+    if (!view || loading) return;
+    view.dispatch({ effects: setProposals.of(buildProposalDecos(view.state.doc, list)) });
+  });
+
+  // ── selection / cursor reporting ──
+  function report(state: EditorState) {
+    const sel = state.selection.main;
+    const line = state.doc.lineAt(sel.head);
+    const n = Math.abs(sel.to - sel.from);
+    if (active) ui.cursorInfo = `Ln ${line.number}, Col ${sel.head - line.from + 1}${n ? ` (${n} selected)` : ""}`;
+    if (!n) {
+      workspace.reportSelection(null);
+      return;
+    }
+    const a = state.doc.lineAt(sel.from).number;
+    const b = state.doc.lineAt(sel.to).number;
+    workspace.reportSelection({
+      kind: "selection",
+      path: tab.path,
+      text: state.sliceDoc(sel.from, sel.to),
+      label: a === b ? `${tab.name}: line ${a}` : `${tab.name}: lines ${a}-${b}`,
+    });
+  }
+
+  function createView(text: string) {
+    const state = EditorState.create({
+      doc: text,
+      extensions: [
+        lineNumbers(),
+        highlightActiveLineGutter(),
+        highlightActiveLine(),
+        drawSelection(),
+        history(),
+        bracketMatching(),
+        highlightSelectionMatches(),
+        search({ top: true }),
+        syntaxHighlighting(defaultHighlightStyle, { fallback: true }),
+        keymap.of([...searchKeymap, ...historyKeymap, ...defaultKeymap, indentWithTab]),
+        wrapComp.of(wrap ? EditorView.lineWrapping : []),
+        langFor(tab.path),
+        proposalField,
+        flashField,
+        EditorView.updateListener.of((u) => {
+          if (u.docChanged) {
+            workspace.setDirty(tab.id, !saved || !u.state.doc.eq(saved));
+            if (preview) renderPreview();
+          }
+          if (u.selectionSet || u.docChanged || u.focusChanged) report(u.state);
+        }),
+        theme,
+      ],
+    });
+    view = new EditorView({ state, parent: host! });
+    saved = state.doc;
+  }
+
+  const theme = EditorView.theme({
+    "&": { height: "100%", fontSize: "13.5px", backgroundColor: "var(--bg)", color: "var(--fg)" },
+    ".cm-scroller": { fontFamily: "var(--font-mono)", lineHeight: "1.6" },
+    ".cm-content": { padding: "12px 0", caretColor: "var(--fg)" },
+    ".cm-line": { padding: "0 16px 0 8px" },
+    ".cm-gutters": { backgroundColor: "var(--bg)", color: "var(--fg-2)", border: "none", opacity: "0.7" },
+    ".cm-activeLine": { backgroundColor: "var(--hover)" },
+    ".cm-activeLineGutter": { backgroundColor: "transparent", color: "var(--fg)" },
+    "&.cm-focused": { outline: "none" },
+    ".cm-selectionBackground, &.cm-focused .cm-selectionBackground": { backgroundColor: "var(--selected) !important" },
+    ".cm-cursor": { borderLeftColor: "var(--fg)" },
+    ".cm-panels": { backgroundColor: "var(--bg-2)", color: "var(--fg)", borderColor: "var(--border)" },
+    ".cm-panels input, .cm-panels button": { fontFamily: "var(--font)", fontSize: "12px" },
+    ".cm-textfield": { border: "1px solid var(--border)", borderRadius: "4px", background: "var(--bg)", padding: "3px 6px" },
+    ".cm-button": { backgroundImage: "none", background: "var(--bg)", border: "1px solid var(--border)", borderRadius: "4px" },
+    ".cm-searchMatch": { backgroundColor: "color-mix(in srgb, var(--warn) 30%, transparent)" },
+    ".cm-searchMatch-selected": { backgroundColor: "color-mix(in srgb, var(--warn) 55%, transparent)" },
+    ".cm-hunk-old": { backgroundColor: "var(--diff-del)", textDecoration: "line-through", textDecorationColor: "var(--danger)" },
+    ".cm-hunk": { fontFamily: "var(--font)" },
+    ".cm-hunk-new": { backgroundColor: "var(--diff-add)", fontFamily: "var(--font-mono)", whiteSpace: "pre-wrap" },
+    ".cm-hunk-btn": {
+      marginLeft: "4px",
+      fontSize: "11px",
+      padding: "0 6px",
+      borderRadius: "4px",
+      border: "1px solid var(--border)",
+      background: "var(--bg)",
+      color: "var(--fg)",
+      cursor: "pointer",
+    },
+    ".cm-hunk-btn.keep": { background: "var(--ok)", color: "#fff", borderColor: "var(--ok)" },
+    ".cm-flash": { backgroundColor: "color-mix(in srgb, var(--accent) 30%, transparent)", transition: "background 1s" },
+  });
+
+  // brief highlight of a range
+  const flashEffect = StateEffect.define<{ from: number; to: number } | null>();
+  const flashField = StateField.define<DecorationSet>({
+    create: () => Decoration.none,
+    update(deco, tr) {
+      for (const e of tr.effects)
+        if (e.is(flashEffect)) return e.value ? Decoration.set([Decoration.mark({ class: "cm-flash" }).range(e.value.from, e.value.to)]) : Decoration.none;
+      return deco.map(tr.changes);
+    },
+    provide: (f) => EditorView.decorations.from(f),
+  });
+
+  function flash(from: number, to: number) {
+    if (!view) return;
+    view.dispatch({ effects: flashEffect.of({ from, to }), selection: { anchor: from, head: to }, scrollIntoView: true });
+    view.dispatch({ effects: EditorView.scrollIntoView(from, { y: "center" }) });
+    setTimeout(() => view?.dispatch({ effects: flashEffect.of(null) }), 1600);
+  }
+
+  async function load() {
+    loading = true;
+    error = null;
+    try {
+      const f = await readTextFile(tab.path);
+      encoding = f.encoding;
+      if (view) {
+        view.dispatch({ changes: { from: 0, to: view.state.doc.length, insert: f.text } });
+        saved = view.state.doc;
+        workspace.setDirty(tab.id, false);
+      } else {
+        createView(f.text);
+      }
+      loading = false;
+      if (preview) renderPreview();
+    } catch (e) {
+      error = String(e);
+      loading = false;
+    }
+  }
+
+  async function save(): Promise<boolean> {
+    if (!view) return false;
+    const doc = view.state.doc;
+    try {
+      await writeTextFile(tab.path, doc.toString());
+      saved = doc;
+      workspace.setDirty(tab.id, !view.state.doc.eq(doc));
+      return true;
+    } catch (e) {
+      ui.error("Could not save", e);
+      return false;
+    }
+  }
+
+  function reveal(loc: Locator) {
+    if (!view) return;
+    const line = Number(loc.line);
+    if (Number.isFinite(line) && line > 0) {
+      const l = view.state.doc.line(Math.min(view.state.doc.lines, Math.floor(line)));
+      flash(l.from, l.to);
+    }
+  }
+
+  async function renderPreview() {
+    if (!view) return;
+    const [{ marked }, DOMPurify] = await Promise.all([import("marked"), import("dompurify")]);
+    const raw = await marked.parse(view.state.doc.toString(), { gfm: true });
+    previewHtml = DOMPurify.default.sanitize(raw);
+  }
+
+  function togglePreview() {
+    preview = !preview;
+    if (preview) void renderPreview();
+    else queueMicrotask(() => view?.focus());
+  }
+
+  function toggleWrap() {
+    wrap = !wrap;
+    view?.dispatch({ effects: wrapComp.reconfigure(wrap ? EditorView.lineWrapping : []) });
+  }
+
+  onMount(() => {
+    let unregister: (() => void) | null = null;
+    load().then(() => {
+      if (!view) return;
+      unregister = workspace.register(tab.id, {
+        getText: () => view?.state.doc.toString() ?? "",
+        applyEdit(oldText, newText) {
+          if (!view) return false;
+          const i = view.state.doc.toString().indexOf(oldText);
+          if (i < 0 || !oldText) return false;
+          view.dispatch({ changes: { from: i, to: i + oldText.length, insert: newText } });
+          return true;
+        },
+        highlight(text) {
+          if (!view) return;
+          const i = view.state.doc.toString().indexOf(text);
+          if (i >= 0) flash(i, i + text.length);
+        },
+        reveal,
+        save,
+        reload: load,
+        focus: () => view?.focus(),
+      });
+      if (pending.length) view.dispatch({ effects: setProposals.of(buildProposalDecos(view.state.doc, pending)) });
+    });
+    return () => {
+      unregister?.();
+      view?.destroy();
+      view = null;
+    };
+  });
+
+  $effect(() => {
+    if (active && view && !preview) {
+      queueMicrotask(() => {
+        view?.requestMeasure();
+        report(view!.state);
+      });
+    }
+  });
+</script>
+
+<div class="text-editor">
+  <div class="toolbar">
+    {#if encoding && encoding.toLowerCase() !== "utf-8"}
+      <span class="muted small" title="The file was read with this text encoding. It will be saved as UTF-8.">{encoding}</span>
+    {/if}
+    <span class="grow"></span>
+    <button class="icon-btn" title="Find (Ctrl/⌘ F)" onclick={() => view && openSearchPanel(view)} disabled={preview}>
+      <Icon name="search" size={15} />
+    </button>
+    <button class="tb-btn" class:on={wrap} onclick={toggleWrap} title="Wrap long lines" disabled={preview}>Wrap</button>
+    {#if isMd}
+      <button class="tb-btn" class:on={preview} onclick={togglePreview} title="Show formatted preview">
+        <Icon name={preview ? "edit" : "eye"} size={14} />
+        {preview ? "Edit" : "Preview"}
+      </button>
+    {/if}
+  </div>
+  {#if error}
+    <div class="msg">Could not open this file: {error}</div>
+  {/if}
+  <div class="cm-host" class:hidden={preview} bind:this={host}></div>
+  {#if preview}
+    <div class="md-preview selectable">{@html previewHtml}</div>
+  {/if}
+</div>
+
+<style>
+  .text-editor {
+    flex: 1;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+  }
+  .toolbar {
+    flex: none;
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    height: 32px;
+    padding: 0 8px 0 14px;
+    border-bottom: 1px solid var(--border);
+  }
+  .grow {
+    flex: 1;
+  }
+  .small {
+    font-size: 11px;
+  }
+  .tb-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    height: 24px;
+    padding: 0 9px;
+    border: 1px solid transparent;
+    border-radius: var(--radius);
+    background: transparent;
+    color: var(--fg-2);
+    font-size: 12px;
+  }
+  .tb-btn:hover {
+    background: var(--hover);
+    color: var(--fg);
+  }
+  .tb-btn.on {
+    color: var(--fg);
+    border-color: var(--border);
+    background: var(--bg-2);
+  }
+  .cm-host {
+    flex: 1;
+    min-height: 0;
+    overflow: hidden;
+  }
+  .cm-host :global(.cm-editor) {
+    height: 100%;
+  }
+  .hidden {
+    display: none;
+  }
+  .msg {
+    padding: 16px;
+    color: var(--danger);
+  }
+  .md-preview {
+    flex: 1;
+    min-height: 0;
+    overflow: auto;
+    padding: 28px 40px 60px;
+    max-width: 860px;
+    width: 100%;
+    margin: 0 auto;
+    font-size: 14.5px;
+    line-height: 1.65;
+  }
+  .md-preview :global(pre),
+  .md-preview :global(code) {
+    font-family: var(--font-mono);
+    background: var(--bg-2);
+    border-radius: 4px;
+  }
+  .md-preview :global(pre) {
+    padding: 10px 12px;
+    overflow: auto;
+  }
+  .md-preview :global(table) {
+    border-collapse: collapse;
+  }
+  .md-preview :global(td),
+  .md-preview :global(th) {
+    border: 1px solid var(--border);
+    padding: 4px 8px;
+  }
+  .md-preview :global(blockquote) {
+    margin-left: 0;
+    padding-left: 14px;
+    border-left: 3px solid var(--border);
+    color: var(--fg-2);
+  }
+  .md-preview :global(a) {
+    color: var(--accent);
+  }
+</style>

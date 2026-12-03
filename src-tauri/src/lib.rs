@@ -8,6 +8,7 @@ pub mod fs_ops;
 pub mod indexer;
 pub mod lang;
 pub mod llm;
+pub mod office;
 pub mod paths;
 pub mod search;
 pub mod settings;
@@ -25,7 +26,13 @@ fn get_settings(state: tauri::State<'_, Arc<AppState>>) -> settings::Settings {
 
 #[tauri::command]
 fn save_settings(state: tauri::State<'_, Arc<AppState>>, settings: settings::Settings) -> error::CmdResult<()> {
+    let langs_changed = state.settings.read().languages != settings.languages;
+    state.llm.update_settings(&settings);
+    if langs_changed {
+        *state.lang.write() = lang::LangRegistry::new(&settings.languages, &state.paths);
+    }
     state.save_settings(settings)?;
+    state.indexer.notify_settings_changed();
     Ok(())
 }
 
@@ -70,12 +77,56 @@ pub fn run() {
             save_settings,
             data_dir,
             set_open_files,
-            // fs_ops
-            // versions
-            // indexer
-            // search
-            // llm
-            // chat
+            fs_ops::list_dir,
+            fs_ops::create_file,
+            fs_ops::create_dir,
+            fs_ops::rename_path,
+            fs_ops::move_paths,
+            fs_ops::duplicate_path,
+            fs_ops::trash_paths,
+            fs_ops::reveal_in_os,
+            fs_ops::open_with_os,
+            fs_ops::read_text_file,
+            fs_ops::write_text_file,
+            fs_ops::read_binary_file,
+            fs_ops::write_binary_file,
+            fs_ops::watch_paths,
+            versions::list_versions,
+            versions::snapshot_version,
+            versions::restore_version,
+            versions::read_version_text,
+            versions::delete_version,
+            office::read_workbook,
+            office::write_cells,
+            office::read_slides,
+            lang::list_languages,
+            lang::analyze_text,
+            indexer::commands::list_index_roots,
+            indexer::commands::add_index_root,
+            indexer::commands::remove_index_root,
+            indexer::commands::index_status,
+            indexer::commands::set_index_paused,
+            indexer::commands::reindex_all,
+            indexer::commands::estimate_folder,
+            search::search_files,
+            chat::list_conversations,
+            chat::create_conversation,
+            chat::rename_conversation,
+            chat::delete_conversation,
+            chat::set_conversation_flags,
+            chat::get_messages,
+            chat::send_message,
+            chat::cancel_chat,
+            chat::resolve_proposal,
+            chat::search_history,
+            chat::list_memories,
+            chat::add_memory,
+            chat::update_memory,
+            chat::delete_memory,
+            chat::list_glossary,
+            chat::upsert_glossary,
+            chat::delete_glossary,
+            // llm: pending workstream C
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

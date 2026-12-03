@@ -1,0 +1,343 @@
+<script lang="ts">
+  import type { ContextItem } from "$lib/api";
+  import { workspace } from "$lib/stores/workspace.svelte";
+  import { t, basename } from "$lib/i18n";
+  import Icon from "./Icon.svelte";
+
+  let {
+    text = $bindable(""),
+    busy = false,
+    onsend,
+    onstop,
+  }: {
+    text?: string;
+    busy?: boolean;
+    onsend: (text: string, context: ContextItem[]) => void;
+    onstop: () => void;
+  } = $props();
+
+  let textarea: HTMLTextAreaElement | undefined = $state();
+  /** explicit attachments: pinned selections and added files */
+  let attached = $state<ContextItem[]>([]);
+  let selectionEnabled = $state(true);
+  let activeFileEnabled = $state(true);
+  let pickerOpen = $state(false);
+
+  const selection = $derived(workspace.selection);
+  const activePath = $derived(workspace.activePath);
+
+  // A new selection re-enables the implicit chip (VS Code behaviour).
+  let lastSelKey = "";
+  $effect(() => {
+    const key = selection ? `${selection.path}\u0000${selection.text ?? ""}` : "";
+    if (key !== lastSelKey) {
+      lastSelKey = key;
+      selectionEnabled = true;
+    }
+  });
+
+  const selectionPinned = $derived(
+    !!selection && attached.some((a) => a.kind === "selection" && a.path === selection.path && a.text === selection.text),
+  );
+  const activeAttached = $derived(!!activePath && attached.some((a) => a.kind === "file" && a.path === activePath));
+  const pickableTabs = $derived(workspace.tabs.filter((tab) => !attached.some((a) => a.kind === "file" && a.path === tab.path)));
+
+  // autosize
+  $effect(() => {
+    void text;
+    if (!textarea) return;
+    textarea.style.height = "auto";
+    textarea.style.height = Math.min(textarea.scrollHeight, 200) + "px";
+  });
+
+  export function focus() {
+    textarea?.focus();
+  }
+
+  function pinSelection() {
+    if (!selection || selectionPinned) return;
+    attached.push({ ...($state.snapshot(selection) as ContextItem), kind: "selection" });
+    textarea?.focus();
+  }
+
+  function addFile(path: string) {
+    if (!attached.some((a) => a.kind === "file" && a.path === path)) attached.push({ kind: "file", path, label: basename(path), text: null });
+    pickerOpen = false;
+    textarea?.focus();
+  }
+
+  function removeAttached(i: number) {
+    attached.splice(i, 1);
+  }
+
+  function buildContext(): ContextItem[] {
+    const items: ContextItem[] = $state.snapshot(attached) as ContextItem[];
+    if (selection && selectionEnabled && !selectionPinned) items.push($state.snapshot(selection) as ContextItem);
+    if (activePath && activeFileEnabled && !items.some((i) => i.kind === "file" && i.path === activePath))
+      items.push({ kind: "file", path: activePath, label: basename(activePath), text: null });
+    return items;
+  }
+
+  function submit() {
+    if (busy || !text.trim()) return;
+    onsend(text, buildContext());
+    text = "";
+    attached = [];
+  }
+
+  function onkeydown(e: KeyboardEvent) {
+    if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
+      e.preventDefault();
+      submit();
+    }
+  }
+</script>
+
+<div class="composer">
+  <div class="chips">
+    {#each attached as a, i (i)}
+      <span class="chip explicit" title={a.path}>
+        <Icon name={a.kind === "file" ? "file" : "text"} size={12} />
+        <span class="chip-label">{a.label}</span>
+        <button class="chip-btn" onclick={() => removeAttached(i)} aria-label={t("chat.ctx.remove")} title={t("chat.ctx.remove")}><Icon name="x" size={11} /></button>
+      </span>
+    {/each}
+
+    {#if selection && !selectionPinned}
+      <span class="chip implicit" class:off={!selectionEnabled} title={t("chat.ctx.selectionTip", { label: selection.label })}>
+        <button class="chip-btn" onclick={() => (selectionEnabled = !selectionEnabled)} aria-pressed={selectionEnabled}
+          title={selectionEnabled ? t("chat.ctx.disable") : t("chat.ctx.enable")} aria-label={selectionEnabled ? t("chat.ctx.disable") : t("chat.ctx.enable")}>
+          <Icon name={selectionEnabled ? "eye" : "eyeOff"} size={12} />
+        </button>
+        <span class="chip-label">{selection.label}</span>
+        <button class="chip-btn" onclick={pinSelection} title={t("chat.ctx.pin")} aria-label={t("chat.ctx.pin")}><Icon name="pin" size={11} /></button>
+      </span>
+    {/if}
+
+    {#if activePath && !activeAttached}
+      <span class="chip implicit" class:off={!activeFileEnabled} title={activePath}>
+        <button class="chip-btn" onclick={() => (activeFileEnabled = !activeFileEnabled)} aria-pressed={activeFileEnabled}
+          title={activeFileEnabled ? t("chat.ctx.disableFile") : t("chat.ctx.enableFile")} aria-label={activeFileEnabled ? t("chat.ctx.disableFile") : t("chat.ctx.enableFile")}>
+          <Icon name={activeFileEnabled ? "eye" : "eyeOff"} size={12} />
+        </button>
+        <span class="chip-label">{basename(activePath)}</span>
+        <span class="chip-hint">{t("chat.ctx.activeFile")}</span>
+      </span>
+    {/if}
+
+    <span class="picker-wrap">
+      <button class="add" onclick={() => (pickerOpen = !pickerOpen)} aria-expanded={pickerOpen}>
+        <Icon name="plus" size={12} />{t("chat.ctx.addFile")}
+      </button>
+      {#if pickerOpen}
+        <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
+        <div class="backdrop" onclick={() => (pickerOpen = false)}></div>
+        <div class="picker" role="menu">
+          {#if pickableTabs.length}
+            <div class="picker-title">{t("chat.ctx.openFiles")}</div>
+            {#each pickableTabs as tab (tab.path)}
+              <button class="picker-item" role="menuitem" onclick={() => addFile(tab.path)} title={tab.path}>
+                <Icon name="file" size={12} /><span>{tab.name}</span>
+              </button>
+            {/each}
+          {:else}
+            <div class="picker-empty">{t("chat.ctx.noOpenFiles")}</div>
+          {/if}
+        </div>
+      {/if}
+    </span>
+  </div>
+
+  <div class="input-row">
+    <textarea
+      bind:this={textarea}
+      bind:value={text}
+      {onkeydown}
+      rows="1"
+      placeholder={t("chat.placeholder")}
+      aria-label={t("chat.placeholder")}
+    ></textarea>
+    {#if busy}
+      <button class="send stop" onclick={onstop} title={t("chat.stop")} aria-label={t("chat.stop")}><Icon name="stop" size={14} /></button>
+    {:else}
+      <button class="send" onclick={submit} disabled={!text.trim()} title={t("chat.send")} aria-label={t("chat.send")}><Icon name="send" size={14} /></button>
+    {/if}
+  </div>
+  <div class="hint">{t("chat.enterHint")}</div>
+</div>
+
+<style>
+  .composer {
+    border: 1px solid var(--border);
+    border-radius: calc(var(--radius) * 1.5);
+    background: var(--bg);
+    padding: 6px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .composer:focus-within {
+    border-color: var(--accent);
+  }
+  .chips {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px;
+    align-items: center;
+  }
+  .chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    font-size: 0.78em;
+    border: 1px solid var(--border);
+    background: var(--bg-2);
+    border-radius: var(--radius);
+    padding: 1px 4px;
+    max-width: 100%;
+    min-width: 0;
+  }
+  .chip.implicit {
+    border-style: dashed;
+  }
+  .chip.off .chip-label {
+    text-decoration: line-through;
+    opacity: 0.6;
+  }
+  .chip-label {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    max-width: 180px;
+  }
+  .chip-hint {
+    color: var(--fg-2);
+  }
+  .chip-btn {
+    background: none;
+    border: none;
+    color: var(--fg-2);
+    padding: 1px;
+    cursor: pointer;
+    display: inline-flex;
+    border-radius: 3px;
+  }
+  .chip-btn:hover {
+    color: var(--fg);
+    background: var(--bg-3);
+  }
+  .picker-wrap {
+    position: relative;
+  }
+  .add {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    font: inherit;
+    font-size: 0.78em;
+    background: none;
+    border: 1px dashed var(--border);
+    border-radius: var(--radius);
+    color: var(--fg-2);
+    padding: 1px 6px;
+    cursor: pointer;
+  }
+  .add:hover {
+    color: var(--fg);
+  }
+  .backdrop {
+    position: fixed;
+    inset: 0;
+    z-index: 19;
+  }
+  .picker {
+    position: absolute;
+    bottom: calc(100% + 4px);
+    left: 0;
+    z-index: 20;
+    min-width: 220px;
+    max-width: 320px;
+    max-height: 260px;
+    overflow: auto;
+    background: var(--bg);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    box-shadow: 0 6px 20px rgb(0 0 0 / 0.18);
+    padding: 4px;
+  }
+  .picker-title {
+    font-size: 0.75em;
+    color: var(--fg-2);
+    padding: 2px 6px;
+  }
+  .picker-item {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    width: 100%;
+    background: none;
+    border: none;
+    color: var(--fg);
+    font: inherit;
+    font-size: 0.85em;
+    padding: 4px 6px;
+    border-radius: 4px;
+    cursor: pointer;
+    text-align: left;
+  }
+  .picker-item span {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .picker-item:hover {
+    background: var(--bg-2);
+  }
+  .picker-empty {
+    font-size: 0.85em;
+    color: var(--fg-2);
+    padding: 6px;
+  }
+  .input-row {
+    display: flex;
+    align-items: flex-end;
+    gap: 6px;
+  }
+  textarea {
+    flex: 1;
+    resize: none;
+    border: none;
+    outline: none;
+    background: transparent;
+    color: var(--fg);
+    font: inherit;
+    line-height: 1.4;
+    max-height: 200px;
+    padding: 4px;
+  }
+  .send {
+    flex: none;
+    width: 30px;
+    height: 30px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    border-radius: var(--radius);
+    border: none;
+    background: var(--accent);
+    color: var(--accent-fg);
+    cursor: pointer;
+  }
+  .send:disabled {
+    opacity: 0.4;
+    cursor: default;
+  }
+  .send.stop {
+    background: var(--danger);
+  }
+  .hint {
+    font-size: 0.7em;
+    color: var(--fg-2);
+    padding: 0 4px;
+  }
+</style>

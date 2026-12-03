@@ -13,7 +13,7 @@ pub fn open(path: &Path) -> anyhow::Result<Db> {
     let conn = Connection::open(path)?;
     conn.execute_batch(
         "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON;
-         PRAGMA temp_store=MEMORY; PRAGMA cache_size=-8000;",
+         PRAGMA temp_store=MEMORY; PRAGMA cache_size=-8000; PRAGMA busy_timeout=5000;",
     )?;
     migrate(&conn)?;
     Ok(Arc::new(Mutex::new(conn)))
@@ -59,7 +59,10 @@ CREATE TABLE IF NOT EXISTS files (
   indexed_at TEXT
 );
 CREATE INDEX IF NOT EXISTS files_root ON files(root_id);
-CREATE INDEX IF NOT EXISTS files_status ON files(status);
+CREATE INDEX IF NOT EXISTS files_status ON files(status, mtime);
+
+-- Key/value metadata (index fingerprint etc).
+CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 
 -- Text chunks of files. `locator` = page / sheet / slide / line hint (JSON).
 CREATE TABLE IF NOT EXISTS chunks (

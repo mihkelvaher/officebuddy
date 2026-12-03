@@ -1,0 +1,367 @@
+use super::{FILE_CHANGES, display_path};
+use crate::error::{CmdResult, msg};
+use anyhow::{Context, Result, bail, ensure};
+use std::ffi::OsString;
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+use uuid::Uuid;
+
+fn validate_name(name: &str) -> Result<()> {
+    ensure!(
+        !name.trim().is_empty() && name != "." && name != "..",
+        "Please enter a name."
+    );
+    ensure!(
+        !name.ends_with([' ', '.'])
+            && !name
+                .chars()
+                .any(|c| c.is_control() || r#"/\:*?"<>|"#.contains(c)),
+        "Please use a name without special characters or a space or dot at the end."
+    );
+    let stem = name
+        .split('.')
+        .next()
+        .unwrap_or("")
+        .trim_end()
+        .to_ascii_uppercase();
+    let reserved = matches!(stem.as_str(), "CON" | "NUL" | "AUX" | "PRN")
+        || (stem.len() == 4
+            && (stem.starts_with("COM") || stem.starts_with("LPT"))
+            && matches!(stem.as_bytes()[3], b'1'..=b'9'));
+    ensure!(
+        !reserved,
+        "Please choose another name. This name is reserved by Windows."
+    );
+    Ok(())
+}
+
+fn prepare_new(path: &str) -> Result<PathBuf> {
+    let path = Path::new(path);
+    validate_name(
+        path.file_name()
+            .and_then(|name| name.to_str())
+            .context("Please enter a name.")?,
+    )?;
+    let path = std::path::absolute(path)?;
+    fs::create_dir_all(path.parent().context("Please choose a folder.")?)?;
+    Ok(path)
+}
+
+#[tauri::command(async)]
+pub fn create_file(path: String) -> CmdResult<String> {
+    let path = prepare_new(&path)?;
+    fs::File::create_new(&path).map_err(friendly_collision)?;
+    Ok(display_path(&path))
+}
+
+#[tauri::command(async)]
+pub fn create_dir(path: String) -> CmdResult<String> {
+    let path = prepare_new(&path)?;
+    fs::create_dir(&path).map_err(friendly_collision)?;
+    Ok(display_path(&path))
+}
+
+fn friendly_collision(e: io::Error) -> crate::error::AppError {
+    if e.kind() == io::ErrorKind::AlreadyExists {
+        msg("An item with that name already exists.")
+    } else {
+        e.into()
+    }
+}
+
+// std::fs::rename replaces an existing destination, including one created by
+// another program since the directory listing. Ask the OS for exclusive rename.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
+    use std::{
+        ffi::CString,
+        os::raw::{c_char, c_int, c_uint},
+        os::unix::ffi::OsStrExt,
+    };
+    let from = CString::new(from.as_os_str().as_bytes())?;
+    let to = CString::new(to.as_os_str().as_bytes())?;
+    #[cfg(target_os = "macos")]
+    unsafe extern "C" {
+        fn renamex_np(from: *const c_char, to: *const c_char, flags: c_uint) -> c_int;
+    }
+    #[cfg(target_os = "linux")]
+    unsafe extern "C" {
+        fn renameat2(
+            oldfd: c_int,
+            from: *const c_char,
+            newfd: c_int,
+            to: *const c_char,
+            flags: c_uint,
+        ) -> c_int;
+    }
+    // SAFETY: both NUL-terminated paths live until the call returns.
+    #[cfg(target_os = "macos")]
+    let status = unsafe { renamex_np(from.as_ptr(), to.as_ptr(), 0x4) }; // RENAME_EXCL
+    #[cfg(target_os = "linux")]
+    let status = unsafe { renameat2(-100, from.as_ptr(), -100, to.as_ptr(), 1) }; // AT_FDCWD, RENAME_NOREPLACE
+    if status == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+#[cfg(windows)]
+fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn MoveFileExW(from: *const u16, to: *const u16, flags: u32) -> i32;
+    }
+    fn wide(path: &Path) -> io::Result<Vec<u16>> {
+        let path: Vec<u16> = path.as_os_str().encode_wide().collect();
+        if path.contains(&0) {
+            return Err(io::Error::from(io::ErrorKind::InvalidInput));
+        }
+        Ok(path.into_iter().chain([0]).collect())
+    }
+    let from = wide(from)?;
+    let to = wide(to)?;
+    // SAFETY: both UTF-16 paths are terminated and live until the call returns.
+    if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), 0) } == 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+#[tauri::command(async)]
+pub fn rename_path(from: String, new_name: String) -> CmdResult<String> {
+    validate_name(&new_name)?;
+    let _guard = FILE_CHANGES.lock();
+    let from = std::path::absolute(from)?;
+    let dest = from
+        .parent()
+        .context("Please choose an item inside a folder.")?
+        .join(new_name);
+    if fs::symlink_metadata(&dest).is_ok() {
+        return Err(msg("An item with that name already exists."));
+    }
+    rename_new(&from, &dest).map_err(friendly_collision)?;
+    Ok(display_path(&dest))
+}
+
+fn copy_name(path: &Path, dir: bool, number: usize) -> OsString {
+    let stem = if dir {
+        path.file_name()
+    } else {
+        path.file_stem()
+    };
+    let mut name = stem.unwrap_or_default().to_owned();
+    name.push(" copy");
+    if number > 1 {
+        name.push(format!(" {number}"));
+    }
+    if !dir && let Some(ext) = path.extension() {
+        name.push(".");
+        name.push(ext);
+    }
+    name
+}
+
+fn copy_tree(from: &Path, to: &Path) -> Result<()> {
+    let meta = fs::symlink_metadata(from)?;
+    if meta.is_symlink() {
+        let target = fs::read_link(from)?;
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(target, to)?;
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::{FileTypeExt, symlink_dir, symlink_file};
+            if meta.file_type().is_symlink_dir() {
+                symlink_dir(target, to)?;
+            } else {
+                symlink_file(target, to)?;
+            }
+        }
+    } else if meta.is_dir() {
+        fs::create_dir(to)?;
+        for item in fs::read_dir(from)? {
+            let item = item?;
+            copy_tree(&item.path(), &to.join(item.file_name()))?;
+        }
+        fs::set_permissions(to, meta.permissions())?;
+    } else if meta.is_file() {
+        fs::copy(from, to)?;
+    } else {
+        bail!("This item cannot be copied.");
+    }
+    Ok(())
+}
+
+fn remove_item(path: &Path, meta: &fs::Metadata) -> io::Result<()> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::FileTypeExt;
+        if meta.file_type().is_symlink_dir() {
+            return fs::remove_dir(path);
+        }
+    }
+    if meta.is_dir() {
+        fs::remove_dir_all(path)
+    } else {
+        fs::remove_file(path)
+    }
+}
+
+fn place(from: &Path, dest: &Path, original: &Path, dir: bool) -> io::Result<PathBuf> {
+    let mut target = dest.join(original.file_name().ok_or(io::ErrorKind::InvalidInput)?);
+    for number in 1.. {
+        match rename_new(from, &target) {
+            Ok(()) => return Ok(target),
+            Err(e)
+                if e.kind() == io::ErrorKind::AlreadyExists
+                    || fs::symlink_metadata(&target).is_ok() =>
+            {
+                target = dest.join(copy_name(original, dir, number))
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    unreachable!()
+}
+
+fn contains_destination(from: &Path, dest: &Path, source: &fs::Metadata) -> io::Result<bool> {
+    if dest.starts_with(from.canonicalize()?) {
+        return Ok(true);
+    }
+    // A case-insensitive volume can have multiple spellings of the same path.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        for ancestor in dest.ancestors() {
+            let item = ancestor.metadata()?;
+            if (item.dev(), item.ino()) == (source.dev(), source.ino()) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+    #[cfg(windows)]
+    {
+        let _ = source;
+        let from = from.canonicalize()?.to_string_lossy().to_lowercase();
+        Ok(Path::new(&dest.to_string_lossy().to_lowercase()).starts_with(from))
+    }
+}
+
+fn transfer(from: &Path, dest: &Path, copy: bool) -> Result<PathBuf> {
+    let meta = fs::symlink_metadata(from)?;
+    let dir = meta.is_dir();
+    if dir && contains_destination(from, dest, &meta)? {
+        bail!("Choose a destination outside this folder.");
+    }
+    if !copy {
+        if from.parent().and_then(|p| p.canonicalize().ok()).as_deref() == Some(dest) {
+            return Ok(from.to_owned());
+        }
+        match place(from, dest, from, dir) {
+            Ok(path) => return Ok(path),
+            Err(e) if e.kind() == io::ErrorKind::CrossesDevices => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+
+    // Only publish the copy once every child was copied successfully.
+    let staging = dest.join(format!(".officebuddy-{}.tmp", Uuid::new_v4()));
+    fs::create_dir(&staging)?;
+    let staged = staging.join("item");
+    let result = copy_tree(from, &staged).and_then(|_| Ok(place(&staged, dest, from, dir)?));
+    let _ = fs::remove_dir_all(staging);
+    let path = result?;
+    if !copy {
+        remove_item(from, &meta).with_context(|| {
+            format!(
+                "Copied to {}, but the original could not be fully removed.",
+                path.display()
+            )
+        })?;
+    }
+    Ok(path)
+}
+
+#[tauri::command(async)]
+pub fn move_paths(sources: Vec<String>, dest_dir: String, copy: bool) -> CmdResult<Vec<String>> {
+    let _guard = FILE_CHANGES.lock();
+    let dest = fs::canonicalize(dest_dir)?;
+    if !dest.is_dir() {
+        return Err(msg("Please choose a destination folder."));
+    }
+    let mut moved = Vec::new();
+    for source in sources {
+        let path = transfer(&std::path::absolute(&source)?, &dest, copy).map_err(|e| {
+            let action = if copy { "copy" } else { "move" };
+            let progress = if moved.is_empty() {
+                String::new()
+            } else {
+                format!(" Completed {} before stopping.", moved.len())
+            };
+            msg(format!("Could not {action} {source}. {e:#}.{progress}"))
+        })?;
+        moved.push(display_path(&path));
+    }
+    Ok(moved)
+}
+
+#[tauri::command(async)]
+pub fn duplicate_path(path: String) -> CmdResult<String> {
+    let _guard = FILE_CHANGES.lock();
+    let path = std::path::absolute(path)?;
+    let dest = path
+        .parent()
+        .context("Please choose an item inside a folder.")?
+        .canonicalize()?;
+    Ok(display_path(&transfer(&path, &dest, true)?))
+}
+
+#[tauri::command(async)]
+pub fn trash_paths(paths: Vec<String>) -> CmdResult<()> {
+    let _guard = FILE_CHANGES.lock();
+    trash::delete_all(paths).context("Could not move all of the selected items to the trash.")?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn rejects_invalid_names() {
+        for name in [
+            "", " ", ".", "..", "a/b", "a\\b", "a:b", "a*b", "a?b", "a\"b", "<b", "b>", "a|b",
+            "NUL.txt",
+        ] {
+            assert!(validate_name(name).is_err(), "{name}");
+        }
+        assert!(validate_name("Märts 2026.xlsx").is_ok());
+    }
+    #[test]
+    fn collision_names_keep_files_and_folder_suffixes() {
+        let root = std::env::temp_dir().join(Uuid::new_v4().to_string());
+        fs::create_dir(&root).unwrap();
+        let root = root.canonicalize().unwrap();
+        let path = root.join("Report.tar.gz");
+        fs::write(&path, b"one").unwrap();
+        fs::write(root.join("Report.tar copy.gz"), b"two").unwrap();
+        assert_eq!(
+            transfer(&path, &root, true).unwrap(),
+            root.join("Report.tar copy 2.gz")
+        );
+        assert_eq!(fs::read(root.join("Report.tar copy.gz")).unwrap(), b"two");
+        let dir = root.join("April.2026");
+        fs::create_dir(&dir).unwrap();
+        assert_eq!(
+            transfer(&dir, &root, true).unwrap(),
+            root.join("April.2026 copy")
+        );
+        assert!(transfer(&dir, &dir, true).is_err());
+        assert!(transfer(&dir, &dir, false).is_err());
+        assert_eq!(copy_name(Path::new(".env"), false, 1), ".env copy");
+        fs::remove_dir_all(root).unwrap();
+    }
+}

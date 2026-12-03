@@ -1,0 +1,580 @@
+//! Tools exposed to the model (no shell). Read tools: search_files, read_file, list_folder.
+//! Write tools produce proposals only: edit_file, replace_in_files, set_cells.
+//! remember / define_term suggest memory entries (UI asks the user).
+
+use super::edit::{self, ReplaceOpts};
+use super::prompt::truncate_chars;
+use super::types::*;
+use crate::state::AppState;
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+pub const RESULT_CAP: usize = 4000;
+const READ_LINES: usize = 200;
+const MAX_HUNKS: usize = 200;
+
+pub fn tool_schemas(docs: &[OpenDoc]) -> Vec<Value> {
+    let f = |name: &str, desc: &str, props: Value, req: &[&str]| {
+        json!({"type":"function","function":{"name":name,"description":desc,
+            "parameters":{"type":"object","properties":props,"required":req}}})
+    };
+    let mut t = vec![
+        f("search_files", "Search the user's indexed files by words or meaning. Returns paths with snippets.",
+          json!({"query":{"type":"string","description":"What to look for"},"limit":{"type":"integer","description":"Max results (default 8)"}}), &["query"]),
+        f("read_file", "Read a file's text. Lines are prefixed with 'N| ' (not part of the text). Use offset to continue.",
+          json!({"path":{"type":"string"},"offset":{"type":"integer","description":"First line, 1-based"},"limit":{"type":"integer","description":"Number of lines"}}), &["path"]),
+        f("list_folder", "List files and folders in a folder.",
+          json!({"path":{"type":"string","description":"Absolute folder path"}}), &["path"]),
+    ];
+    if docs.iter().any(|d| d.text_editable()) {
+        t.push(f("edit_file", "Propose exact text replacements in an open, editable file. Each old_text must match the current text exactly once.",
+          json!({"path":{"type":"string"},"edits":{"type":"array","items":{"type":"object","properties":{
+              "old_text":{"type":"string","description":"Exact current text, unique in the file"},
+              "new_text":{"type":"string","description":"Replacement text"}},"required":["old_text","new_text"]}}}), &["path","edits"]));
+        t.push(f("replace_in_files", "Find and replace in open editable files (all of them if paths is omitted).",
+          json!({"find":{"type":"string"},"replace":{"type":"string"},"paths":{"type":"array","items":{"type":"string"}},
+                 "match_case":{"type":"boolean"},"whole_word":{"type":"boolean"},"regex":{"type":"boolean"}}), &["find","replace"]));
+    }
+    if docs.iter().any(|d| d.cells_editable()) {
+        t.push(f("set_cells", "Propose new values for cells in an open spreadsheet. A value starting with '=' is a formula.",
+          json!({"path":{"type":"string"},"sheet":{"type":"string"},"cells":{"type":"array","items":{"type":"object","properties":{
+              "cell":{"type":"string","description":"Like B3"},"value":{"type":["string","number","boolean","null"]}},"required":["cell","value"]}}}),
+          &["path","sheet","cells"]));
+    }
+    t.push(f("remember", "Suggest saving a lasting fact about the user or their work. The user decides.",
+        json!({"text":{"type":"string"}}), &["text"]));
+    t.push(f("define_term", "Suggest adding a term to the user's glossary. The user decides.",
+        json!({"term":{"type":"string"},"definition":{"type":"string"}}), &["term","definition"]));
+    t
+}
+
+/// Parse tool-call arguments; tolerate code fences and empty strings.
+pub fn parse_args(raw: &str) -> Result<Value, String> {
+    let s = raw.trim();
+    let s = s.strip_prefix("```json").or_else(|| s.strip_prefix("```")).unwrap_or(s);
+    let s = s.strip_suffix("```").unwrap_or(s).trim();
+    if s.is_empty() {
+        return Ok(json!({}));
+    }
+    match serde_json::from_str::<Value>(s) {
+        Ok(Value::Object(m)) => Ok(Value::Object(m)),
+        Ok(Value::String(inner)) => parse_args(&inner),
+        Ok(_) => Err("Tool arguments must be a JSON object.".into()),
+        Err(e) => Err(format!("Tool arguments are not valid JSON ({e}). Send one JSON object that matches the tool's parameters.")),
+    }
+}
+
+fn norm_path(p: &str) -> String {
+    p.trim().replace('\\', "/").trim_end_matches('/').to_lowercase()
+}
+
+/// Find an open doc by exact path, case/separator-insensitive path, or unique file name.
+pub fn find_doc(docs: &[OpenDoc], path: &str) -> Option<usize> {
+    if let Some(i) = docs.iter().position(|d| d.path == path) {
+        return Some(i);
+    }
+    let np = norm_path(path);
+    if let Some(i) = docs.iter().position(|d| norm_path(&d.path) == np) {
+        return Some(i);
+    }
+    let name = np.rsplit('/').next().unwrap_or("");
+    let hits: Vec<usize> = docs
+        .iter()
+        .enumerate()
+        .filter(|(_, d)| norm_path(&d.path).rsplit('/').next() == Some(name))
+        .map(|(i, _)| i)
+        .collect();
+    if hits.len() == 1 { Some(hits[0]) } else { None }
+}
+
+fn get_str(a: &Value, k: &str) -> Option<String> {
+    a.get(k).and_then(|v| v.as_str()).map(|s| s.to_string())
+}
+fn get_num(a: &Value, k: &str) -> Option<usize> {
+    a.get(k).and_then(|v| v.as_u64().or_else(|| v.as_f64().map(|f| f as u64)).or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()))).map(|n| n as usize)
+}
+fn get_bool(a: &Value, k: &str) -> Option<bool> {
+    a.get(k).and_then(|v| v.as_bool().or_else(|| v.as_str().map(|s| s == "true")))
+}
+
+/// Numbered, paged view of `text`.
+pub fn paged_lines(text: &str, offset: Option<usize>, limit: Option<usize>) -> String {
+    let lines: Vec<&str> = text.lines().collect();
+    let total = lines.len();
+    if total == 0 {
+        return "[The file is empty.]".into();
+    }
+    let start = offset.unwrap_or(1).max(1);
+    if start > total {
+        return format!("Offset {start} is beyond end of file ({total} lines total).");
+    }
+    let limit = limit.unwrap_or(READ_LINES).clamp(1, 1000);
+    let mut out = String::new();
+    let mut last = start - 1;
+    for (i, l) in lines.iter().enumerate().skip(start - 1).take(limit) {
+        let line = format!("{}| {}\n", i + 1, truncate_chars(l, 1500));
+        if out.len() + line.len() > RESULT_CAP && !out.is_empty() {
+            break;
+        }
+        out.push_str(&line);
+        last = i + 1;
+    }
+    if last < total {
+        out.push_str(&format!("[Showing lines {start}-{last} of {total}. Use offset={} to read more.]", last + 1));
+    }
+    out
+}
+
+/// Planned proposal before ids are assigned.
+#[derive(Debug, Clone)]
+pub struct Planned {
+    pub path: String,
+    pub kind: &'static str,
+    pub summary: String,
+    pub hunks: Vec<(Option<String>, Option<String>, Option<CellChange>)>,
+}
+
+pub fn not_editable_msg(docs: &[OpenDoc], path: &str, cells: bool) -> String {
+    match find_doc(docs, path) {
+        None => format!("File is not open in the editor: {path}. Only open files can be changed; ask the user to open it."),
+        Some(i) if !docs[i].editable => format!("{} is open read-only and cannot be changed.", docs[i].path),
+        Some(i) if cells => format!("{} is not a spreadsheet; use edit_file instead.", docs[i].path),
+        Some(i) => format!("{} ({}) cannot be edited as text.", docs[i].path, docs[i].kind),
+    }
+}
+
+/// edit_file: validates against the working copy and applies it there on success.
+pub fn do_edit_file(docs: &mut [OpenDoc], args: &Value) -> Result<(Planned, String), String> {
+    let a = edit::prepare_edit_args(args)?;
+    let i = find_doc(docs, &a.path).filter(|&i| docs[i].text_editable()).ok_or_else(|| not_editable_msg(docs, &a.path, false))?;
+    let path = docs[i].path.clone();
+    let reps = edit::plan_edits(&docs[i].text, &path, &a.edits)?;
+    docs[i].text = edit::apply_replacements(&docs[i].text, &reps);
+    let n = reps.len();
+    let planned = Planned {
+        path: path.clone(),
+        kind: "text",
+        summary: format!("{n} change(s)"),
+        hunks: reps.into_iter().map(|r| (Some(r.old), Some(r.new), None)).collect(),
+    };
+    Ok((planned, format!("Proposed {n} change(s) to {path}. The user will review them.")))
+}
+
+pub fn do_replace_in_files(docs: &mut [OpenDoc], args: &Value) -> Result<(Vec<Planned>, String), String> {
+    let o = ReplaceOpts {
+        find: get_str(args, "find").ok_or("find is required.")?,
+        replace: get_str(args, "replace").ok_or("replace is required.")?,
+        match_case: get_bool(args, "match_case").unwrap_or(false),
+        whole_word: get_bool(args, "whole_word").unwrap_or(false),
+        regex: get_bool(args, "regex").unwrap_or(false),
+    };
+    let re = edit::build_regex(&o)?;
+    let targets: Vec<usize> = match args.get("paths").and_then(|p| p.as_array()).filter(|a| !a.is_empty()) {
+        Some(list) => {
+            let mut v = Vec::new();
+            for p in list.iter().filter_map(|p| p.as_str()) {
+                let i = find_doc(docs, p).filter(|&i| docs[i].text_editable()).ok_or_else(|| not_editable_msg(docs, p, false))?;
+                if !v.contains(&i) {
+                    v.push(i);
+                }
+            }
+            v
+        }
+        None => (0..docs.len()).filter(|&i| docs[i].text_editable()).collect(),
+    };
+    if targets.is_empty() {
+        return Err("No open editable text files. Ask the user to open the file first.".into());
+    }
+    let mut planned = Vec::new();
+    let mut total = 0;
+    for &i in &targets {
+        let hunks = edit::replace_hunks(&docs[i].text, &re, &o);
+        if hunks.is_empty() {
+            continue;
+        }
+        total += hunks.len();
+        if total > MAX_HUNKS {
+            return Err(format!("Too many matches (more than {MAX_HUNKS}). Use a more specific find text, whole_word, or fewer paths."));
+        }
+        planned.push((i, hunks));
+    }
+    if planned.is_empty() {
+        return Err(format!("No matches for \"{}\" in {} file(s).", o.find, targets.len()));
+    }
+    let mut out = Vec::new();
+    let mut lines = Vec::new();
+    for (i, hunks) in planned {
+        docs[i].text = apply_in_order(&docs[i].text, &hunks);
+        lines.push(format!("{} ({})", docs[i].path, hunks.len()));
+        out.push(Planned {
+            path: docs[i].path.clone(),
+            kind: "text",
+            summary: format!("Replace \"{}\" with \"{}\" ({}×)", truncate_chars(&o.find, 40), truncate_chars(&o.replace, 40), hunks.len()),
+            hunks: hunks.into_iter().map(|(o, n)| (Some(o), Some(n), None)).collect(),
+        });
+    }
+    Ok((out, format!("Proposed {total} change(s) in {}. The user will review them.", lines.join(", "))))
+}
+
+/// Apply ordered, non-overlapping (old, new) hunks found left to right in `text`.
+pub fn apply_in_order(text: &str, hunks: &[(String, String)]) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut cur = 0;
+    for (old, new) in hunks {
+        if let Some(p) = text[cur..].find(old.as_str()) {
+            out.push_str(&text[cur..cur + p]);
+            out.push_str(new);
+            cur += p + old.len();
+        }
+    }
+    out.push_str(&text[cur..]);
+    out
+}
+
+fn valid_cell(c: &str) -> bool {
+    let letters = c.chars().take_while(|c| c.is_ascii_alphabetic()).count();
+    let digits = &c[letters..];
+    (1..=3).contains(&letters) && !digits.is_empty() && digits.len() <= 7 && digits.chars().all(|d| d.is_ascii_digit()) && !digits.starts_with('0')
+}
+
+pub fn do_set_cells(docs: &[OpenDoc], args: &Value) -> Result<(Planned, String), String> {
+    let path = get_str(args, "path").ok_or("path is required.")?;
+    let i = find_doc(docs, &path).filter(|&i| docs[i].cells_editable()).ok_or_else(|| not_editable_msg(docs, &path, true))?;
+    let d = &docs[i];
+    let sheets: Vec<&str> = d.text.lines().filter_map(|l| l.strip_prefix("## Sheet:")).map(|s| s.trim()).collect();
+    let sheet = get_str(args, "sheet").filter(|s| !s.trim().is_empty()).or_else(|| (sheets.len() == 1).then(|| sheets[0].to_string())).ok_or("sheet is required.")?;
+    let sheet = match sheets.iter().find(|s| s.eq_ignore_ascii_case(sheet.trim())) {
+        Some(s) => s.to_string(),
+        None if sheets.is_empty() => sheet,
+        None => return Err(format!("Sheet \"{sheet}\" not found in {}. Sheets: {}.", d.path, sheets.join(", "))),
+    };
+    let mut cells_v = args.get("cells").cloned().unwrap_or(Value::Null);
+    if let Value::String(s) = &cells_v {
+        cells_v = serde_json::from_str(s).map_err(|_| "cells must be an array of {cell, value} objects.".to_string())?;
+    }
+    let items = match cells_v {
+        Value::Array(a) => a,
+        Value::Object(_) => vec![cells_v],
+        _ => return Err("cells must be an array of {cell, value} objects.".into()),
+    };
+    if items.is_empty() {
+        return Err("cells must contain at least one cell.".into());
+    }
+    let mut hunks = Vec::new();
+    for (k, it) in items.iter().enumerate() {
+        let cell = get_str(it, "cell").or_else(|| get_str(it, "ref")).ok_or_else(|| format!("cells[{k}].cell is required (like \"B3\")."))?;
+        let cell = cell.trim().trim_start_matches('$').replace('$', "").to_uppercase();
+        if !valid_cell(&cell) {
+            return Err(format!("cells[{k}].cell \"{cell}\" is not a cell reference like \"B3\"."));
+        }
+        let value = it.get("value").cloned().unwrap_or(Value::Null);
+        let (value, formula) = match &value {
+            Value::String(s) if s.starts_with('=') && s.len() > 1 => (Value::Null, Some(s.clone())),
+            Value::Array(_) | Value::Object(_) => (Value::String(value.to_string()), None),
+            _ => (value, None),
+        };
+        hunks.push((None, None, Some(CellChange { sheet: sheet.clone(), cell, value, formula })));
+    }
+    let n = hunks.len();
+    Ok((
+        Planned { path: d.path.clone(), kind: "cells", summary: format!("{n} cell(s) in {sheet}"), hunks },
+        format!("Proposed {n} cell change(s) to {} ({sheet}). The user will review them.", d.path),
+    ))
+}
+
+// ───────────────────────────── stateful execution ─────────────────────────────
+
+pub struct ToolOutput {
+    pub text: String,
+    pub is_error: bool,
+}
+
+/// Mutable context for one agent run.
+pub struct ToolCtx {
+    pub state: Arc<AppState>,
+    pub conversation_id: String,
+    pub message_id: String,
+    /// Working copies of open docs (edits already proposed are applied here).
+    pub docs: Vec<OpenDoc>,
+    pub proposals: Vec<EditProposal>,
+    pub new_proposals: Vec<EditProposal>,
+    pub suggestions: Vec<ChatEvent>,
+    extract_cache: HashMap<PathBuf, String>,
+}
+
+impl ToolCtx {
+    pub fn new(state: Arc<AppState>, conversation_id: String, message_id: String, docs: Vec<OpenDoc>) -> Self {
+        Self { state, conversation_id, message_id, docs, proposals: vec![], new_proposals: vec![], suggestions: vec![], extract_cache: HashMap::new() }
+    }
+
+    fn propose(&mut self, p: Planned) {
+        let prop = EditProposal {
+            id: super::store::new_id(),
+            conversation_id: self.conversation_id.clone(),
+            message_id: self.message_id.clone(),
+            path: p.path,
+            kind: p.kind.to_string(),
+            summary: p.summary,
+            hunks: p
+                .hunks
+                .into_iter()
+                .map(|(o, n, c)| EditHunk { id: super::store::new_id(), old_text: o, new_text: n, cell: c, status: "pending".into() })
+                .collect(),
+        };
+        self.proposals.push(prop.clone());
+        self.new_proposals.push(prop);
+    }
+
+    pub async fn execute(&mut self, name: &str, args: &Value) -> ToolOutput {
+        let r = match name {
+            "search_files" => self.search_files(args).await,
+            "read_file" => self.read_file(args).await,
+            "list_folder" => self.list_folder(args),
+            "edit_file" => do_edit_file(&mut self.docs, args).map(|(p, msg)| {
+                self.propose(p);
+                msg
+            }),
+            "replace_in_files" => do_replace_in_files(&mut self.docs, args).map(|(ps, msg)| {
+                ps.into_iter().for_each(|p| self.propose(p));
+                msg
+            }),
+            "set_cells" => do_set_cells(&self.docs, args).map(|(p, msg)| {
+                self.propose(p);
+                msg
+            }),
+            "remember" => match get_str(args, "text").filter(|s| !s.trim().is_empty()) {
+                Some(t) => {
+                    self.suggestions.push(ChatEvent::MemorySuggestion { kind: "memory".into(), text: t, term: None });
+                    Ok("Suggested to the user. They decide whether to save it.".into())
+                }
+                None => Err("text is required.".into()),
+            },
+            "define_term" => match (get_str(args, "term"), get_str(args, "definition")) {
+                (Some(t), Some(d)) if !t.trim().is_empty() && !d.trim().is_empty() => {
+                    self.suggestions.push(ChatEvent::MemorySuggestion { kind: "glossary".into(), text: d, term: Some(t) });
+                    Ok("Suggested to the user. They decide whether to save it.".into())
+                }
+                _ => Err("term and definition are required.".into()),
+            },
+            other => Err(format!(
+                "Tool \"{other}\" not found. Available tools: {}.",
+                tool_schemas(&self.docs).iter().filter_map(|t| t["function"]["name"].as_str().map(String::from)).collect::<Vec<_>>().join(", ")
+            )),
+        };
+        match r {
+            Ok(t) => ToolOutput { text: cap_result(t), is_error: false },
+            Err(e) => ToolOutput { text: cap_result(e), is_error: true },
+        }
+    }
+
+    async fn search_files(&mut self, args: &Value) -> Result<String, String> {
+        let q = get_str(args, "query").filter(|s| !s.trim().is_empty()).ok_or("query is required.")?;
+        let limit = get_num(args, "limit").unwrap_or(8).clamp(1, 20);
+        let query = crate::search::SearchQuery { text: q.clone(), limit: Some(limit), ..Default::default() };
+        let hits: Vec<crate::search::SearchHit> = crate::search::search(&self.state, query).await.map_err(|e| format!("Search failed: {e}"))?;
+        if hits.is_empty() {
+            return Ok(format!("No results for \"{q}\". Try other words or a synonym."));
+        }
+        let mut out = String::new();
+        for (i, h) in hits.iter().take(limit).enumerate() {
+            let loc = h.locator.as_ref().map(locator_label).filter(|s| !s.is_empty()).map(|s| format!(" ({s})")).unwrap_or_default();
+            let snip = truncate_chars(&h.snippet.split_whitespace().collect::<Vec<_>>().join(" "), 300);
+            out.push_str(&format!("{}. {}{} — {}\n", i + 1, h.path, loc, snip));
+        }
+        Ok(out.trim_end().to_string())
+    }
+
+    fn allowed_dirs(&self) -> Vec<PathBuf> {
+        let roots = { super::store::enabled_roots(&self.state.db.lock()).unwrap_or_default() };
+        let mut v: Vec<PathBuf> = roots.into_iter().map(PathBuf::from).collect();
+        for d in &self.docs {
+            if let Some(p) = Path::new(&d.path).parent() {
+                v.push(p.to_path_buf());
+            }
+        }
+        v.into_iter().map(|p| p.canonicalize().unwrap_or(p)).collect()
+    }
+
+    fn check_allowed(&self, path: &str) -> Result<PathBuf, String> {
+        let p = PathBuf::from(path.trim());
+        if !p.is_absolute() {
+            return Err(format!("Use an absolute path (got \"{path}\")."));
+        }
+        let c = p.canonicalize().map_err(|_| format!("Not found: {path}"))?;
+        if self.allowed_dirs().iter().any(|d| c.starts_with(d)) {
+            Ok(c)
+        } else {
+            Err(format!("Access denied: {path} is outside the indexed folders and open files."))
+        }
+    }
+
+    async fn read_file(&mut self, args: &Value) -> Result<String, String> {
+        let path = get_str(args, "path").or_else(|| get_str(args, "file_path")).filter(|s| !s.trim().is_empty()).ok_or("path is required.")?;
+        let (offset, limit) = (get_num(args, "offset"), get_num(args, "limit"));
+        if let Some(i) = find_doc(&self.docs, &path) {
+            let d = &self.docs[i];
+            return Ok(format!("{} (open in editor{})\n{}", d.path, if d.dirty { ", unsaved changes" } else { "" }, paged_lines(&d.text, offset, limit)));
+        }
+        let p = self.check_allowed(&path)?;
+        if p.is_dir() {
+            return Err(format!("{path} is a folder. Use list_folder."));
+        }
+        let ext = p.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+        if !crate::extract::supported(&ext) {
+            return Err(format!("Cannot read .{ext} files."));
+        }
+        let text = match self.extract_cache.get(&p) {
+            Some(t) => t.clone(),
+            None => {
+                let p2 = p.clone();
+                let t = tokio::task::spawn_blocking(move || -> anyhow::Result<String> {
+                    let ex = crate::extract::extract(&p2)?;
+                    let mut s = String::new();
+                    for seg in ex.segments {
+                        if let Some(l) = seg.locator.as_ref().map(locator_label).filter(|l| !l.is_empty()) {
+                            s.push_str(&format!("[{l}]\n"));
+                        }
+                        s.push_str(seg.text.trim_end());
+                        s.push('\n');
+                    }
+                    Ok(s)
+                })
+                .await
+                .map_err(|e| e.to_string())?
+                .map_err(|e| format!("Could not read {path}: {e}"))?;
+                self.extract_cache.insert(p.clone(), t.clone());
+                t
+            }
+        };
+        Ok(format!("{} (read-only)\n{}", p.display(), paged_lines(&text, offset, limit)))
+    }
+
+    fn list_folder(&self, args: &Value) -> Result<String, String> {
+        let path = get_str(args, "path").filter(|s| !s.trim().is_empty()).ok_or("path is required.")?;
+        let p = self.check_allowed(&path)?;
+        let rd = std::fs::read_dir(&p).map_err(|e| format!("Cannot list {path}: {e}"))?;
+        let mut entries: Vec<(bool, String)> = rd
+            .flatten()
+            .filter_map(|e| {
+                let name = e.file_name().to_string_lossy().into_owned();
+                if name.starts_with('.') || name.starts_with("~$") {
+                    return None;
+                }
+                Some((e.file_type().map(|t| t.is_dir()).unwrap_or(false), name))
+            })
+            .collect();
+        entries.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.to_lowercase().cmp(&b.1.to_lowercase())));
+        let total = entries.len();
+        let mut out = format!("{}\n", p.display());
+        for (d, n) in entries.iter().take(200) {
+            out.push_str(n);
+            if *d {
+                out.push('/');
+            }
+            out.push('\n');
+        }
+        if total > 200 {
+            out.push_str(&format!("[Showing 200 of {total} entries.]"));
+        } else if total == 0 {
+            out.push_str("[Empty folder]");
+        }
+        Ok(out.trim_end().to_string())
+    }
+}
+
+pub fn locator_label(v: &Value) -> String {
+    match v {
+        Value::Object(m) => m.iter().map(|(k, v)| format!("{k} {}", v.as_str().map(String::from).unwrap_or_else(|| v.to_string()))).collect::<Vec<_>>().join(", "),
+        _ => String::new(),
+    }
+}
+
+pub fn cap_result(s: String) -> String {
+    if s.chars().count() <= RESULT_CAP {
+        return s;
+    }
+    format!("{}\n[Result truncated. Use offset=N or a narrower request to see more.]", truncate_chars(&s, RESULT_CAP))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn doc(path: &str, kind: &str, text: &str, editable: bool) -> OpenDoc {
+        OpenDoc { path: path.into(), kind: kind.into(), text: text.into(), editable, active: false, dirty: false }
+    }
+
+    #[test]
+    fn args_parsing() {
+        assert!(parse_args("").unwrap().is_object());
+        assert_eq!(parse_args("```json\n{\"a\":1}\n```").unwrap()["a"], 1);
+        assert_eq!(parse_args("\"{\\\"a\\\":2}\"").unwrap()["a"], 2);
+        assert!(parse_args("{bad").unwrap_err().contains("not valid JSON"));
+        assert!(parse_args("[1]").is_err());
+    }
+
+    #[test]
+    fn find_doc_by_name() {
+        let docs = vec![doc("/a/Report.docx", "docx", "", true), doc("/b/x.md", "markdown", "", true)];
+        assert_eq!(find_doc(&docs, "/a/Report.docx"), Some(0));
+        assert_eq!(find_doc(&docs, "report.docx"), Some(0));
+        assert_eq!(find_doc(&docs, "C:\\b\\x.md"), Some(1));
+        assert_eq!(find_doc(&docs, "y.md"), None);
+    }
+
+    #[test]
+    fn edit_tool_updates_working_copy() {
+        let mut docs = vec![doc("/a.md", "markdown", "Tere maailm", true), doc("/b.pdf", "pdf", "x", false)];
+        let (p, msg) = do_edit_file(&mut docs, &json!({"path":"/a.md","edits":[{"old_text":"maailm","new_text":"Eesti"}]})).unwrap();
+        assert_eq!(msg, "Proposed 1 change(s) to /a.md. The user will review them.");
+        assert_eq!(p.hunks[0].0.as_deref(), Some("maailm"));
+        assert_eq!(docs[0].text, "Tere Eesti");
+        // second edit sees the working copy
+        assert!(do_edit_file(&mut docs, &json!({"path":"/a.md","old_text":"maailm","new_text":"x"})).unwrap_err().starts_with("Could not find"));
+        assert!(do_edit_file(&mut docs, &json!({"path":"/b.pdf","old_text":"x","new_text":"y"})).unwrap_err().contains("read-only"));
+        assert!(do_edit_file(&mut docs, &json!({"path":"/c.md","old_text":"x","new_text":"y"})).unwrap_err().contains("not open"));
+    }
+
+    #[test]
+    fn replace_tool_multi_file() {
+        let mut docs = vec![
+            doc("/a.md", "markdown", "OÜ Kask ja OÜ Kask", true),
+            doc("/b.txt", "text", "Kask", true),
+            doc("/c.txt", "text", "Kask", false),
+        ];
+        let (ps, _) = do_replace_in_files(&mut docs, &json!({"find":"Kask","replace":"Tamm","match_case":true})).unwrap();
+        assert_eq!(ps.len(), 2);
+        assert_eq!(docs[0].text, "OÜ Tamm ja OÜ Tamm");
+        assert_eq!(docs[2].text, "Kask");
+        assert!(do_replace_in_files(&mut docs, &json!({"find":"Kask","replace":"x","paths":["/c.txt"]})).unwrap_err().contains("read-only"));
+        assert!(do_replace_in_files(&mut docs, &json!({"find":"zzz","replace":"x"})).unwrap_err().starts_with("No matches"));
+        // close matches merge into one hunk; far-apart matches count toward the 200 limit
+        let mut docs = vec![doc("/d.txt", "text", &"a ".repeat(500), true)];
+        assert_eq!(do_replace_in_files(&mut docs, &json!({"find":"a","replace":"b","whole_word":true})).unwrap().0[0].hunks.len(), 1);
+        let far = (0..250).map(|i| format!("word{} {}", "x".repeat(100), i)).collect::<String>();
+        let mut docs = vec![doc("/e.txt", "text", &far, true)];
+        assert!(do_replace_in_files(&mut docs, &json!({"find":"word","replace":"w"})).unwrap_err().starts_with("Too many"));
+    }
+
+    #[test]
+    fn set_cells_tool() {
+        let docs = vec![doc("/t.xlsx", "spreadsheet", "## Sheet: Q1\nA\tB\n", true)];
+        let (p, _) = do_set_cells(&docs, &json!({"path":"/t.xlsx","sheet":"q1","cells":[{"cell":"b3","value":5},{"ref":"$C$1","value":"=SUM(A1:A2)"}]})).unwrap();
+        let c0 = p.hunks[0].2.as_ref().unwrap();
+        assert_eq!((c0.sheet.as_str(), c0.cell.as_str(), c0.value.clone()), ("Q1", "B3", json!(5)));
+        assert_eq!(p.hunks[1].2.as_ref().unwrap().formula.as_deref(), Some("=SUM(A1:A2)"));
+        assert!(do_set_cells(&docs, &json!({"path":"/t.xlsx","sheet":"Q2","cells":[{"cell":"A1","value":1}]})).unwrap_err().contains("not found"));
+        assert!(do_set_cells(&docs, &json!({"path":"/t.xlsx","sheet":"Q1","cells":[{"cell":"11","value":1}]})).is_err());
+    }
+
+    #[test]
+    fn paging() {
+        let t = (1..=10).map(|i| format!("l{i}")).collect::<Vec<_>>().join("\n");
+        let s = paged_lines(&t, Some(3), Some(2));
+        assert!(s.starts_with("3| l3\n4| l4\n"));
+        assert!(s.contains("Use offset=5"));
+        assert!(paged_lines(&t, Some(20), None).contains("beyond end"));
+    }
+}
