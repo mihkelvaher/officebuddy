@@ -1,0 +1,6 @@
+dev-assets/
+officebuddy_data/
+node_modules/
+dist/
+target/
+.DS_Store
