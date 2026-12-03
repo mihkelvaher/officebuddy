@@ -257,15 +257,19 @@ pub fn write_text_file(
     path: String,
     text: String,
 ) -> CmdResult<i64> {
+    Ok(write_text_at(&state, Path::new(&path), &text)?)
+}
+
+/// Save text keeping the file's encoding/BOM (version snapshot first). Returns the new mtime.
+pub fn write_text_at(state: &AppState, path: &Path, text: &str) -> anyhow::Result<i64> {
     let _guard = FILE_CHANGES.lock();
-    let path = Path::new(&path);
     let encoding = if path.try_exists()? {
         io::TextEncoding::detect(&fs::read(path)?)
     } else {
         io::TextEncoding::detect(&[])
     };
-    before_save(&state, path)?;
-    Ok(io::atomic_write(path, |out| encoding.write(&text, out))?)
+    before_save(state, path)?;
+    io::atomic_write(path, |out| encoding.write(text, out))
 }
 
 #[tauri::command(async)]

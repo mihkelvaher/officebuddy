@@ -358,4 +358,42 @@ mod tests {
         let cpu = RuntimeInfo { binary: "x".into(), variant: VARIANT_WIN_CPU.into(), version: None };
         assert_eq!(cpu.gpu_layers(), 0);
     }
+
+    /// Flags checked against llama.cpp's server (`llama-server --help`, b6xxx+ syntax): every
+    /// value flag is followed by its value and nothing is repeated.
+    #[test]
+    fn args_match_llama_server_flags() {
+        fn value<'a>(a: &'a [String], flag: &str) -> Option<&'a str> {
+            a.iter().position(|x| x == flag).and_then(|i| a.get(i + 1)).map(String::as_str)
+        }
+        fn no_dupes(a: &[String]) {
+            let flags: Vec<&String> = a.iter().filter(|x| x.starts_with('-')).collect();
+            let set: std::collections::HashSet<_> = flags.iter().collect();
+            assert_eq!(flags.len(), set.len(), "{a:?}");
+        }
+        let c = chat_args(Path::new("/m/gemma.gguf"), 5000, 1024, 0, 0);
+        no_dupes(&c);
+        assert_eq!(value(&c, "-m"), Some("/m/gemma.gguf"));
+        assert_eq!(value(&c, "--host"), Some("127.0.0.1"));
+        assert_eq!(value(&c, "-c"), Some("2048"), "context floor");
+        assert_eq!(value(&c, "--flash-attn"), Some("on"), "new syntax takes on|off|auto");
+        assert_eq!(value(&c, "--cache-type-k"), Some("q8_0"));
+        assert_eq!(value(&c, "--cache-type-v"), Some("q8_0"), "quantized V cache needs flash attention on");
+        assert_eq!(value(&c, "--parallel"), Some("1"));
+        assert_eq!(value(&c, "--threads"), Some("1"));
+        assert!(c.contains(&"--jinja".into()), "native tool calling uses the model's chat template");
+        assert!(c.contains(&"--no-webui".into()));
+        assert!(!c.contains(&"--embedding".into()));
+
+        let e = embed_args(Path::new("/m/e.gguf"), 5001, 0, 0);
+        no_dupes(&e);
+        assert_eq!(value(&e, "--pooling"), Some("mean"), "EmbeddingGemma uses mean pooling");
+        assert_eq!(value(&e, "-ub"), Some("2048"), "non-causal: a whole input must fit one ubatch");
+        assert_eq!(value(&e, "-b"), Some("2048"));
+        let (ctx, par): (u32, u32) = (value(&e, "-c").unwrap().parse().unwrap(), value(&e, "--parallel").unwrap().parse().unwrap());
+        assert!(ctx / par >= 2048, "each slot holds one 2048-token input");
+        assert!(e.contains(&"--embedding".into()) && e.contains(&"--no-webui".into()));
+        assert!(!e.contains(&"--jinja".into()));
+        assert_eq!(value(&e, "--threads"), Some("1"));
+    }
 }

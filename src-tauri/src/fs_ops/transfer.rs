@@ -139,12 +139,35 @@ pub fn rename_path(from: String, new_name: String) -> CmdResult<String> {
     let dest = from
         .parent()
         .context("Please choose an item inside a folder.")?
-        .join(new_name);
-    if fs::symlink_metadata(&dest).is_ok() {
-        return Err(msg("An item with that name already exists."));
+        .join(&new_name);
+    if let Ok(existing) = fs::symlink_metadata(&dest) {
+        // On a case-insensitive volume "report.txt" → "Report.txt" finds the item itself.
+        let same_name = from
+            .file_name()
+            .is_some_and(|n| n.to_string_lossy().to_lowercase() == new_name.to_lowercase());
+        if !(same_name && same_item(&from, &existing)) {
+            return Err(msg("An item with that name already exists."));
+        }
+        fs::rename(&from, &dest)?;
+        return Ok(display_path(&dest));
     }
     rename_new(&from, &dest).map_err(friendly_collision)?;
     Ok(display_path(&dest))
+}
+
+/// Is `other` (metadata of another spelling of the path) the same file system item as `path`?
+fn same_item(path: &Path, other: &fs::Metadata) -> bool {
+    let Ok(meta) = fs::symlink_metadata(path) else { return false };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        (meta.dev(), meta.ino()) == (other.dev(), other.ino())
+    }
+    #[cfg(windows)]
+    {
+        // Case-insensitive names that both resolve: same item on NTFS.
+        meta.is_dir() == other.is_dir() && meta.len() == other.len()
+    }
 }
 
 fn copy_name(path: &Path, dir: bool, number: usize) -> OsString {

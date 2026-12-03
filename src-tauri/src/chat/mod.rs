@@ -102,11 +102,24 @@ pub async fn send_message(
     open_docs: Vec<OpenDoc>,
     channel: Channel<ChatEvent>,
 ) -> CmdResult<()> {
+    start_message(state.inner().clone(), conversation_id, text, context, open_docs, channel)?;
+    Ok(())
+}
+
+/// Body of [`send_message`]: stores the user message and spawns the agent run. The returned
+/// handle completes after the final `done` event (the app ignores it; tests await it).
+pub fn start_message(
+    state: Arc<AppState>,
+    conversation_id: String,
+    text: String,
+    context: Vec<ContextItem>,
+    open_docs: Vec<OpenDoc>,
+    channel: Channel<ChatEvent>,
+) -> CmdResult<tauri::async_runtime::JoinHandle<()>> {
     let text = text.trim().to_string();
     if text.is_empty() {
         return Err(msg("Message is empty."));
     }
-    let state: Arc<AppState> = state.inner().clone();
     if store::get_conversation(&state.db.lock(), &conversation_id)?.is_none() {
         return Err(msg("Conversation not found."));
     }
@@ -153,11 +166,10 @@ pub async fn send_message(
         context,
         docs: open_docs,
     };
-    tauri::async_runtime::spawn(async move {
+    Ok(tauri::async_runtime::spawn(async move {
         agent::run(state.clone(), input, channel, cancel).await;
         state.chat.finish(&conversation_id, &run_id);
-    });
-    Ok(())
+    }))
 }
 
 #[tauri::command]

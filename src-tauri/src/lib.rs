@@ -81,22 +81,7 @@ pub fn run() {
             #[cfg(target_os = "macos")]
             app.set_menu(build_menu(app.handle())?)?;
             let paths = paths::DataPaths::resolve()?;
-            let db = db::open(&paths.db())?;
-            let settings = settings::Settings::load(&paths.settings());
-            let llm = Arc::new(llm::LlmManager::new(paths.clone(), settings.clone()));
-            llm.attach_app(app.handle().clone());
-            let indexer = indexer::IndexerHandle::start(app.handle().clone(), paths.clone(), llm.clone())?;
-            let lang = Arc::new(parking_lot::RwLock::new(lang::LangRegistry::new(&settings.languages, &paths)));
-            let state = Arc::new(AppState {
-                lang,
-                paths,
-                db,
-                settings: parking_lot::RwLock::new(settings),
-                open_files: Default::default(),
-                indexer,
-                llm,
-                chat: chat::ChatRuntime::default(),
-            });
+            let state = Arc::new(AppState::open(paths, Some(app.handle().clone()))?);
             app.manage(state);
             Ok(())
         })

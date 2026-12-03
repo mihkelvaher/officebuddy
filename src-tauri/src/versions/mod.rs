@@ -1,6 +1,6 @@
 //! File history. Snapshot paths in SQLite are relative to the portable versions folder.
 use crate::{
-    error::{CmdResult, msg},
+    error::CmdResult,
     fs_ops::{
         FILE_CHANGES, extension,
         io::{atomic_write, read_text},
@@ -216,83 +216,61 @@ pub fn snapshot(
     Ok(if result.created { result.version } else { None })
 }
 
-#[tauri::command(async)]
-pub fn list_versions(state: State<'_, Arc<AppState>>, path: String) -> CmdResult<Vec<Version>> {
-    let key = path_key(Path::new(&path))?;
+/// All versions of `path`, newest first.
+pub fn list(state: &AppState, path: &Path) -> Result<Vec<Version>> {
+    let key = path_key(path)?;
     let db = state.db.lock();
     let mut stmt = db.prepare("SELECT * FROM versions WHERE path=? ORDER BY id DESC")?;
-    Ok(stmt
-        .query_map([key], row)?
-        .collect::<rusqlite::Result<Vec<_>>>()?)
+    Ok(stmt.query_map([key], row)?.collect::<rusqlite::Result<Vec<_>>>()?)
 }
 
-#[tauri::command(async)]
-pub fn snapshot_version(
-    state: State<'_, Arc<AppState>>,
-    path: String,
-    reason: String,
-    label: Option<String>,
-) -> CmdResult<Version> {
-    capture(&state, Path::new(&path), &reason, label.as_deref())?.version
-        .ok_or_else(|| msg("There is no room for another automatic version. You can still keep a manual version."))
+/// Keep a version now (manual versions are never pruned automatically).
+pub fn keep(state: &AppState, path: &Path, reason: &str, label: Option<&str>) -> Result<Version> {
+    capture(state, path, reason, label)?
+        .version
+        .context("There is no room for another automatic version. You can still keep a manual version.")
 }
 
-#[tauri::command(async)]
-pub fn restore_version(state: State<'_, Arc<AppState>>, id: i64) -> CmdResult<()> {
+/// Put a saved version back in place; the current content is kept as a "restore" version first.
+pub fn restore(state: &AppState, id: i64) -> Result<()> {
     let _guard = FILE_CHANGES.lock();
-    let (version, stored) = lookup(&state, id)?;
+    let (version, stored) = lookup(state, id)?;
     let path = Path::new(&version.path);
-    fs::create_dir_all(
-        path.parent()
-            .context("Could not find the original folder.")?,
-    )?;
+    fs::create_dir_all(path.parent().context("Could not find the original folder.")?)?;
     atomic_write(path, |out| {
         // Stage the selected bytes first: adding the undo version may prune this snapshot.
-        io::copy(
-            &mut File::open(stored).context("Could not open the saved version.")?,
-            out,
-        )?;
+        io::copy(&mut File::open(stored).context("Could not open the saved version.")?, out)?;
         if path.try_exists()? {
-            snapshot(&state, path, "restore", None)?;
+            snapshot(state, path, "restore", None)?;
         }
         Ok(())
     })?;
     Ok(())
 }
 
-#[tauri::command(async)]
-pub fn read_version_text(state: State<'_, Arc<AppState>>, id: i64) -> CmdResult<String> {
+/// Text of a saved version (extracted for office formats).
+pub fn version_text(state: &AppState, id: i64) -> Result<String> {
     let _guard = FILE_CHANGES.lock();
-    let (version, stored) = lookup(&state, id)?;
+    let (version, stored) = lookup(state, id)?;
     match extension(Path::new(&version.path)).as_str() {
         "docx" | "xlsx" | "xlsm" | "xls" | "ods" | "pptx" | "odt" | "odp" | "pdf" => {
             let extracted = crate::extract::extract(&stored)?;
-            Ok(extracted
-                .segments
-                .into_iter()
-                .map(|s| s.text)
-                .collect::<Vec<_>>()
-                .join("\n\n"))
+            Ok(extracted.segments.into_iter().map(|s| s.text).collect::<Vec<_>>().join("\n\n"))
         }
         _ => Ok(read_text(&stored)?.0),
     }
 }
 
-#[tauri::command(async)]
-pub fn delete_version(state: State<'_, Arc<AppState>>, id: i64) -> CmdResult<()> {
+pub fn delete(state: &AppState, id: i64) -> Result<()> {
     let _guard = FILE_CHANGES.lock();
-    let (_, stored) = lookup(&state, id)?;
+    let (_, stored) = lookup(state, id)?;
     let tombstone = stored.with_file_name(format!(".deleting-{}", uuid::Uuid::new_v4()));
     let moved = match fs::rename(&stored, &tombstone) {
         Ok(()) => true,
         Err(e) if e.kind() == io::ErrorKind::NotFound => false,
         Err(e) => return Err(e.into()),
     };
-    if let Err(e) = state
-        .db
-        .lock()
-        .execute("DELETE FROM versions WHERE id=?", [id])
-    {
+    if let Err(e) = state.db.lock().execute("DELETE FROM versions WHERE id=?", [id]) {
         if moved {
             fs::rename(tombstone, stored)?;
         }
@@ -302,6 +280,36 @@ pub fn delete_version(state: State<'_, Arc<AppState>>, id: i64) -> CmdResult<()>
         fs::remove_file(tombstone)?;
     }
     Ok(())
+}
+
+#[tauri::command(async)]
+pub fn list_versions(state: State<'_, Arc<AppState>>, path: String) -> CmdResult<Vec<Version>> {
+    Ok(list(&state, Path::new(&path))?)
+}
+
+#[tauri::command(async)]
+pub fn snapshot_version(
+    state: State<'_, Arc<AppState>>,
+    path: String,
+    reason: String,
+    label: Option<String>,
+) -> CmdResult<Version> {
+    Ok(keep(&state, Path::new(&path), &reason, label.as_deref())?)
+}
+
+#[tauri::command(async)]
+pub fn restore_version(state: State<'_, Arc<AppState>>, id: i64) -> CmdResult<()> {
+    Ok(restore(&state, id)?)
+}
+
+#[tauri::command(async)]
+pub fn read_version_text(state: State<'_, Arc<AppState>>, id: i64) -> CmdResult<String> {
+    Ok(version_text(&state, id)?)
+}
+
+#[tauri::command(async)]
+pub fn delete_version(state: State<'_, Arc<AppState>>, id: i64) -> CmdResult<()> {
+    Ok(delete(&state, id)?)
 }
 
 #[cfg(test)]

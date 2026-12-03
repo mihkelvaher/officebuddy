@@ -20,6 +20,30 @@ pub struct AppState {
 }
 
 impl AppState {
+    /// Open the database, load settings, create the AI runtime manager and start the background
+    /// indexer. `app` enables UI events ("index-status", "runtime-status"); `None` runs headless
+    /// (tests, tools) with identical behaviour otherwise.
+    pub fn open(paths: DataPaths, app: Option<tauri::AppHandle>) -> anyhow::Result<Self> {
+        let db = crate::db::open(&paths.db())?;
+        let settings = Settings::load(&paths.settings());
+        let llm = Arc::new(crate::llm::LlmManager::new(paths.clone(), settings.clone()));
+        if let Some(app) = &app {
+            llm.attach_app(app.clone());
+        }
+        let indexer = crate::indexer::IndexerHandle::start_with(app, paths.clone(), llm.clone())?;
+        let lang = Arc::new(RwLock::new(crate::lang::LangRegistry::new(&settings.languages, &paths)));
+        Ok(Self {
+            lang,
+            paths,
+            db,
+            settings: RwLock::new(settings),
+            open_files: Default::default(),
+            indexer,
+            llm,
+            chat: crate::chat::ChatRuntime::default(),
+        })
+    }
+
     pub fn settings(&self) -> Settings { self.settings.read().clone() }
     pub fn save_settings(&self, s: Settings) -> anyhow::Result<()> {
         s.save(&self.paths.settings())?;

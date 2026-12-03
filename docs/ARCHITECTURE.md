@@ -29,6 +29,18 @@ Everything in `officebuddy_data/` next to the app (`paths.rs`):
 
 Dev builds use `<repo>/officebuddy_data`; override with `OFFICEBUDDY_DATA`.
 
+### Environment overrides
+
+| Variable | Effect |
+|---|---|
+| `OFFICEBUDDY_DATA` | Data folder (see above). |
+| `OFFICEBUDDY_CHAT_URL` | Use an already running OpenAI-compatible server for chat (e.g. your own `llama-server --jinja`) instead of starting the sidecar. Base URL like `http://127.0.0.1:8080` (a trailing `/v1` is accepted). Needs streaming `/v1/chat/completions` with tool calls. |
+| `OFFICEBUDDY_EMBED_URL` | Same for embeddings (`/v1/embeddings`, must return 768-d vectors, e.g. `llama-server --embedding --pooling mean` with EmbeddingGemma). The embedding fingerprint is the configured embed model's file name, or `external`; changing the model behind the URL needs "Reindex". |
+
+Both are read once at start; `LlmManager::set_server_url` does the same at runtime (used by tests).
+With an external server no model file or runtime install is required for that role and the
+runtime status reports it as ready.
+
 ## Backend modules (`src-tauri/src`)
 
 | Module | Responsibility |
@@ -64,3 +76,12 @@ Write (only to files open in the editor; each produces a *proposal* the user acc
 Model calls a write tool → backend validates (file open? match unique?) → creates `EditProposal {id, path, hunks[]}` → UI shows inline diff in the editor + list in chat → user accepts/rejects per hunk or all → frontend applies to the editor buffer (unsaved) → user saves (a version snapshot is taken first).
 
 See `docs/DECISIONS.md` for open questions.
+
+## Tests
+
+- `cargo test --offline --lib` — unit tests next to the code.
+- `cargo test --offline --test e2e` — end-to-end without a window (`src-tauri/tests/`): headless
+  `AppState::open(paths, None)` with the real indexer thread, generated docx/xlsx/pptx/csv/md/txt
+  files, versions/fs_ops/write_cells, and the chat agent loop + semantic search against a fake
+  OpenAI-compatible server (scripted SSE chat, bag-of-words embeddings). `OFFICEBUDDY_TEST_TRASH=1`
+  also exercises moving a file to the real OS trash.

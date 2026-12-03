@@ -76,6 +76,12 @@ pub struct IndexerHandle {
 
 impl IndexerHandle {
     pub fn start(app: tauri::AppHandle, paths: DataPaths, llm: Arc<LlmManager>) -> anyhow::Result<Self> {
+        Self::start_with(Some(app), paths, llm)
+    }
+
+    /// Like [`start`](Self::start); without an app handle no "index-status" events are emitted
+    /// (headless use: tests, tools). Poll [`status`](Self::status) instead.
+    pub fn start_with(app: Option<tauri::AppHandle>, paths: DataPaths, llm: Arc<LlmManager>) -> anyhow::Result<Self> {
         let settings = Settings::load(&paths.settings());
         let lang = Arc::new(LangRegistry::new(&settings.languages, &paths));
         let (tx, rx) = channel();
@@ -85,7 +91,7 @@ impl IndexerHandle {
             paused: AtomicBool::new(false),
             lang: RwLock::new(lang),
         });
-        let worker = Worker::new(inner.clone(), Some(app), paths, llm, settings, tx, rx)?;
+        let worker = Worker::new(inner.clone(), app, paths, llm, settings, tx, rx)?;
         std::thread::Builder::new().name("officebuddy-indexer".into()).spawn(move || worker.run())?;
         Ok(Self { inner })
     }

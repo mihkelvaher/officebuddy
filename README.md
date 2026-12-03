@@ -20,7 +20,8 @@ npm run tauri dev
 Backend tests:
 
 ```bash
-cd src-tauri && cargo test --lib
+cd src-tauri && cargo test --lib            # unit tests
+cd src-tauri && cargo test --test e2e       # end-to-end (fake AI server, no window)
 ```
 
 Docs: [architecture](docs/ARCHITECTURE.md) · [contract](docs/CONTRACT.md) · [decisions needing input](docs/DECISIONS.md) · [research notes](docs/research/)

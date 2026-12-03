@@ -109,6 +109,8 @@ brute-force scan from an in-memory matrix loaded lazily, dropped after idle.
 pub struct IndexerHandle;
 impl IndexerHandle {
     pub fn start(app: tauri::AppHandle, paths: DataPaths, llm: Arc<LlmManager>) -> anyhow::Result<Self>;
+    /// Headless variant (no "index-status" events); used by `AppState::open(paths, None)` in tests.
+    pub fn start_with(app: Option<tauri::AppHandle>, paths: DataPaths, llm: Arc<LlmManager>) -> anyhow::Result<Self>;
     pub fn notify_settings_changed(&self);
     pub fn status(&self) -> IndexStatus;
 }

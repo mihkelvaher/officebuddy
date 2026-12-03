@@ -183,9 +183,31 @@ struct Inner {
     downloads: Mutex<HashMap<String, CancellationToken>>,
     qcache: Mutex<client::LruCache<Vec<f32>>>,
     idle_started: AtomicBool,
+    /// Externally managed OpenAI-compatible servers (base URL, no trailing `/v1`) that replace the
+    /// sidecar for a role: `OFFICEBUDDY_CHAT_URL` / `OFFICEBUDDY_EMBED_URL` or [`LlmManager::set_server_url`].
+    chat_url: Mutex<Option<String>>,
+    embed_url: Mutex<Option<String>>,
+}
+
+/// `http://host:port/v1/` → `http://host:port` (we append `/v1/...` ourselves).
+pub fn normalize_server_url(url: &str) -> Option<String> {
+    let u = url.trim().trim_end_matches('/');
+    let u = u.strip_suffix("/v1").unwrap_or(u).trim_end_matches('/');
+    (!u.is_empty()).then(|| u.to_string())
+}
+
+fn env_url(name: &str) -> Option<String> {
+    std::env::var(name).ok().and_then(|v| normalize_server_url(&v))
 }
 
 impl Inner {
+    fn external(&self, role: ModelRole) -> Option<String> {
+        match role {
+            ModelRole::Chat => self.chat_url.lock().clone(),
+            ModelRole::Embed => self.embed_url.lock().clone(),
+        }
+    }
+
     fn server(&self, role: ModelRole) -> &Server {
         match role {
             ModelRole::Chat => &self.chat,
@@ -210,16 +232,25 @@ impl Inner {
 
     fn status(&self) -> RuntimeStatus {
         let rt = runtime::find(&self.paths);
-        let (chat, chat_err) = self.chat.state.lock().clone();
-        let (embed, embed_err) = self.embed.state.lock().clone();
+        let (mut chat, chat_err) = self.chat.state.lock().clone();
+        let (mut embed, embed_err) = self.embed.state.lock().clone();
+        let model = |role: ModelRole| {
+            self.model_path(role).map(|p| file_name(&p)).or_else(|| self.external(role))
+        };
+        if self.external(ModelRole::Chat).is_some() {
+            chat = ServerState::Ready;
+        }
+        if self.external(ModelRole::Embed).is_some() {
+            embed = ServerState::Ready;
+        }
         RuntimeStatus {
             installed: rt.is_some(),
             version: rt.as_ref().and_then(|r| r.version.clone()),
             variant: rt.map(|r| r.variant),
             chat,
             embed,
-            chat_model: self.model_path(ModelRole::Chat).map(|p| file_name(&p)),
-            embed_model: self.model_path(ModelRole::Embed).map(|p| file_name(&p)),
+            chat_model: model(ModelRole::Chat),
+            embed_model: model(ModelRole::Embed),
             error: chat_err.or(embed_err),
         }
     }
@@ -431,6 +462,8 @@ impl LlmManager {
                 downloads: Mutex::new(HashMap::new()),
                 qcache: Mutex::new(client::LruCache::new(64)),
                 idle_started: AtomicBool::new(false),
+                chat_url: Mutex::new(env_url("OFFICEBUDDY_CHAT_URL")),
+                embed_url: Mutex::new(env_url("OFFICEBUDDY_EMBED_URL")),
             }),
         }
     }
@@ -463,6 +496,28 @@ impl LlmManager {
         self.inner.emit_status();
     }
 
+    /// Use an already running OpenAI-compatible server (e.g. your own `llama-server`) for a role
+    /// instead of starting the sidecar; `None` goes back to the sidecar. Same as setting
+    /// `OFFICEBUDDY_CHAT_URL` / `OFFICEBUDDY_EMBED_URL` before start.
+    pub fn set_server_url(&self, role: ModelRole, url: Option<&str>) {
+        let url = url.and_then(normalize_server_url);
+        let slot = match role {
+            ModelRole::Chat => &self.inner.chat_url,
+            ModelRole::Embed => &self.inner.embed_url,
+        };
+        *slot.lock() = url;
+        if role == ModelRole::Embed {
+            self.inner.qcache.lock().clear();
+        }
+        self.inner.stop(role);
+        self.inner.emit_status();
+    }
+
+    /// External server URL configured for a role, if any.
+    pub fn server_url(&self, role: ModelRole) -> Option<String> {
+        self.inner.external(role)
+    }
+
     /// Path of the configured model for a role (resolved; may not exist).
     pub fn model_path(&self, role: ModelRole) -> Option<PathBuf> {
         self.inner.model_path(role)
@@ -470,6 +525,11 @@ impl LlmManager {
 
     /// "<file_name>|768|v1" when an embed model is configured, present, and the runtime is installed.
     pub fn embed_fingerprint(&self) -> Option<String> {
+        if self.inner.external(ModelRole::Embed).is_some() {
+            // The model behind an external server is unknown; a configured file name still counts.
+            let name = self.inner.model_path(ModelRole::Embed).map(|p| file_name(&p)).unwrap_or_else(|| "external".into());
+            return Some(format!("{name}|{}|v1", Self::EMBED_DIMS));
+        }
         let p = self.inner.model_path(ModelRole::Embed)?;
         if !p.is_file() || runtime::find(&self.inner.paths).is_none() {
             return None;
@@ -582,6 +642,13 @@ impl LlmManager {
 
     /// POST JSON to a role's server, restarting it once if the connection fails (crash).
     async fn post(&self, role: ModelRole, path: &str, body: &serde_json::Value, timeout: Option<Duration>) -> anyhow::Result<reqwest::Response> {
+        if let Some(base) = self.inner.external(role) {
+            let mut req = self.inner.local.post(format!("{base}{path}")).json(body);
+            if let Some(t) = timeout {
+                req = req.timeout(t);
+            }
+            return req.send().await.map_err(|e| anyhow!("Could not reach the AI server at {base}: {e}"));
+        }
         let mut retried = false;
         loop {
             let port = self.ensure(role).await?;

@@ -197,7 +197,7 @@ pub(crate) fn run_search(
     let words = query::build_words(lang, &q.text);
     let limit = q.limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT);
     let kw = collect_keyword(conn, &words)?;
-    let lookup = query::is_lookup(&words);
+    let lookup = query::is_lookup(&words) || query::is_lookup_text(&q.text);
 
     // Meaning: best chunk z per file.
     let mut best: HashMap<i64, (f32, i64)> = HashMap::new();

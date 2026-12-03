@@ -303,15 +303,19 @@ fn save_cells(
     })
 }
 
+/// Write cell changes (a version snapshot is taken first when versioning is on). Returns the new mtime.
+pub fn write_cells_at(state: &AppState, path: &Path, changes: &[CellChange]) -> Result<i64> {
+    let _guard = FILE_CHANGES.lock();
+    save_cells(path, changes, || before_save(state, path))
+}
+
 #[tauri::command(async)]
 pub fn write_cells(
     state: State<'_, Arc<AppState>>,
     path: String,
     changes: Vec<CellChange>,
 ) -> CmdResult<i64> {
-    let _guard = FILE_CHANGES.lock();
-    let path = Path::new(&path);
-    Ok(save_cells(path, &changes, || before_save(&state, path))?)
+    Ok(write_cells_at(&state, Path::new(&path), &changes)?)
 }
 
 #[cfg(test)]

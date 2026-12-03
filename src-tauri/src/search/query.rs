@@ -109,6 +109,20 @@ pub fn is_lookup(words: &[Word]) -> bool {
         })
 }
 
+/// Lookup mode judged on what the user typed: every whitespace-separated token is ID-like.
+/// Catches IDs the tokenizer splits apart ("INV-2026-0143" → inv, 2026, 0143).
+pub fn is_lookup_text(text: &str) -> bool {
+    let tokens: Vec<&str> = text
+        .split_whitespace()
+        .map(|t| t.trim_matches(|c: char| !c.is_alphanumeric()))
+        .filter(|t| !t.is_empty())
+        .collect();
+    !tokens.is_empty()
+        && tokens.iter().all(|t| {
+            t.chars().any(char::is_numeric) && (t.chars().any(char::is_alphabetic) || t.chars().count() >= 4)
+        })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -193,6 +207,11 @@ mod tests {
         assert!(!is_lookup(&[w("invoice"), w("12345")]));
         assert!(!is_lookup(&[w("12")]));
         assert!(!is_lookup(&[]));
+        assert!(is_lookup_text("INV-2026-0143"));
+        assert!(is_lookup_text(" 12/2026 AB-7 "));
+        assert!(!is_lookup_text("arve INV-2026-0143"));
+        assert!(!is_lookup_text("12"));
+        assert!(!is_lookup_text("  - "));
     }
 
     #[test]
