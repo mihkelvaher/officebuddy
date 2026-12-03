@@ -1,0 +1,66 @@
+# OfficeBuddy — Architecture
+
+Portable, local-first office assistant. Tauri 2 (Rust) + SvelteKit SPA (Svelte 5).
+Targets: macOS (Apple Silicon) and Windows 10/11 x64. Goal: runs well on a regular laptop (8–16 GB RAM).
+
+```
+┌──────────────┬───────────────────────────────┬──────────────────┐
+│ Explorer     │  Editor tabs                  │  Chat tabs       │
+│  file tree   │  text / md / docx / xlsx /    │  conversation    │
+│  (indexed    │  pdf / image viewer+editor    │  context chips   │
+│   dirs badge)│                               │  edit proposals  │
+│ Search panel │  selection → chat context     │  history/search  │
+└──────────────┴───────────────────────────────┴──────────────────┘
+```
+
+## Storage (portable)
+
+Everything in `officebuddy_data/` next to the app (`paths.rs`):
+
+| Path | Content |
+|---|---|
+| `officebuddy.sqlite` | roots, files, chunks (+f16 embeddings), FTS5, conversations, messages, memories, glossary, versions |
+| `settings.json` | user settings |
+| `models/` | GGUF models (downloaded or chosen from disk) |
+| `runtime/` | llama.cpp `llama-server` binaries for this platform |
+| `versions/` | file snapshots |
+| `modules/` | language module data (e.g. Estonian lexicon) |
+| `logs/` | logs |
+
+Dev builds use `<repo>/officebuddy_data`; override with `OFFICEBUDDY_DATA`.
+
+## Backend modules (`src-tauri/src`)
+
+| Module | Responsibility |
+|---|---|
+| `paths`, `db`, `settings`, `state`, `error` | core |
+| `fs_ops` | file tree listing, create/rename/move/copy/duplicate/trash, reveal, read/write files |
+| `extract` | text extraction per format → `Vec<Chunk>` with locators (page/sheet/slide) |
+| `lang` | language modules: normalization/stemming/lemmatization (`LanguageModule` trait), Estonian first |
+| `indexer` | crawl roots, watch changes (notify), extract → chunk → FTS → embed, throttled background worker |
+| `search` | hybrid search: FTS5 BM25 (raw + normalized) + vector cosine, RRF fusion, snippets |
+| `llm` | hardware detection, model catalog/recommendations, downloads, `llama-server` sidecar lifecycle (lazy start, idle unload), embeddings + chat API |
+| `chat` | conversations store, agent loop with small tool set, edit proposals, memory + glossary injection, semantic history search |
+| `versions` | snapshot on save / before AI edits, list, restore, prune |
+| `docs` | office document load/save models for the editor (docx paragraphs, xlsx cells) |
+
+## Chat assistant tools (no shell, no script execution)
+
+Read-only:
+- `search_files(query, limit?, folder?)` — same hybrid search as the UI
+- `read_file(path, offset?, limit?)` — extracted text of any indexed/open file, paged
+- `list_folder(path)` — directory listing (indexed roots / workspace only)
+- `open_files()` — list of open editor tabs + which is active
+- `glossary_lookup(term)` / `recall(query)` — memory & glossary
+
+Write (only to files open in the editor; each produces a *proposal* the user accepts/rejects):
+- `edit_file(path, edits:[{old_text,new_text}])` — exact-match replacement (pi-style), multiple per call
+- `replace_all(path_or_"*open*", find, replace, regex?, match_case?)` — bulk find/replace across open files: the "script-like" bulk edit, but declarative and previewable
+- `set_cells(path, sheet, cells:[{ref,value}])` — spreadsheet edits
+- `remember(text)` / `add_glossary(term, definition)` — require user confirmation chip
+
+## Edit approval flow
+
+Model calls a write tool → backend validates (file open? match unique?) → creates `EditProposal {id, path, hunks[]}` → UI shows inline diff in the editor + list in chat → user accepts/rejects per hunk or all → frontend applies to the editor buffer (unsaved) → user saves (a version snapshot is taken first).
+
+See `docs/DECISIONS.md` for open questions.
