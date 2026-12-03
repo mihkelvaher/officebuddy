@@ -1,7 +1,8 @@
 // Browser dev mock of the Tauri backend. Loaded ONLY by src/routes/+layout.ts in `vite dev` when the page
 // is not running inside Tauri, so the UI can be clicked through in a normal browser.
 // Implements every command declared in src/lib/api.ts with in-memory data.
-// URL flags: ?onboarded=1 skips the setup wizard and pre-installs the models.
+// URL flags: ?onboarded=1 skips the setup wizard and pre-installs the models;
+// ?vabamorf=0 simulates a computer without the full Estonian grammar module (basic stemmer only).
 import { mockIPC, mockWindows } from "@tauri-apps/api/mocks";
 import { emit } from "@tauri-apps/api/event";
 import type {
@@ -27,7 +28,7 @@ import type {
   CellChange,
   ContextItem,
 } from "$lib/api";
-import { CATALOG, HARDWARE, HOME, LANGUAGES, buildFs, plainText, type FsNode } from "./fixtures";
+import { CATALOG, HARDWARE, HOME, LANGUAGES, LANGUAGE_ET_FULL, buildFs, plainText, type FsNode } from "./fixtures";
 
 type Args = Record<string, any>;
 
@@ -46,8 +47,8 @@ let settings: Settings = {
   onboarded: PRE_ONBOARDED,
   uiLanguage: "en",
   languages: ["en", "et"],
-  embedModel: PRE_ONBOARDED ? `${MODELS_DIR}/embeddinggemma-300m-Q8_0.gguf` : null,
-  chatModel: PRE_ONBOARDED ? `${MODELS_DIR}/gemma-4-e2b-Q4_K_M.gguf` : null,
+  embedModel: PRE_ONBOARDED ? `${MODELS_DIR}/embeddinggemma-2-Q8_0.gguf` : null,
+  chatModel: PRE_ONBOARDED ? `${MODELS_DIR}/gemma-4-E2B-it-qat-UD-Q4_K_XL.gguf` : null,
   chatContext: 8192,
   chatTemperature: 0.6,
   modelIdleUnloadSecs: 600,
@@ -84,8 +85,8 @@ let runtime: RuntimeStatus = {
   error: null,
 };
 if (PRE_ONBOARDED) {
-  installModel("gemma-4-e2b-q4");
-  installModel("embeddinggemma-300m");
+  installModel("gemma-4-e2b-qat-q4");
+  installModel("embeddinggemma-2-q8");
 }
 
 let status: IndexStatus = {
@@ -149,7 +150,8 @@ const glossary: GlossaryEntry[] = [
   { id: 1, term: "KMKR", definition: "Käibemaksukohustuslase registreerimisnumber (VAT number)", aliases: "VAT number", createdAt: iso(9 * 86_400_000) },
   { id: 2, term: "Acme", definition: "Our biggest client, bookkeeping contract since 2021", aliases: "Acme OÜ", createdAt: iso(8 * 86_400_000) },
 ];
-const languages = LANGUAGES.map((l) => ({ ...l }));
+const VABAMORF = params.get("vabamorf") !== "0";
+const languages = LANGUAGES.map((l) => (l.code === "et" && VABAMORF ? { ...LANGUAGE_ET_FULL } : { ...l }));
 
 // ───────────────────────────── helpers ─────────────────────────────
 const parentOf = (p: string) => p.slice(0, p.lastIndexOf("/")) || "/";

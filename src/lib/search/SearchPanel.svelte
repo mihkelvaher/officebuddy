@@ -13,6 +13,7 @@
   import { settingsStore } from "$lib/settings/settings.svelte";
   import { searchFiles, type SearchHit, type SearchQuery } from "$lib/api";
   import { workspace } from "$lib/stores/workspace.svelte";
+  import { ui } from "$lib/stores/ui.svelte";
   import { indexing } from "$lib/settings/indexing.svelte";
   import { t, tn, basename, dirname, friendlyFolder, snippetHtml, locatorLabel, extBadge, formatNumber } from "$lib/i18n";
   import { friendlyError, openSettings } from "$lib/settings/ui";
@@ -38,6 +39,18 @@
       if (timer) clearTimeout(timer);
     };
   });
+
+  // Explorer → "Search in this folder"
+  let input: HTMLInputElement | undefined = $state();
+  $effect(() => {
+    const scope = ui.searchScope;
+    if (!scope) return;
+    ui.searchScope = null;
+    folder = scope;
+    queueMicrotask(() => input?.focus());
+    schedule();
+  });
+  const scopeIsRoot = $derived(!folder || indexing.roots.some((r) => r.path === folder));
 
   const exts = $derived(types.length ? TYPE_GROUPS.filter((g) => types.includes(g.key)).flatMap((g) => g.exts) : null);
   const strong = $derived(results.filter((r) => r.strong));
@@ -160,6 +173,7 @@
   <div class="box">
     <Icon name="search" size={14} />
     <input
+      bind:this={input}
       type="search"
       bind:value={query}
       oninput={schedule}
@@ -183,9 +197,10 @@
         {t("search.type." + g.key)}
       </button>
     {/each}
-    {#if indexing.roots.length > 1}
+    {#if indexing.roots.length > 1 || folder}
       <select bind:value={folder} onchange={schedule} aria-label={t("search.folder")}>
         <option value="">{t("search.allFolders")}</option>
+        {#if !scopeIsRoot}<option value={folder}>{basename(folder)}</option>{/if}
         {#each indexing.roots as r (r.id)}
           <option value={r.path}>{basename(r.path)}</option>
         {/each}

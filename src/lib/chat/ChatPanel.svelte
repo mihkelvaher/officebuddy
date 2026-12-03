@@ -15,6 +15,8 @@
   import Icon from "./Icon.svelte";
 
   let historyOpen = $state(false);
+  /** tab being renamed inline (double-click on its title) */
+  let renaming = $state<{ id: string; text: string } | null>(null);
   let scroller: HTMLDivElement | undefined = $state();
   let composer: Composer | undefined = $state();
   let stickToBottom = true;
@@ -84,7 +86,46 @@
     return s?.title || (isDraftId(id) ? t("chat.newChat") : t("chat.untitled"));
   }
 
+  /** Focus + select on mount (the autofocus attribute is unreliable for elements added later). */
+  function focusSelect(el: HTMLInputElement) {
+    requestAnimationFrame(() => {
+      el.focus();
+      el.select();
+    });
+  }
+
+  function startRename(id: string) {
+    renaming = { id, text: tabTitle(id) };
+  }
+
+  async function finishRename(save: boolean) {
+    const r = renaming;
+    renaming = null;
+    if (!r || !save) return;
+    try {
+      await chat.renameTab(r.id, r.text);
+    } catch {
+      /* keeps the old title */
+    }
+  }
+
+  function onRenameKey(e: KeyboardEvent) {
+    e.stopPropagation();
+    if (e.key === "Enter") {
+      e.preventDefault();
+      finishRename(true);
+    } else if (e.key === "Escape") {
+      e.preventDefault();
+      finishRename(false);
+    }
+  }
+
   function onTabKey(e: KeyboardEvent, id: string) {
+    if (e.key === "F2") {
+      e.preventDefault();
+      startRename(id);
+      return;
+    }
     if (e.key === "Enter" || e.key === " ") {
       e.preventDefault();
       chat.activate(id);
@@ -105,10 +146,22 @@
           onclick={() => chat.activate(id)}
           onkeydown={(e) => onTabKey(e, id)}
           onauxclick={(e) => { if (e.button === 1) chat.closeTab(id); }}
-          title={tabTitle(id)}
+          title={`${tabTitle(id)} — ${t("chat.renameTip")}`}
         >
           {#if chat.sessions[id]?.busy}<span class="busy-dot" aria-hidden="true"></span>{/if}
-          <span class="tab-title">{tabTitle(id)}</span>
+          {#if renaming?.id === id}
+            <input
+              class="tab-rename"
+              bind:value={renaming.text}
+              use:focusSelect
+              aria-label={t("history.rename")}
+              onkeydown={onRenameKey}
+              onblur={() => finishRename(true)}
+              onclick={(e) => e.stopPropagation()}
+            />
+          {:else}
+            <span class="tab-title" role="presentation" ondblclick={() => startRename(id)}>{tabTitle(id)}</span>
+          {/if}
           <button class="tab-close" onclick={(e) => { e.stopPropagation(); chat.closeTab(id); }} aria-label={t("chat.closeTab")} title={t("chat.closeTab")}>
             <Icon name="x" size={11} />
           </button>
@@ -116,6 +169,7 @@
       {/each}
     </div>
     <button class="hbtn" onclick={() => chat.newChat()} title={t("chat.newChat")} aria-label={t("chat.newChat")}><Icon name="plus" size={15} /></button>
+    <button class="hbtn" onclick={() => openSettings("memory")} title={t("chat.memoryButton")} aria-label={t("chat.memoryButton")}><Icon name="brain" size={15} /></button>
     <button class="hbtn" class:on={historyOpen} onclick={() => (historyOpen = !historyOpen)} title={t("history.title")} aria-label={t("history.title")} aria-expanded={historyOpen}>
       <Icon name="history" size={15} />
     </button>
@@ -218,6 +272,16 @@
   .tab-title {
     overflow: hidden;
     text-overflow: ellipsis;
+  }
+  .tab-rename {
+    width: 120px;
+    min-width: 0;
+    font: inherit;
+    color: var(--fg);
+    background: var(--bg);
+    border: 1px solid var(--accent);
+    border-radius: 3px;
+    padding: 0 4px;
   }
   .tab-close {
     visibility: hidden;

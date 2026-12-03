@@ -1,34 +1,103 @@
 <script lang="ts">
-  import { isTooLarge } from "./fileSync";
+  import { fileMtime, isTooLarge, saveChecked } from "./fileSync";
   import TooLarge from "./TooLarge.svelte";
   import { onMount, tick } from "svelte";
-  import { openWithOs, readSlides, type Slide } from "$lib/api";
+  import { SvelteMap } from "svelte/reactivity";
+  import { openWithOs, readSlides, writeSlideText, type Slide } from "$lib/api";
+  import { extOf } from "$lib/workbench/paths";
   import { workspace, type EditorTab, type Locator } from "$lib/stores/workspace.svelte";
   import { ui } from "$lib/stores/ui.svelte";
   import { t, tn } from "$lib/i18n";
   import Icon from "$lib/workbench/Icon.svelte";
 
   let { tab, active }: { tab: EditorTab; active: boolean } = $props();
-  let slides = $state<Slide[]>([]);
+  type Paragraph = { slide: number; original: string; title: boolean };
+  type SlideView = Slide & { paragraphs: Paragraph[] };
+  let slides = $state.raw<SlideView[]>([]);
+  const drafts = new SvelteMap<Paragraph, string>();
+  const canEdit = $derived(extOf(tab.path) === "pptx" && slides.some(s => s.paragraphs.length));
+  let editing = $state(false);
+  let saving = $state(false);
+  let mtime: number | null = null;
   let error = $state<string | null>(null);
   let loading = $state(true);
   let scroller = $state<HTMLDivElement>();
   let flashIdx = $state<number | null>(null);
 
+  function slideView(s: Slide): SlideView {
+    const lines = s.text ? s.text.split("\n") : [];
+    const title = s.title ? s.title.split("\n") : [];
+    let start = -1;
+    if (title.length) {
+      start = lines.findIndex((_, i) => title.every((line, j) => line === lines[i + j]));
+      // The desktop reader includes the title in text. Some providers send it separately.
+      if (start < 0) {
+        lines.unshift(...title);
+        start = 0;
+      }
+    }
+    return {
+      ...s,
+      paragraphs: lines.map((original, i) => ({ slide: s.index, original, title: i >= start && i < start + title.length })),
+    };
+  }
+
   async function load() {
     loading = true;
     error = null;
     try {
-      slides = await readSlides(tab.path);
+      const path = tab.path;
+      const observed = await fileMtime(path);
+      const loaded = await readSlides(path);
+      slides = loaded.map(slideView);
+      mtime = observed;
+      cancelEdit();
     } catch (e) {
       error = String(e);
     }
     loading = false;
   }
 
+  function change(p: Paragraph, text: string) {
+    if (text === p.original) drafts.delete(p);
+    else drafts.set(p, text);
+    workspace.setDirty(tab.id, drafts.size > 0);
+  }
+
+  function cancelEdit() {
+    drafts.clear();
+    workspace.setDirty(tab.id, false);
+    editing = false;
+  }
+
+  async function save(): Promise<boolean> {
+    if (saving || loading) return false;
+    if (!drafts.size) return true;
+    const edits = Array.from(drafts, ([p, newText]) => ({ slide: p.slide, oldText: p.original, newText }));
+    const path = tab.path;
+    saving = true;
+    try {
+      const result = await saveChecked(tab.name, mtime, expected => writeSlideText(path, edits, expected));
+      if (result.ok) {
+        mtime = result.mtime;
+        cancelEdit();
+        await load();
+      } else if (result.reload) {
+        await load();
+      }
+      return result.ok;
+    } finally {
+      saving = false;
+    }
+  }
+
   function getText() {
     return slides
-      .map((s) => `## Slide ${s.index}${s.title ? `: ${s.title}` : ""}\n${s.text}${s.notes ? `\n\nNotes: ${s.notes}` : ""}`)
+      .map(s => [
+        `## ${t("loc.slide", { n: s.index })}`,
+        ...s.paragraphs.map(p => drafts.get(p) ?? p.original),
+        ...(s.notes ? [`\n${t("editor.slides.notes")}\n${s.notes}`] : []),
+      ].join("\n"))
       .join("\n\n");
   }
 
@@ -55,17 +124,19 @@
   }
 
   onMount(() => {
+    let mounted = true;
     let unregister: (() => void) | null = null;
     load().then(() => {
-      if (error) return;
+      if (!mounted || error) return;
       unregister = workspace.register(tab.id, {
         getText,
+        save,
         reveal: (loc: Locator) => {
           const n = Number(loc.slide ?? loc.page);
           if (Number.isFinite(n)) tick().then(() => goTo(n));
         },
         highlight: (text) => {
-          const s = slides.find((x) => x.text.includes(text) || x.title.includes(text) || x.notes.includes(text));
+          const s = slides.find(x => x.paragraphs.some(p => (drafts.get(p) ?? p.original).includes(text)) || x.notes.includes(text));
           if (s) goTo(s.index);
         },
         reload: load,
@@ -73,6 +144,7 @@
     });
     document.addEventListener("selectionchange", onSelectionChange);
     return () => {
+      mounted = false;
       unregister?.();
       document.removeEventListener("selectionchange", onSelectionChange);
     };
@@ -85,7 +157,14 @@
 
 <div class="slides">
   <div class="toolbar">
-    <span class="muted">{t("editor.slides.readOnly")}</span>
+    {#if editing}
+      <button class="btn small" disabled={saving || loading || !drafts.size} onclick={save}>{t("common.save")}</button>
+      <button class="btn small" disabled={saving || loading} onclick={cancelEdit}>{t("common.cancel")}</button>
+    {:else if canEdit}
+      <button class="btn small" disabled={loading || saving || !!error} onclick={() => editing = true}>{t("editor.slides.edit")}</button>
+    {:else}
+      <span class="muted">{t("editor.slides.readOnly")}</span>
+    {/if}
     <span class="grow"></span>
     <button class="btn small" onclick={() => openWithOs(tab.path).catch((e) => ui.error(t("explorer.err.open"), e))}>
       <Icon name="open" size={14} /> {t("editor.slides.openOs")}
@@ -105,8 +184,17 @@
       <div class="card" class:flash={flashIdx === s.index} data-slide={s.index}>
         <div class="num">{s.index}</div>
         <div class="body">
-          {#if s.title}<h3>{s.title}</h3>{/if}
-          {#if s.text}<div class="text">{s.text}</div>{/if}
+          {#each s.paragraphs as p, i (p)}
+            {#if editing}
+              <textarea rows="1" class:title={p.title} disabled={saving || loading || !p.original} value={drafts.get(p) ?? p.original}
+                aria-label={t("editor.slides.paragraph", { slide: s.index, n: i + 1 })}
+                oninput={(e) => change(p, e.currentTarget.value)}></textarea>
+            {:else if p.title}
+              <h3>{p.original}</h3>
+            {:else}
+              <div class="text">{p.original}</div>
+            {/if}
+          {/each}
           {#if s.notes}
             <div class="notes"><span class="label">{t("editor.slides.notes")}</span>{s.notes}</div>
           {/if}
@@ -126,6 +214,7 @@
   .toolbar {
     flex: none;
     display: flex;
+    gap: 6px;
     align-items: center;
     height: 36px;
     padding: 0 10px 0 14px;
@@ -133,6 +222,22 @@
   }
   .grow {
     flex: 1;
+  }
+  textarea.title { font-weight: 600; }
+  textarea {
+    display: block;
+    width: 100%;
+    box-sizing: border-box;
+    margin: 4px 0;
+    padding: 5px 8px;
+    font: inherit;
+    line-height: 1.5;
+    color: var(--fg);
+    background: var(--bg);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    field-sizing: content;
+    resize: vertical;
   }
   .btn.small {
     height: 26px;
@@ -185,6 +290,7 @@
   .text {
     white-space: pre-wrap;
     line-height: 1.55;
+    min-height: 1.55em;
   }
   .notes {
     margin-top: 12px;

@@ -88,6 +88,9 @@ export const writeCells = (path: string, changes: CellChange[], expectedMtime?: 
 // Presentations (read-only text v1)
 export interface Slide { index: number; title: string; text: string; notes: string }
 export const readSlides = (path: string) => invoke<Slide[]>("read_slides", { path });
+export const writeSlideText = (
+  path: string, edits: { slide: number; oldText: string; newText: string }[], expectedMtime?: number | null,
+) => invoke<number>("write_slide_text", { path, edits, expectedMtime: expectedMtime ?? null });
 
 // ───────────────────────────── versions.rs ─────────────────────────────
 export interface Version { id: number; path: string; size: number; createdAt: string; reason: "save" | "ai-edit" | "manual" | "restore"; label: string | null }

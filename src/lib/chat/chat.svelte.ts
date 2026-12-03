@@ -243,6 +243,17 @@ class ChatStore {
 
   // ───────────── sending ─────────────
 
+  /** Tab double-click → rename (drafts have no conversation yet, so they only change locally). */
+  async renameTab(id: string, title: string) {
+    title = title.trim();
+    if (!title) return;
+    if (isDraftId(id)) {
+      if (this.sessions[id]) this.sessions[id].title = title;
+      return;
+    }
+    await this.rename(id, title);
+  }
+
   async send(text: string, context: ContextItem[]) {
     const sid = this.activeId;
     if (!sid) return;
@@ -259,8 +270,11 @@ class ChatStore {
       try {
         const conv = await createConversation();
         convId = conv.id;
+        // a draft the user already named keeps that name (otherwise the backend titles it after the reply)
+        if (s.title && !conv.title) await renameConversation(conv.id, s.title).catch(() => {});
         const idx = this.tabs.indexOf(sid);
-        const moved: Session = { ...$state.snapshot(s), id: convId, title: conv.title || s.title, loaded: true };
+        // Provisional tab title (same rule as the backend's title_from) until "titleChanged" arrives.
+        const moved: Session = { ...$state.snapshot(s), id: convId, title: conv.title || s.title || titleFrom(text), loaded: true };
         delete this.sessions[sid];
         this.sessions[convId] = moved;
         if (idx >= 0) this.tabs[idx] = convId;
@@ -404,3 +418,12 @@ class ChatStore {
 }
 
 export const chat = new ChatStore();
+
+/** First words of the first message, like the backend's chat::agent::title_from. */
+export function titleFrom(text: string): string {
+  const words = text.split(/\s+/).filter(Boolean);
+  let t = words.slice(0, 6).join(" ").replace(/[,;:.\-]+$/, "");
+  if (t.length > 60) t = t.slice(0, 59) + "…";
+  if (words.length > 6 && !t.endsWith("…")) t += "…";
+  return t;
+}

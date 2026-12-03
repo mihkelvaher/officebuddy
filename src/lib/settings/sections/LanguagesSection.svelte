@@ -1,9 +1,9 @@
 <script lang="ts">
   import { onMount } from "svelte";
-  import { analyzeText, listLanguages, type LanguageInfo } from "$lib/api";
+  import { analyzeText, dataDir, listLanguages, reindexAll, type LanguageInfo } from "$lib/api";
   import { settingsStore } from "../settings.svelte";
   import { t } from "$lib/i18n";
-  import { friendlyError } from "../ui";
+  import { askConfirm, friendlyError } from "../ui";
 
   let langs = $state<LanguageInfo[]>([]);
   let error = $state<string | null>(null);
@@ -11,6 +11,8 @@
   let analysis = $state<{ token: string; terms: string[] }[]>([]);
   let analyzing = $state(false);
   let changed = $state(false);
+  let rebuilt = $state(false);
+  let modulesDir = $state("");
   let timer: ReturnType<typeof setTimeout> | null = null;
 
   async function load() {
@@ -24,6 +26,9 @@
 
   onMount(() => {
     load();
+    dataDir()
+      .then((d) => (modulesDir = `${d}${d.includes("\\") ? "\\" : "/"}modules`))
+      .catch(() => {});
     return () => {
       if (timer) clearTimeout(timer);
     };
@@ -40,9 +45,20 @@
   }
 
   function description(l: LanguageInfo): string {
-    if (l.code === "et" && l.quality === "basic") return t("lang.etBasic");
+    if (l.code === "et") return l.quality === "full" ? t("lang.etFull") : t("lang.etBasic");
     if (l.code === "en") return t("lang.en");
     return l.description;
+  }
+
+  async function rebuild() {
+    if (!(await askConfirm(t("folders.rebuildConfirm"), t("folders.rebuild")))) return;
+    try {
+      await reindexAll();
+      rebuilt = true;
+      error = null;
+    } catch (e) {
+      error = friendlyError(e);
+    }
   }
 
   function onTestInput() {
@@ -75,8 +91,18 @@
       {#each langs as l (l.code)}
         <li>
           <div class="grow">
-            <div><strong>{l.name}</strong> <span class="muted small">· {l.quality === "full" ? t("lang.quality.full") : t("lang.quality.basic")}</span></div>
+            <div>
+              <strong>{l.code === "et" ? t("lang.name.et") : l.code === "en" ? t("lang.name.en") : l.name}</strong>
+              <span class="badge" class:full={l.quality === "full"}>{l.quality === "full" ? t("lang.quality.full") : t("lang.quality.basic")}</span>
+            </div>
             <div class="muted small">{description(l)}</div>
+            {#if l.code === "et"}
+              {#if l.quality === "full"}
+                <div class="ok small">{l.enabled ? t("lang.etFullActive") : t("lang.etFullInstalled")}</div>
+              {:else}
+                <div class="small hint">{t("lang.etGetFull")}{#if modulesDir} <code title={modulesDir}>{modulesDir}</code>{/if}</div>
+              {/if}
+            {/if}
             {#if !l.available}<div class="warn small">{t("lang.unavailable")}</div>{/if}
           </div>
           <input type="checkbox" checked={l.enabled} disabled={!l.available} onchange={(e) => toggle(l, e.currentTarget.checked)} aria-label={l.name} />
@@ -86,7 +112,16 @@
   {:else if !error}
     <p class="muted">{t("common.loading")}</p>
   {/if}
-  {#if changed}<p class="muted small">{t("lang.reindexNote")}</p>{/if}
+  {#if changed}<p class="ok small">{t("lang.changedNote")}</p>{/if}
+</div>
+
+<div class="group">
+  <h3>{t("lang.afterChange")}</h3>
+  <div class="field">
+    <div class="label"><span>{t("folders.rebuild")}</span><span class="hint">{t("lang.reindexNote")}</span></div>
+    <button class="btn" onclick={rebuild}>{t("folders.rebuild")}</button>
+  </div>
+  {#if rebuilt}<p class="ok small">{t("folders.rebuildStarted")}</p>{/if}
 </div>
 
 <div class="group">
@@ -111,6 +146,29 @@
 </div>
 
 <style>
+  .badge {
+    display: inline-block;
+    margin-left: 6px;
+    padding: 0 6px;
+    border-radius: 8px;
+    border: 1px solid var(--border);
+    color: var(--fg-2);
+    font-size: 0.78em;
+    vertical-align: 1px;
+  }
+  .badge.full {
+    border-color: var(--ok);
+    color: var(--ok);
+  }
+  .hint {
+    color: var(--fg-2);
+    margin-top: 2px;
+  }
+  .hint code {
+    font-family: var(--font-mono);
+    font-size: 0.92em;
+    word-break: break-all;
+  }
   .analysis {
     width: 100%;
     border-collapse: collapse;

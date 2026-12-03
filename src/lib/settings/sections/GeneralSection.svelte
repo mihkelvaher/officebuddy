@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onMount } from "svelte";
-  import type { Settings } from "$lib/api";
+  import { dataDir, revealInOs, type Settings } from "$lib/api";
+  import { revealLabel } from "$lib/workbench/paths";
   import { settingsStore } from "../settings.svelte";
   import { models } from "$lib/setup/models.svelte";
   import { t } from "$lib/i18n";
@@ -9,8 +10,13 @@
   const s = $derived(settingsStore.value);
   const cores = $derived(models.hardware?.cores ?? 8);
 
+  let dataPath = $state("");
+
   onMount(() => {
     models.loadHardware();
+    dataDir()
+      .then((d) => (dataPath = d))
+      .catch(() => {});
   });
 
   function set<K extends keyof Settings>(key: K, value: Settings[K]) {
@@ -93,9 +99,32 @@
 </div>
 
 <div class="group">
+  <h3>{t("general.data")}</h3>
+  <div class="field">
+    <div class="label">
+      <span>{t("general.dataFolder")}</span>
+      <span class="hint">{t("general.dataHint")}</span>
+      {#if dataPath}<code class="path" title={dataPath}>{dataPath}</code>{/if}
+    </div>
+    <button class="btn" disabled={!dataPath} onclick={() => revealInOs(dataPath).catch(() => {})}>{revealLabel()}</button>
+  </div>
+</div>
+
+<div class="group">
   <h3>{t("general.help")}</h3>
   <div class="field">
     <div class="label"><span>{t("general.wizard")}</span><span class="hint">{t("general.wizardHint")}</span></div>
     <button class="btn" onclick={rerunWizard}>{t("general.wizardButton")}</button>
   </div>
 </div>
+
+<style>
+  .path {
+    display: block;
+    margin-top: 4px;
+    font-family: var(--font-mono);
+    font-size: 0.82em;
+    color: var(--fg-2);
+    word-break: break-all;
+  }
+</style>

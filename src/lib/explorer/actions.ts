@@ -250,6 +250,13 @@ export async function stopIndexing(path: string) {
   }
 }
 
+/** Open the search panel limited to this (searchable) folder. */
+function searchIn(path: string) {
+  ui.searchScope = path;
+  ui.leftView = "search";
+  ui.leftCollapsed = false;
+}
+
 /** Build the context menu for a row (null = empty area). */
 export function menuFor(row: Row | null): MenuEntry[] {
   const cb = tree.clipboard;
@@ -292,6 +299,8 @@ export function menuFor(row: Row | null): MenuEntry[] {
       indexItems.push({ label: t("explorer.menu.alreadyIndexed"), icon: "folder-indexed", disabled: true });
     else indexItems.push({ label: t("explorer.menu.index"), icon: "folder-indexed", run: () => indexFolder(path) });
   }
+  if (row.isDir && (tree.indexRootFor(path) || tree.isUnderIndexRoot(path)))
+    indexItems.unshift({ label: t("explorer.menu.searchHere"), icon: "search", run: () => searchIn(path) });
   if (row.isRoot) {
     return [
       { label: t("explorer.menu.newFile"), icon: "new-file", run: () => startNew("file", path) },

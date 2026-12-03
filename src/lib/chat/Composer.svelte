@@ -1,7 +1,10 @@
 <script lang="ts">
-  import type { ContextItem } from "$lib/api";
+  import { tick } from "svelte";
+  import { upsertGlossary, type ContextItem } from "$lib/api";
   import { workspace } from "$lib/stores/workspace.svelte";
   import { t, basename } from "$lib/i18n";
+  import { friendlyError } from "$lib/settings/ui";
+  import { toasts } from "./toastStore.svelte";
   import Icon from "./Icon.svelte";
 
   let {
@@ -22,6 +25,10 @@
   let selectionEnabled = $state(true);
   let activeFileEnabled = $state(true);
   let pickerOpen = $state(false);
+  /** "Add to glossary" form opened from the selected text */
+  let glossary = $state<{ term: string; definition: string; saving: boolean } | null>(null);
+  let glossTermEl: HTMLInputElement | undefined = $state();
+  let glossDefEl: HTMLTextAreaElement | undefined = $state();
 
   const selection = $derived(workspace.selection);
   const activePath = $derived(workspace.activePath);
@@ -66,6 +73,42 @@
     textarea?.focus();
   }
 
+  /** Short selections become the term, longer ones the explanation. */
+  function openGlossary() {
+    const sel = (selection?.text ?? "").replace(/\s+/g, " ").trim();
+    const short = sel.length <= 60 && sel.split(" ").length <= 5;
+    glossary = { term: short ? sel : "", definition: short ? "" : sel.slice(0, 500), saving: false };
+    pickerOpen = false;
+    tick().then(() => (short && sel ? glossDefEl : glossTermEl)?.focus());
+  }
+
+  async function saveGlossary() {
+    if (!glossary || glossary.saving) return;
+    const term = glossary.term.trim();
+    const definition = glossary.definition.trim();
+    if (!term || !definition) return;
+    glossary.saving = true;
+    try {
+      await upsertGlossary(term, definition, null);
+      toasts.show(t("glossary.addedFromSelection", { term }), "ok");
+      glossary = null;
+      textarea?.focus();
+    } catch (e) {
+      toasts.show(friendlyError(e), "error", 7000);
+      if (glossary) glossary.saving = false;
+    }
+  }
+
+  function glossaryKey(e: KeyboardEvent) {
+    if (e.key === "Escape") {
+      e.stopPropagation();
+      glossary = null;
+    } else if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
+      e.preventDefault();
+      saveGlossary();
+    }
+  }
+
   function removeAttached(i: number) {
     attached.splice(i, 1);
   }
@@ -94,6 +137,19 @@
 </script>
 
 <div class="composer">
+  {#if glossary}
+    <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
+    <div class="backdrop" onclick={() => (glossary = null)}></div>
+    <div class="picker gloss-pop" role="dialog" aria-label={t("chat.ctx.addGlossary")}>
+      <div class="picker-title">{t("chat.ctx.addGlossary")}</div>
+      <input type="text" bind:this={glossTermEl} bind:value={glossary.term} placeholder={t("glossary.term")} aria-label={t("glossary.term")} onkeydown={glossaryKey} />
+      <textarea rows="3" bind:this={glossDefEl} bind:value={glossary.definition} placeholder={t("glossary.definitionHint")} aria-label={t("glossary.definition")} onkeydown={glossaryKey}></textarea>
+      <div class="gloss-actions">
+        <button class="gbtn" onclick={() => (glossary = null)}>{t("common.cancel")}</button>
+        <button class="gbtn primary" onclick={saveGlossary} disabled={glossary.saving || !glossary.term.trim() || !glossary.definition.trim()}>{t("common.save")}</button>
+      </div>
+    </div>
+  {/if}
   <div class="chips">
     {#each attached as a, i (i)}
       <span class="chip explicit" title={a.path}>
@@ -111,8 +167,10 @@
         </button>
         <span class="chip-label">{selection.label}</span>
         <button class="chip-btn" onclick={pinSelection} title={t("chat.ctx.pin")} aria-label={t("chat.ctx.pin")}><Icon name="pin" size={11} /></button>
+        <button class="chip-btn" onclick={openGlossary} title={t("chat.ctx.addGlossary")} aria-label={t("chat.ctx.addGlossary")}><Icon name="book" size={11} /></button>
       </span>
     {/if}
+
 
     {#if activePath && !activeAttached}
       <span class="chip implicit" class:off={!activeFileEnabled} title={activePath}>
@@ -168,6 +226,7 @@
 
 <style>
   .composer {
+    position: relative;
     border: 1px solid var(--border);
     border-radius: calc(var(--radius) * 1.5);
     background: var(--bg);
@@ -292,6 +351,52 @@
   }
   .picker-item:hover {
     background: var(--bg-2);
+  }
+  .picker.gloss-pop {
+    left: 6px;
+    right: 6px;
+    width: auto;
+    max-width: none;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    padding: 8px;
+  }
+  .gloss-pop input,
+  .gloss-pop textarea {
+    font: inherit;
+    font-size: 0.85em;
+    color: var(--fg);
+    background: var(--bg-2);
+    border: 1px solid var(--border);
+    border-radius: 4px;
+    padding: 4px 6px;
+    max-height: none;
+    resize: vertical;
+  }
+  .gloss-actions {
+    display: flex;
+    justify-content: flex-end;
+    gap: 6px;
+  }
+  .gbtn {
+    font: inherit;
+    font-size: 0.8em;
+    padding: 3px 10px;
+    border-radius: var(--radius);
+    border: 1px solid var(--border);
+    background: var(--bg-2);
+    color: var(--fg);
+    cursor: pointer;
+  }
+  .gbtn.primary {
+    background: var(--accent);
+    border-color: var(--accent);
+    color: var(--accent-fg);
+  }
+  .gbtn:disabled {
+    opacity: 0.5;
+    cursor: default;
   }
   .picker-empty {
     font-size: 0.85em;

@@ -41,6 +41,8 @@ class Ui {
   settingsOpen = $state(false);
   settingsSection = $state<string | undefined>(undefined);
   leftView = $state<"explorer" | "search">("explorer");
+  /** Explorer → "Search in this folder": the search panel picks this up and clears it. */
+  searchScope = $state<string | null>(null);
   leftCollapsed = $state(false);
   rightCollapsed = $state(false);
   /** "Ln 4, Col 7" style info of the active editor */
