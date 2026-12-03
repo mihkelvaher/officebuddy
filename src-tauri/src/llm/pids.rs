@@ -55,7 +55,7 @@ pub fn forget(runtime_dir: &Path, pid: u32) {
 /// Does this process look like a llama-server (command line, name or executable)?
 fn is_llama_server(p: &sysinfo::Process) -> bool {
     let has = |s: &str| s.to_lowercase().contains("llama-server");
-    p.cmd().first().is_some_and(|c| has(&c.to_string_lossy()))
+    p.cmd().iter().take(2).any(|c| has(&c.to_string_lossy())) // binary, or a script run via a shell
         || has(&p.name().to_string_lossy())
         || p.exe().is_some_and(|e| has(&e.to_string_lossy()))
 }
@@ -117,10 +117,11 @@ mod tests {
     fn kills_a_recorded_llama_server() {
         let dir = std::env::temp_dir().join(format!("ob-pids-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
-        // a stand-in "llama-server": a copy of `sleep` under that name
+        // a stand-in "llama-server": a shell script under that name (a copied /bin/sleep
+        // can be killed by macOS code-signing checks before the test sees it)
         let fake = dir.join("llama-server");
-        std::fs::copy("/bin/sleep", &fake).unwrap();
-        let mut child = std::process::Command::new(&fake).arg("30").spawn().unwrap();
+        std::fs::write(&fake, "#!/bin/sh\nsleep 30\n").unwrap();
+        let mut child = std::process::Command::new("/bin/sh").arg(&fake).spawn().unwrap();
         // an unrelated process with a recorded PID survives
         let mut other = std::process::Command::new("/bin/sleep").arg("30").spawn().unwrap();
         record(&dir, child.id());
