@@ -1,7 +1,13 @@
 //! Spreadsheet editing and presentation previews.
 mod csv;
-mod slides;
+mod slides {
+    include!("slides.rs");
+    pub mod pptx {
+        include!("pptx.rs");
+    }
+}
 pub use slides::*;
+pub use pptx::*;
 
 use crate::{
     error::CmdResult,

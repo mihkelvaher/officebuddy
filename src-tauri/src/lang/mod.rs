@@ -130,13 +130,18 @@ pub fn list_languages(state: tauri::State<'_, Arc<AppState>>) -> CmdResult<Vec<L
     let enabled = state.settings().languages;
     let registry = state.lang.read();
     Ok(builtins()
-        .iter()
+        .into_iter()
         .map(|builtin| {
-            let m = registry
-                .modules
-                .iter()
-                .find(|m| m.code() == builtin.code())
-                .unwrap_or(builtin);
+            // Enabled: what search uses right now. Disabled: what it would use if turned on
+            // (an installed "full" module, e.g. Vabamorf, replaces the built-in one).
+            let probed;
+            let m: &dyn LanguageModule = match registry.modules.iter().find(|m| m.code() == builtin.code()) {
+                Some(m) => m.as_ref(),
+                None => {
+                    probed = load_external(&state.paths, builtin);
+                    probed.as_ref()
+                }
+            };
             LanguageInfo {
                 code: m.code(),
                 name: m.name(),

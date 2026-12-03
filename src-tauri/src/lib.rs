@@ -151,6 +151,7 @@ pub fn run() {
             office::read_workbook,
             office::write_cells,
             office::read_slides,
+            office::write_slide_text,
             lang::list_languages,
             lang::analyze_text,
             indexer::commands::list_index_roots,
