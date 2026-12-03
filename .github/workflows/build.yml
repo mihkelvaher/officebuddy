@@ -1,0 +1,44 @@
+name: build
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+      - run: npm ci
+      - run: npm run check
+      - name: Rust tests
+        working-directory: src-tauri
+        run: cargo test --lib --test e2e
+      - name: Build app
+        run: npm run tauri build -- ${{ matrix.os == 'macos-latest' && '--bundles app' || '--bundles nsis' }}
+      - name: Build Estonian Vabamorf module (macOS)
+        if: matrix.os == 'macos-latest'
+        run: modules/vabamorf/build.sh
+      - name: Build Estonian Vabamorf module (Windows)
+        if: matrix.os == 'windows-latest'
+        shell: pwsh
+        run: ./modules/vabamorf/build.ps1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: officebuddy-${{ matrix.os }}
+          path: |
+            src-tauri/target/release/bundle/**
+            officebuddy_data/modules/**
