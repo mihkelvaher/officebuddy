@@ -2,7 +2,7 @@
   // One "role" (chat assistant / search by meaning) with a recommended model and three ways to get it.
   import { addModelFromDisk, type CatalogModel, type ModelRole } from "$lib/api";
   import { models } from "./models.svelte";
-  import { t, formatBytes } from "$lib/i18n";
+  import { t, formatBytes, modelName, modelDescription } from "$lib/i18n";
   import { fitText, friendlyError, pickFile } from "$lib/settings/ui";
   import DownloadBar from "./DownloadBar.svelte";
   import Icon from "$lib/chat/Icon.svelte";
@@ -88,7 +88,7 @@
     <div class="pick">
       <div class="pick-main">
         <div class="name">{chosen.name}{#if chosen.recommended}<span class="rec">{t("models.recommended")}</span>{/if}</div>
-        <div class="desc">{chosen.description}</div>
+        <div class="desc">{modelDescription(chosen)}</div>
         <div class="meta">
           <span>{t("models.downloadSize", { size: formatBytes(chosen.sizeBytes) })}</span>
           <span class="fit {fitTone(chosen)}">{fitText(chosen)}</span>
@@ -102,7 +102,7 @@
           {#each options as m (m.id)}
             <label class="other">
               <input type="radio" name="model-{role}" checked={chosen.id === m.id} onchange={() => (chosenId = m.id)} />
-              <span class="oname">{m.name}</span>
+              <span class="oname">{modelName(m)}</span>
               <span class="muted small">{formatBytes(m.sizeBytes)}</span>
               <span class="fit small {fitTone(m)}">{fitText(m)}</span>
             </label>

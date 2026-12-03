@@ -296,6 +296,15 @@ fn save_cells(
             cell.set_formula(formula);
         }
     }
+    // umya 2.x cannot set fullCalcOnLoad. An edit can invalidate a formula
+    // on any sheet, including formulas that depend on other formulas.
+    for sheet in book.get_sheet_collection_mut() {
+        for cell in sheet.get_collection_to_hashmap_mut().values_mut() {
+            if cell.is_formula() {
+                cell.set_formula_result_default("");
+            }
+        }
+    }
     snapshot()?;
     atomic_write(path, |out| {
         umya_spreadsheet::writer::xlsx::write_writer(&book, out)
@@ -333,10 +342,12 @@ mod tests {
             .get_style_mut()
             .get_number_format_mut()
             .set_format_code("#,##0.000");
-        book.new_sheet("Untouched")
-            .unwrap()
-            .get_cell_mut("G12")
-            .set_value_string("keep");
+        let other_sheet = book.new_sheet("Untouched").unwrap();
+        other_sheet.get_cell_mut("G12").set_value_string("keep");
+        other_sheet
+            .get_cell_mut("B2")
+            .set_formula("Sheet1!C4*2")
+            .set_formula_result_default("4");
         umya_spreadsheet::writer::xlsx::write(&book, &path).unwrap();
         let change = |cell: &str, value: Value, formula: Option<&str>| CellChange {
             sheet: name.clone(),
@@ -349,7 +360,7 @@ mod tests {
             &[
                 change("C4", 3.into(), None),
                 change("D4", "0004".into(), None),
-                change("E4", Value::Null, Some("=C4*2")),
+                change("E4", 99.into(), Some("=C4*2")),
             ],
             || Ok(()),
         )
@@ -358,8 +369,20 @@ mod tests {
         assert_eq!(book.sheets[0].rows[3][2].as_f64(), Some(3.0));
         assert_eq!(book.sheets[0].rows[3][3], Value::from("0004"));
         assert_eq!(book.sheets[0].formulas["E4"], "C4*2");
+        assert_eq!(book.sheets[1].formulas["B2"], "Sheet1!C4*2");
         assert_eq!(book.sheets[1].rows[11][6], Value::from("keep"));
         let saved = umya_spreadsheet::reader::xlsx::read(&path).unwrap();
+        for (sheet, cell) in [(0, "E4"), (1, "B2")] {
+            assert_eq!(
+                saved
+                    .get_sheet(&sheet)
+                    .unwrap()
+                    .get_cell(cell)
+                    .unwrap()
+                    .get_value(),
+                ""
+            );
+        }
         assert_eq!(
             saved
                 .get_sheet(&0)

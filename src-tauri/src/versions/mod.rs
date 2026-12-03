@@ -26,6 +26,7 @@ pub struct Version {
     pub size: i64,
     pub created_at: String,
     pub reason: String,
+    /// Optional text supplied by the user. The UI translates the reason separately.
     pub label: Option<String>,
 }
 

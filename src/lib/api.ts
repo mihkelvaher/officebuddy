@@ -152,7 +152,9 @@ export interface CatalogModel {
   id: string; // stable id e.g. "gemma-4-e2b-q4"
   role: ModelRole;
   name: string; // "Gemma 4 E2B (small, fast)"
+  nameEt?: string;
   description: string; // plain language
+  descriptionEt?: string;
   repo: string; // HF repo
   file: string; // GGUF filename
   sizeBytes: number;

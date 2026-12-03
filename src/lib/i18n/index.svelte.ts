@@ -74,3 +74,11 @@ export function formatNumber(n: number, digits = 0): string {
     return String(n);
   }
 }
+
+/** Localized model name/description from the catalog (backend provides Estonian variants). */
+export function modelName(m: { name: string; nameEt?: string | null }): string {
+  return i18n.lang === "et" && m.nameEt ? m.nameEt : m.name;
+}
+export function modelDescription(m: { description: string; descriptionEt?: string | null }): string {
+  return i18n.lang === "et" && m.descriptionEt ? m.descriptionEt : m.description;
+}

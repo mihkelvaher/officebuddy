@@ -49,7 +49,9 @@ pub struct Entry {
     pub id: &'static str,
     pub role: ModelRole,
     pub name: &'static str,
+    pub name_et: &'static str,
     pub description: &'static str,
+    pub description_et: &'static str,
     pub repo: &'static str,
     pub file: &'static str,
     /// Exact when `sha256` is Some, otherwise approximate (from the HF listing).
@@ -64,7 +66,9 @@ pub const CATALOG: &[Entry] = &[
         id: "gemma-4-e2b-qat-q4",
         role: ModelRole::Chat,
         name: "Gemma 4 E2B (small, fast)",
+        name_et: "Gemma 4 E2B (väike ja kiire)",
         description: "Google's small assistant model. Quick answers, works on most laptops (8 GB memory is enough).",
+        description_et: "Vastab kiiresti ja sobib enamikule sülearvutitele. Piisab 8 GB mälust.",
         repo: "unsloth/gemma-4-E2B-it-qat-GGUF",
         file: "gemma-4-E2B-it-qat-UD-Q4_K_XL.gguf",
         size_bytes: 2_620_000_000, // approximate
@@ -75,7 +79,9 @@ pub const CATALOG: &[Entry] = &[
         id: "gemma-4-e4b-q4",
         role: ModelRole::Chat,
         name: "Gemma 4 E4B (smarter)",
+        name_et: "Gemma 4 E4B (nutikam abiline)",
         description: "Larger version: better answers and writing, but slower. Needs 16 GB memory.",
+        description_et: "Annab põhjalikumaid vastuseid ja aitab tekste kirjutada. Vastamine võtab veidi kauem aega. Vajab 16 GB mälu.",
         repo: "unsloth/gemma-4-E4B-it-GGUF",
         file: "gemma-4-E4B-it-Q4_K_M.gguf",
         size_bytes: 4_980_000_000, // approximate
@@ -86,7 +92,9 @@ pub const CATALOG: &[Entry] = &[
         id: "embeddinggemma-2-q8",
         role: ModelRole::Embed,
         name: "EmbeddingGemma 2 (search by meaning)",
+        name_et: "Dokumendiotsing tähenduse järgi",
         description: "Lets search find documents by meaning, not just exact words. Small download.",
+        description_et: "Leiab dokumendi ka siis, kui kasutad otsingus teisi sõnu. Allalaaditav fail on väike.",
         repo: "ggml-org/embeddinggemma-2-GGUF",
         file: "embeddinggemma-2-Q8_0.gguf",
         size_bytes: 309_855_456,
@@ -97,7 +105,9 @@ pub const CATALOG: &[Entry] = &[
         id: "embeddinggemma-2-q4-lite",
         role: ModelRole::Embed,
         name: "EmbeddingGemma 2 Lite",
+        name_et: "Dokumendiotsing väiksema mäluga arvutile",
         description: "Even smaller meaning-search model for computers with little memory. Slightly less accurate.",
+        description_et: "Otsib dokumente tähenduse järgi ja sobib väiksema mäluga arvutile. Otsingutulemused võivad olla veidi vähem täpsed.",
         repo: "unsloth/embeddinggemma-2-GGUF",
         file: "embeddinggemma-2-UD-Q4_K_XL.gguf",
         size_bytes: 176_000_000, // approximate
@@ -154,7 +164,9 @@ pub struct CatalogModel {
     pub id: String,
     pub role: ModelRole,
     pub name: String,
+    pub name_et: String,
     pub description: String,
+    pub description_et: String,
     pub repo: String,
     pub file: String,
     pub size_bytes: u64,
@@ -197,7 +209,9 @@ pub fn build(hw: &Hardware, models_dir: &Path) -> Vec<CatalogModel> {
                 id: e.id.into(),
                 role: e.role,
                 name: e.name.into(),
+                name_et: e.name_et.into(),
                 description: e.description.into(),
+                description_et: e.description_et.into(),
                 repo: e.repo.into(),
                 file: e.file.into(),
                 size_bytes: e.size_bytes,
@@ -250,6 +264,29 @@ mod tests {
         assert_eq!(recommend(ModelRole::Chat, 32.0, false, false), "gemma-4-e2b-qat-q4");
         assert_eq!(recommend(ModelRole::Embed, 8.0, false, false), "embeddinggemma-2-q8");
         assert_eq!(recommend(ModelRole::Embed, 4.0, false, false), "embeddinggemma-2-q4-lite");
+    }
+
+    #[test]
+    fn catalog_exposes_estonian_names_and_descriptions() {
+        let hw = Hardware {
+            os: "windows".into(),
+            arch: "x86_64".into(),
+            cpu_name: String::new(),
+            cores: 4,
+            ram_gb: 8.0,
+            free_ram_gb: 4.0,
+            gpu: None,
+            acceleration: crate::llm::hardware::Acceleration::Cpu,
+            free_disk_gb: 32.0,
+            summary: String::new(),
+        };
+        for model in build(&hw, Path::new(".")) {
+            let entry = find(&model.id).unwrap();
+            let json = serde_json::to_value(model).unwrap();
+            assert!(!entry.name_et.is_empty() && !entry.description_et.is_empty());
+            assert_eq!(json["nameEt"], entry.name_et);
+            assert_eq!(json["descriptionEt"], entry.description_et);
+        }
     }
 
     #[test]

@@ -4,7 +4,7 @@
   import { addModelFromDisk, deleteModel, type CatalogModel, type LocalModel, type ModelRole } from "$lib/api";
   import { models } from "$lib/setup/models.svelte";
   import { settingsStore } from "../settings.svelte";
-  import { t, formatBytes, formatNumber } from "$lib/i18n";
+  import { t, formatBytes, formatNumber, modelName, modelDescription } from "$lib/i18n";
   import { askConfirm, friendlyError, pickFile } from "../ui";
   import RuntimeCard from "$lib/setup/RuntimeCard.svelte";
   import DownloadBar from "$lib/setup/DownloadBar.svelte";
@@ -99,8 +99,8 @@
           {@const active = !!local && models.isActive(local, role)}
           <li>
             <div class="grow">
-              <div><strong>{m.name}</strong>{#if m.recommended} <span class="muted small">· {t("models.recommended")}</span>{/if}{#if active} <span class="ok small">· {t("models.active")}</span>{/if}</div>
-              <div class="muted small">{m.description}</div>
+              <div><strong>{modelName(m)}</strong>{#if m.recommended} <span class="muted small">· {t("models.recommended")}</span>{/if}{#if active} <span class="ok small">· {t("models.active")}</span>{/if}</div>
+              <div class="muted small">{modelDescription(m)}</div>
               <div class="small"><span class="muted">{formatBytes(m.sizeBytes)}</span> · <span class={fitTone(m)}>{fitText(m)}</span></div>
               {#if dl && dl.state !== "done"}<DownloadBar entry={dl} oncancel={() => models.cancel(m.id)} />{/if}
             </div>

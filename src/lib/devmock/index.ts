@@ -101,7 +101,7 @@ let status: IndexStatus = {
 let versionSeq = 10;
 const versions: Version[] = [
   { id: 1, path: `${HOME}/Work/Meeting notes.md`, size: 600, createdAt: iso(3 * 86_400_000), reason: "save", label: null },
-  { id: 2, path: `${HOME}/Work/Meeting notes.md`, size: 640, createdAt: iso(86_400_000), reason: "ai-edit", label: "Before assistant edit" },
+  { id: 2, path: `${HOME}/Work/Meeting notes.md`, size: 640, createdAt: iso(86_400_000), reason: "ai-edit", label: null },
 ];
 const versionText: Record<number, string> = {
   1: "# Weekly meeting notes\n\n**Date:** 25 November 2026\n\n## Agenda\n\n1. Budget review\n2. Office lease\n",

@@ -1,4 +1,4 @@
-use super::{FILE_CHANGES, display_path};
+use super::{FILE_CHANGES, display_path, extension};
 use crate::error::{CmdResult, msg};
 use anyhow::{Context, Result, bail, ensure};
 use std::ffi::OsString;
@@ -50,9 +50,65 @@ fn prepare_new(path: &str) -> Result<PathBuf> {
 
 #[tauri::command(async)]
 pub fn create_file(path: String) -> CmdResult<String> {
+    let ext = extension(Path::new(&path));
+    if ext == "pptx" {
+        return Err(msg("PowerPoint files can't be created here yet"));
+    }
     let path = prepare_new(&path)?;
-    fs::File::create_new(&path).map_err(friendly_collision)?;
+    if matches!(ext.as_str(), "xlsx" | "docx") {
+        let staged = path.with_file_name(format!(".officebuddy-{}.tmp", Uuid::new_v4()));
+        let mut file = fs::File::create_new(&staged)?;
+        let result = (|| -> CmdResult<()> {
+            if ext == "xlsx" {
+                umya_spreadsheet::writer::xlsx::write_writer(
+                    &umya_spreadsheet::new_file(),
+                    &mut file,
+                )
+                .context("Could not create the spreadsheet.")?;
+            } else {
+                write_blank_docx(&mut file).context("Could not create the document.")?;
+            }
+            file.sync_all()?;
+            drop(file);
+            rename_new(&staged, &path).map_err(friendly_collision)
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(staged);
+        }
+        result?;
+    } else {
+        fs::File::create_new(&path).map_err(friendly_collision)?;
+    }
     Ok(display_path(&path))
+}
+
+fn write_blank_docx(file: &mut fs::File) -> Result<()> {
+    use std::io::Write;
+    let mut zip = zip::ZipWriter::new(file);
+    for (name, xml) in [
+        (
+            "[Content_Types].xml",
+            r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>
+</Types>"#,
+        ),
+        (
+            "_rels/.rels",
+            r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>
+</Relationships>"#,
+        ),
+        (
+            "word/document.xml",
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p/></w:body></w:document>"#,
+        ),
+    ] {
+        zip.start_file(name, zip::write::SimpleFileOptions::default())?;
+        zip.write_all(xml.as_bytes())?;
+    }
+    zip.finish()?;
+    Ok(())
 }
 
 #[tauri::command(async)]
@@ -353,6 +409,56 @@ pub fn trash_paths(paths: Vec<String>) -> CmdResult<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn new_office_files_open_blank_and_collisions_preserve_contents() {
+        use calamine::Reader;
+
+        let root = std::env::temp_dir().join(Uuid::new_v4().to_string());
+        let create = |name| create_file(display_path(&root.join(name)));
+        let xlsx = create("Budget.XLSX").unwrap();
+        let mut book = calamine::open_workbook_auto(&xlsx).unwrap();
+        assert_eq!(book.sheet_names(), ["Sheet1"]);
+        assert!(book.worksheet_range("Sheet1").unwrap().is_empty());
+        drop(book);
+
+        let docx = create("Notes.docx").unwrap();
+        assert!(
+            crate::extract::extract(Path::new(&docx))
+                .unwrap()
+                .segments
+                .is_empty()
+        );
+        for path in [xlsx, docx] {
+            fs::write(&path, "original").unwrap();
+            assert!(
+                create_file(path.clone())
+                    .unwrap_err()
+                    .to_string()
+                    .contains("already exists")
+            );
+            assert_eq!(fs::read(path).unwrap(), b"original");
+        }
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 2);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn plain_files_start_empty_and_presentations_are_declined() {
+        let root = std::env::temp_dir().join(Uuid::new_v4().to_string());
+        let pptx = root.join("Slides.PPTX");
+        let error = create_file(display_path(&pptx)).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "PowerPoint files can't be created here yet"
+        );
+        assert!(!pptx.exists());
+        for name in ["Notes.csv", "Notes.txt", "Notes.md"] {
+            let path = create_file(display_path(&root.join(name))).unwrap();
+            assert_eq!(fs::metadata(path).unwrap().len(), 0);
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn rejects_invalid_names() {
         for name in [
