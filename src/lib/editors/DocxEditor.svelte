@@ -211,6 +211,9 @@
 
   async function writeCopy(doc: PMNode, edits: ReturnType<typeof docxEdits>, confirmed = false) {
     const confirmCopy = () => ui.confirm(t("editor.docx.lossy.title"), warning(), t("editor.docx.saveCopy"));
+    // Paragraph edits describe the file as it was loaded. A copy of a file changed since then
+    // would mix in those changes (or shift paragraphs), so rebuild from the editor instead.
+    if (edits && (mtime === null || (await fileMtime(tab.path)) !== mtime)) edits = null;
     if (!edits && !confirmed && !(await confirmCopy())) return;
     const path = await duplicatePath(tab.path);
     if (edits) {

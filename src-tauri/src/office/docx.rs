@@ -2,6 +2,8 @@
 //! document body, including empty paragraphs and table cells. Nested text-box paragraphs
 //! have their own index. Each run contributes to its nearest enclosing paragraph only.
 //! Headers, footers and other parts never contribute to these indices.
+//! Text inside tracked deletions or a markup-compatibility branch is never edited here, and
+//! editing a content control's placeholder text turns it into ordinary text, as Word does.
 use crate::{
     error::CmdResult,
     fs_ops::{
@@ -20,7 +22,7 @@ use quick_xml::{
 use serde::Deserialize;
 use std::{
     borrow::Cow,
-    collections::HashSet,
+    collections::{BTreeSet, HashSet},
     fs::File,
     io::{Read, Write},
     ops::Range,
@@ -41,6 +43,11 @@ pub struct ParagraphEdit {
     pub paragraph_index: usize,
     pub old_text: String,
     pub new_text: String,
+}
+
+fn compatibility(ns: ResolveResult<'_>) -> bool {
+    matches!(ns, ResolveResult::Bound(n)
+        if n.as_ref() == b"http://schemas.openxmlformats.org/markup-compatibility/2006")
 }
 
 fn word(ns: ResolveResult<'_>) -> bool {
@@ -89,6 +96,10 @@ struct Piece {
     range: Range<usize>,
     field: bool,
     control: bool,
+    // Inside a tracked deletion or an mc:AlternateContent branch of this paragraph.
+    hidden: bool,
+    // showingPlcHdr elements of the content controls around this text.
+    placeholders: Vec<Range<usize>>,
 }
 
 #[derive(Default)]
@@ -98,6 +109,8 @@ struct Paragraph {
     pieces: Vec<Piece>,
     fields: Vec<usize>,
     first_run: Option<Tag>,
+    hidden: usize,
+    placeholders: Vec<Range<usize>>,
 }
 
 #[derive(Clone, Copy)]
@@ -112,6 +125,9 @@ enum Frame {
         control: Option<char>,
     },
     SimpleField,
+    Hidden,
+    Control,
+    Placeholder,
     Other,
 }
 
@@ -149,9 +165,15 @@ fn paragraphs(xml: &str, edited: &HashSet<usize>) -> Result<Vec<Paragraph>> {
     let mut active = Vec::new();
     let mut body = false;
     let mut fields = 0usize;
+    let mut hidden = 0usize;
+    // One entry per open w:sdt: the range of its showingPlcHdr element, if any.
+    let mut controls = Vec::<Option<Range<usize>>>::new();
+    let placeholders =
+        |controls: &[Option<Range<usize>>]| controls.iter().flatten().cloned().collect::<Vec<_>>();
     loop {
         let start = reader.buffer_position() as usize;
         let (ns, event) = reader.read_resolved_event()?;
+        let is_compatibility = compatibility(ns.clone());
         let is_word = word(ns);
         let empty = matches!(event, Event::Empty(_));
         let opening = matches!(event, Event::Start(_));
@@ -175,6 +197,8 @@ fn paragraphs(xml: &str, edited: &HashSet<usize>) -> Result<Vec<Paragraph>> {
                         let i = result.len();
                         result.push(Paragraph {
                             tag,
+                            hidden,
+                            placeholders: placeholders(&controls),
                             ..Default::default()
                         });
                         active.push(i);
@@ -184,6 +208,27 @@ fn paragraphs(xml: &str, edited: &HashSet<usize>) -> Result<Vec<Paragraph>> {
                         Frame::Paragraph(i)
                     }
                     (true, b"r") if !active.is_empty() => Frame::Run(tag),
+                    (true, b"del" | b"moveFrom") if opening => {
+                        hidden += 1;
+                        Frame::Hidden
+                    }
+                    (false, b"AlternateContent") if opening && is_compatibility => {
+                        hidden += 1;
+                        Frame::Hidden
+                    }
+                    (true, b"sdt") if opening => {
+                        controls.push(None);
+                        Frame::Control
+                    }
+                    (true, b"showingPlcHdr")
+                        if matches!(frames.len().checked_sub(2).map(|i| frames[i]), Some(Frame::Control))
+                            && matches!(frames.last(), Some(Frame::Other)) =>
+                    {
+                        if let Some(control) = controls.last_mut() {
+                            control.get_or_insert(start..end);
+                        }
+                        Frame::Placeholder
+                    }
                     (true, b"fldChar" | b"fldSimple") if body => {
                         if let Some(&i) = active.last() {
                             let p = &mut result[i];
@@ -267,6 +312,8 @@ fn paragraphs(xml: &str, edited: &HashSet<usize>) -> Result<Vec<Paragraph>> {
                         range: offset..p.text.len(),
                         field: fields > 0,
                         control: control.is_some(),
+                        hidden: hidden > p.hidden,
+                        placeholders: placeholders(&controls),
                     });
                 }
             }
@@ -276,7 +323,11 @@ fn paragraphs(xml: &str, edited: &HashSet<usize>) -> Result<Vec<Paragraph>> {
             }
             Frame::Run(mut run) if fields == 0 => {
                 finish(&mut run);
-                result[*active.last().unwrap()].first_run.get_or_insert(run);
+                let p = &mut result[*active.last().unwrap()];
+                // New text never goes into a deleted run or a placeholder of its own.
+                if hidden == p.hidden && placeholders(&controls) == p.placeholders {
+                    p.first_run.get_or_insert(run);
+                }
             }
             Frame::SimpleField => {
                 fields = fields.saturating_sub(1);
@@ -286,6 +337,15 @@ fn paragraphs(xml: &str, edited: &HashSet<usize>) -> Result<Vec<Paragraph>> {
                 }
             }
             Frame::Body => body = false,
+            Frame::Hidden => hidden -= 1,
+            Frame::Control => {
+                controls.pop();
+            }
+            Frame::Placeholder => {
+                if let Some(Some(range)) = controls.last_mut() {
+                    range.end = end;
+                }
+            }
             _ => (),
         }
     }
@@ -372,7 +432,13 @@ fn run_content(xml: &str, prefix: &str, text: &str, template: Option<Tag>) -> Re
 
 type Patch = (Range<usize>, String);
 
-fn patch_paragraph(xml: &str, p: &Paragraph, new: &str, patches: &mut Vec<Patch>) -> Result<()> {
+fn patch_paragraph(
+    xml: &str,
+    p: &Paragraph,
+    new: &str,
+    patches: &mut Vec<Patch>,
+    placeholders: &mut BTreeSet<(usize, usize)>,
+) -> Result<()> {
     if p.text == new {
         return Ok(());
     }
@@ -392,8 +458,12 @@ fn patch_paragraph(xml: &str, p: &Paragraph, new: &str, patches: &mut Vec<Patch>
         .position(|v| v.range.end > change.start)
         .or_else(|| p.pieces.iter().rposition(|v| !v.range.is_empty()))
         .or_else(|| (!p.pieces.is_empty()).then_some(0));
+    let mut shown = |ranges: &[Range<usize>]| {
+        placeholders.extend(ranges.iter().map(|r| (r.start, r.end)));
+    };
     let Some(anchor) = anchor else {
         ensure!(p.fields.is_empty(), "{FIELD}");
+        shown(&p.placeholders);
         let container = p.first_run.unwrap_or(p.tag);
         let prefix = container.prefix(xml);
         let content = run_content(xml, prefix, replacement, None)?;
@@ -412,6 +482,8 @@ fn patch_paragraph(xml: &str, p: &Paragraph, new: &str, patches: &mut Vec<Patch>
             continue;
         }
         ensure!(!piece.field, "{FIELD}");
+        ensure!(!piece.hidden, "{UNSUPPORTED}");
+        shown(&piece.placeholders);
         let tag = piece.tag;
         let inserted = if i == anchor { replacement } else { "" };
         let prefix = piece.run.prefix(xml);
@@ -464,6 +536,7 @@ fn edit_xml(xml: &str, edits: &[ParagraphEdit]) -> Result<String> {
     );
     let paragraphs = paragraphs(xml, &edited)?;
     let mut patches = vec![];
+    let mut placeholders = BTreeSet::new();
     for edit in edits {
         let p = paragraphs
             .get(edit.paragraph_index)
@@ -476,8 +549,10 @@ fn edit_xml(xml: &str, edits: &[ParagraphEdit]) -> Result<String> {
             &paragraphs[edit.paragraph_index],
             &edit.new_text,
             &mut patches,
+            &mut placeholders,
         )?;
     }
+    patches.extend(placeholders.into_iter().map(|(a, b)| (a..b, String::new())));
     patches.sort_by_key(|(r, _)| (r.start, r.end));
     let mut out = String::with_capacity(xml.len());
     let mut end = 0;
@@ -788,5 +863,80 @@ mod tests {
             ["äö😁", "inner", "\nü\t"]
         );
         assert!(changed.contains("<x:rPr><x:i/></x:rPr><x:br/><x:t>ü</x:t><x:tab/>"));
+    }
+
+    fn texts(xml: &str) -> Vec<String> {
+        paragraphs(xml, &HashSet::new())
+            .unwrap()
+            .into_iter()
+            .map(|p| p.text)
+            .collect()
+    }
+
+    const MC: &str = r#" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006""#;
+
+    #[test]
+    fn new_text_never_lands_in_a_tracked_deletion() {
+        // Only deleted text: the new run goes next to the deletion, not into it.
+        let deleted = xml(
+            r#"<w:p><w:del w:id="1" w:author="a"><w:r><w:rPr><w:b/></w:rPr><w:delText>gone</w:delText></w:r></w:del></w:p>"#,
+        );
+        let changed = edit_xml(&deleted, &[edit(0, "", "new")]).unwrap();
+        assert!(
+            changed.contains(r#"</w:del><w:r><w:t>new</w:t></w:r></w:p>"#),
+            "{changed}"
+        );
+        assert_eq!(texts(&changed), ["new"]);
+        // A deleted tab at the end of a paragraph would anchor the insertion.
+        let tab = xml(
+            r#"<w:p><w:r><w:t>a</w:t></w:r><w:moveFrom w:id="2" w:author="a"><w:r><w:tab/></w:r></w:moveFrom></w:p>"#,
+        );
+        assert!(
+            edit_xml(&tab, &[edit(0, "a\t", "a\tb")])
+                .unwrap_err()
+                .to_string()
+                .starts_with("DOCX_REBUILD:")
+        );
+        assert!(edit_xml(&tab, &[edit(0, "a\t", "b\t")]).unwrap().contains("<w:t>b</w:t>"));
+    }
+
+    #[test]
+    fn alternate_content_branches_are_not_edited_but_their_text_boxes_are() {
+        let body = format!(
+            r#"<w:p><mc:AlternateContent{MC}><mc:Choice Requires="w14"><w:r><w:t>X</w:t></w:r></mc:Choice><mc:Fallback><w:r><w:t>Y</w:t></w:r></mc:Fallback></mc:AlternateContent><w:r><w:t> item</w:t></w:r></w:p><w:p><w:r><mc:AlternateContent{MC}><mc:Choice Requires="wps"><w:drawing><w:txbxContent><w:p><w:r><w:t>box</w:t></w:r></w:p></w:txbxContent></w:drawing></mc:Choice></mc:AlternateContent></w:r></w:p><w:p><mc:AlternateContent{MC}><mc:Choice Requires="w14"><w:r/></mc:Choice></mc:AlternateContent></w:p>"#
+        );
+        let doc = xml(&body);
+        assert_eq!(texts(&doc), ["XY item", "", "box", ""]);
+        for (i, old, new) in [(0, "XY item", "Z item"), (0, "XY item", "X item"), (3, "", "new")] {
+            let result = edit_xml(&doc, &[edit(i, old, new)]);
+            if i == 3 {
+                // Not inside the Choice branch's run.
+                let changed = result.unwrap();
+                assert!(changed.contains("</mc:AlternateContent><w:r><w:t>new</w:t></w:r></w:p>"), "{changed}");
+            } else {
+                assert!(result.unwrap_err().to_string().starts_with("DOCX_REBUILD:"));
+            }
+        }
+        let changed = edit_xml(&doc, &[edit(0, "XY item", "XY thing"), edit(2, "box", "kast")]).unwrap();
+        assert_eq!(texts(&changed), ["XY thing", "", "kast", ""]);
+    }
+
+    #[test]
+    fn editing_placeholder_text_makes_it_ordinary_text() {
+        let body = r#"<w:sdt><w:sdtPr><w:alias w:val="Name"/><w:showingPlcHdr/></w:sdtPr><w:sdtContent><w:p><w:r><w:rPr><w:rStyle w:val="PlaceholderText"/></w:rPr><w:t>Click here</w:t></w:r></w:p><w:p/></w:sdtContent></w:sdt><w:p><w:r><w:t>Date: </w:t></w:r><w:sdt><w:sdtPr><w:showingPlcHdr></w:showingPlcHdr><w:date/></w:sdtPr><w:sdtContent><w:r><w:t>Pick</w:t></w:r></w:sdtContent></w:sdt></w:p>"#;
+        let doc = xml(body);
+        assert_eq!(texts(&doc), ["Click here", "", "Date: Pick"]);
+        // Both paragraphs of the first control: its flag is removed once.
+        let changed =
+            edit_xml(&doc, &[edit(0, "Click here", "Mari"), edit(1, "", "Tamm")]).unwrap();
+        assert_eq!(changed.matches("showingPlcHdr").count(), 2, "{changed}");
+        assert!(changed.contains(r#"<w:sdtPr><w:alias w:val="Name"/></w:sdtPr>"#));
+        assert_eq!(texts(&changed), ["Mari", "Tamm", "Date: Pick"]);
+        // Text outside the inline control leaves its placeholder alone.
+        let changed = edit_xml(&doc, &[edit(2, "Date: Pick", "Day: Pick")]).unwrap();
+        assert_eq!(changed.matches("showingPlcHdr").count(), 3);
+        let changed = edit_xml(&doc, &[edit(2, "Date: Pick", "Date: 1.5.")]).unwrap();
+        assert!(changed.contains("<w:sdtPr><w:date/></w:sdtPr>"), "{changed}");
+        assert_eq!(texts(&changed), ["Click here", "", "Date: 1.5."]);
     }
 }

@@ -59,6 +59,9 @@
   }
 
   function change(p: Paragraph, text: string) {
+    // Each box is one line of the slide. A typed or pasted line break would not become a
+    // PowerPoint line break, so the writer refuses it.
+    text = text.replace(/\r\n|[\r\n\u0085\u2028]/g, " ");
     if (text === p.original) drafts.delete(p);
     else drafts.set(p, text);
     workspace.setDirty(tab.id, drafts.size > 0);
@@ -188,6 +191,7 @@
             {#if editing}
               <textarea rows="1" class:title={p.title} disabled={saving || loading || !p.original} value={drafts.get(p) ?? p.original}
                 aria-label={t("editor.slides.paragraph", { slide: s.index, n: i + 1 })}
+                onkeydown={(e) => { if (e.key === "Enter") e.preventDefault(); }}
                 oninput={(e) => change(p, e.currentTarget.value)}></textarea>
             {:else if p.title}
               <h3>{p.original}</h3>
