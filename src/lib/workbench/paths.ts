@@ -1,4 +1,5 @@
 // Small cross-platform path helpers (paths come from the backend as absolute OS paths).
+import { t } from "$lib/i18n";
 
 export function sepOf(p: string): string {
   return p.includes("\\") && !p.includes("/") ? "\\" : "/";
@@ -75,8 +76,8 @@ export function isWindows(): boolean {
 export function modKey(e: KeyboardEvent | MouseEvent): boolean {
   return isMac() ? e.metaKey : e.ctrlKey;
 }
-export const revealLabel = () => (isMac() ? "Reveal in Finder" : isWindows() ? "Show in File Explorer" : "Show in Folder");
-export const trashLabel = () => (isWindows() ? "Move to Recycle Bin" : "Move to Trash");
+export const revealLabel = () => (isMac() ? t("wb.reveal.mac") : isWindows() ? t("wb.reveal.win") : t("wb.reveal.other"));
+export const trashLabel = () => (isWindows() ? t("wb.trash.win") : t("wb.trash.mac"));
 export const modLabel = (key: string) => (isMac() ? "⌘" + key : "Ctrl+" + key);
 
 const collator = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" });

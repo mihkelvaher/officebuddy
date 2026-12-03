@@ -92,6 +92,9 @@
     padding: 24px;
     font-family: var(--font);
   }
+  :global([data-theme="dark"]) .overlay {
+    background: rgb(0 0 0 / 0.55);
+  }
   .dialog {
     width: min(900px, 100%);
     height: min(640px, 100%);

@@ -3,6 +3,7 @@
   import { readBinaryFile } from "$lib/api";
   import { workspace, type EditorTab, type Locator } from "$lib/stores/workspace.svelte";
   import { ui } from "$lib/stores/ui.svelte";
+  import { t } from "$lib/i18n";
   import Icon from "$lib/workbench/Icon.svelte";
   import type { PDFDocumentProxy, PDFPageProxy } from "pdfjs-dist";
 
@@ -154,7 +155,7 @@
         break;
       }
     }
-    if (active) ui.cursorInfo = `Page ${currentPage} of ${numPages}`;
+    if (active) ui.cursorInfo = t("editor.pdf.cursor", { page: currentPage, total: numPages });
   }
 
   function goTo(p: number) {
@@ -194,7 +195,7 @@
     if (!text.trim()) return;
     const pageEl = (s.anchorNode instanceof Element ? s.anchorNode : s.anchorNode?.parentElement)?.closest<HTMLElement>("[data-page]");
     const page = pageEl?.dataset.page ?? String(currentPage);
-    workspace.reportSelection({ kind: "selection", path: tab.path, text, label: `${tab.name}: page ${page}` });
+    workspace.reportSelection({ kind: "selection", path: tab.path, text, label: `${tab.name}: ${t("loc.page", { n: page })}` });
   }
 
   onMount(() => {
@@ -234,30 +235,30 @@
   });
 
   $effect(() => {
-    if (active && numPages) ui.cursorInfo = `Page ${currentPage} of ${numPages}`;
+    if (active && numPages) ui.cursorInfo = t("editor.pdf.cursor", { page: currentPage, total: numPages });
   });
 </script>
 
 <div class="pdf">
   <div class="toolbar">
     <span class="pages">
-      Page
+      {t("editor.pdf.page")}
       <input
         class="input page-input"
         value={currentPage}
         onchange={(e) => goTo(Number((e.target as HTMLInputElement).value))}
         onkeydown={(e) => e.key === "Enter" && goTo(Number((e.target as HTMLInputElement).value))}
       />
-      of {numPages}
+      {t("editor.pdf.of", { n: numPages })}
     </span>
     <span class="grow"></span>
-    <button class="icon-btn" title="Zoom out" onclick={() => setZoom(zoom / 1.15)}><Icon name="zoom-out" size={16} /></button>
+    <button class="icon-btn" title={t("editor.zoomOut")} onclick={() => setZoom(zoom / 1.15)}><Icon name="zoom-out" size={16} /></button>
     <span class="zoom">{Math.round(zoom * 100)}%</span>
-    <button class="icon-btn" title="Zoom in" onclick={() => setZoom(zoom * 1.15)}><Icon name="zoom-in" size={16} /></button>
+    <button class="icon-btn" title={t("editor.zoomIn")} onclick={() => setZoom(zoom * 1.15)}><Icon name="zoom-in" size={16} /></button>
     <button
       class="icon-btn"
       class:active={fitWidth}
-      title="Fit to width"
+      title={t("editor.fitWidth")}
       onclick={() => {
         fitWidth = true;
         applyFit();
@@ -265,9 +266,9 @@
     >
   </div>
   {#if error}
-    <div class="msg">Could not open this PDF: {error}</div>
+    <div class="msg">{t("editor.pdf.err", { error })}</div>
   {:else if loading}
-    <div class="msg muted">Opening…</div>
+    <div class="msg muted">{t("editor.opening")}</div>
   {/if}
   <div class="scroll" bind:this={scroller} onscroll={onScroll}>
     {#each sizes as s, i}

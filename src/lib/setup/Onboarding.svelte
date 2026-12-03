@@ -5,7 +5,7 @@
   import { settingsStore } from "$lib/settings/settings.svelte";
   import { indexing } from "$lib/settings/indexing.svelte";
   import { i18n, t, tn, basename, formatDuration, formatBytes } from "$lib/i18n";
-  import { friendlyError, pickFolders } from "$lib/settings/ui";
+  import { friendlyError, hardwareText, pickFolders } from "$lib/settings/ui";
   import RuntimeCard from "./RuntimeCard.svelte";
   import ModelRoleCard from "./ModelRoleCard.svelte";
   import Icon from "$lib/chat/Icon.svelte";
@@ -37,6 +37,8 @@
 
   function setLang(lang: "et" | "en") {
     i18n.set(lang);
+    // save right away: later settings reloads (e.g. after a model download) would otherwise switch it back
+    void settingsStore.update({ uiLanguage: lang });
   }
 
   async function next() {
@@ -150,7 +152,7 @@
         {#if models.hardwareLoading || (!hw && !models.hardwareError)}
           <p class="lead"><span class="spinner"></span> {t("onb.computer.looking")}</p>
         {:else if hw}
-          <p class="lead">{hw.summary}</p>
+          <p class="lead">{hardwareText(hw)}</p>
           <ul class="facts">
             <li><Icon name="cpu" size={14} />{t("onb.computer.cpu", { name: hw.cpuName, cores: hw.cores })}</li>
             <li><Icon name="brain" size={14} />{t("onb.computer.memory", { gb: Math.round(hw.ramGb) })}</li>

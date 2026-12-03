@@ -4,6 +4,7 @@ import { setOpenFiles, type CellChange, type ContextItem, type EditProposal, typ
 import { kindOf, isEditable } from "$lib/editors/kinds";
 import { basename, isWithin, rebase } from "$lib/workbench/paths";
 import { ui } from "./ui.svelte";
+import { t } from "$lib/i18n";
 
 export interface EditorTab {
   /** stable id (editor components are keyed by it, so renames keep the buffer) */
@@ -168,12 +169,12 @@ class Workspace {
     if (tab.dirty && !force) {
       this.setActive(path);
       const r = await ui.choose(
-        `Do you want to save the changes you made to “${tab.name}”?`,
-        "Your changes will be lost if you don't save them.",
+        t("wb.unsaved.title", { name: tab.name }),
+        t("wb.unsaved.text"),
         [
-          { id: "discard", label: "Don't Save" },
-          { id: "cancel", label: "Cancel" },
-          { id: "save", label: "Save", kind: "primary" },
+          { id: "discard", label: t("wb.unsaved.discard") },
+          { id: "cancel", label: t("common.cancel") },
+          { id: "save", label: t("common.save"), kind: "primary" },
         ],
       );
       if (r === "cancel") return false;

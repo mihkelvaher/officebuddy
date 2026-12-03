@@ -4,6 +4,7 @@
   import Icon from "./Icon.svelte";
   import Lazy from "./Lazy.svelte";
   import { modLabel, isMac } from "./paths";
+  import { t } from "$lib/i18n";
 
   const tab = $derived(workspace.activeTab);
 </script>
@@ -14,11 +15,11 @@
   </div>
   <div class="right">
     {#if ui.cursorInfo}<span class="item">{ui.cursorInfo}</span>{/if}
-    {#if tab?.dirty}<span class="item muted">Unsaved changes</span>{/if}
+    {#if tab?.dirty}<span class="item muted">{t("explorer.unsaved")}</span>{/if}
     <button
       class="sb-btn"
       class:on={!ui.leftCollapsed}
-      title="Show or hide the file list ({modLabel('B')})"
+      title={t("wb.toggleFiles", { key: modLabel("B") })}
       onclick={() => (ui.leftCollapsed = !ui.leftCollapsed)}
     >
       <Icon name="sidebar-left" size={14} />
@@ -26,12 +27,12 @@
     <button
       class="sb-btn"
       class:on={!ui.rightCollapsed}
-      title="Show or hide the assistant ({isMac() ? '⌘⌥B' : 'Ctrl+Alt+B'})"
+      title={t("wb.toggleAssistant", { key: isMac() ? "⌘⌥B" : "Ctrl+Alt+B" })}
       onclick={() => (ui.rightCollapsed = !ui.rightCollapsed)}
     >
       <Icon name="sidebar-right" size={14} />
     </button>
-    <button class="sb-btn" title="Settings ({modLabel(',')})" onclick={() => ui.openSettings()}>
+    <button class="sb-btn" title={t("wb.settings", { key: modLabel(",") })} onclick={() => ui.openSettings()}>
       <Icon name="settings" size={14} />
     </button>
   </div>

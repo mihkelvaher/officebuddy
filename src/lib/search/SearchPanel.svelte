@@ -10,10 +10,11 @@
 
 <script lang="ts">
   import { onMount } from "svelte";
+  import { settingsStore } from "$lib/settings/settings.svelte";
   import { searchFiles, type SearchHit, type SearchQuery } from "$lib/api";
   import { workspace } from "$lib/stores/workspace.svelte";
   import { indexing } from "$lib/settings/indexing.svelte";
-  import { t, tn, basename, dirname, shortenPath, snippetHtml, locatorLabel, extBadge, formatNumber } from "$lib/i18n";
+  import { t, tn, basename, dirname, friendlyFolder, snippetHtml, locatorLabel, extBadge, formatNumber } from "$lib/i18n";
   import { friendlyError, openSettings } from "$lib/settings/ui";
   import Icon from "$lib/chat/Icon.svelte";
 
@@ -147,7 +148,7 @@
       <span class="badge {badge.tone}">{badge.label}</span>
       <span class="main">
         <span class="name">{hit.name || basename(hit.path)}{#if loc}<span class="loc"> · {loc}</span>{/if}</span>
-        <span class="folder">{shortenPath(dirname(hit.path))}</span>
+        <span class="folder">{friendlyFolder(dirname(hit.path), settingsStore.value.workspaceFolders ?? [])}</span>
         {#if hit.snippet}<span class="snippet">{@html snippetHtml(hit.snippet)}</span>{/if}
       </span>
     </button>

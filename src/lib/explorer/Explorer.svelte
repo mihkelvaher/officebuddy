@@ -8,6 +8,7 @@
   import { fileIcon, iconColor } from "$lib/editors/kinds";
   import { dirname, isMac, isWithin, modKey, stemLength } from "$lib/workbench/paths";
   import { tree, type Row } from "./tree.svelte";
+  import { t, tn } from "$lib/i18n";
   import {
     cancelEdit,
     commitEdit,
@@ -174,7 +175,7 @@
       }
       const copy = isMac() ? ev.altKey : ev.ctrlKey;
       const n = dragPaths.length;
-      ghost = { x: ev.clientX, y: ev.clientY, label: (copy ? "Copy " : "Move ") + (n === 1 ? row.name : `${n} items`) };
+      ghost = { x: ev.clientX, y: ev.clientY, label: t(copy ? "explorer.drag.copy" : "explorer.drag.move", { what: n === 1 ? row.name : tn("explorer.items", n) }) };
       const dir = dropDirAt(ev.clientX, ev.clientY, dragPaths, copy);
       tree.dropTarget = dir;
       if (dir !== hoverDir) {
@@ -442,13 +443,13 @@
 
 <div class="explorer">
   <div class="header">
-    <span class="title">Folders</span>
+    <span class="title">{t("explorer.title")}</span>
     <div class="tools">
-      <button class="icon-btn" title="New File" onclick={() => startNew("file")}><Icon name="new-file" size={15} /></button>
-      <button class="icon-btn" title="New Folder" onclick={() => startNew("folder")}><Icon name="new-folder" size={15} /></button>
-      <button class="icon-btn" title="Refresh" onclick={() => tree.refreshAll()}><Icon name="refresh" size={15} /></button>
-      <button class="icon-btn" title="Collapse All" onclick={() => tree.collapseAll()}><Icon name="collapse" size={15} /></button>
-      <button class="icon-btn" title="Open Folder…" onclick={openFolderDialog}><Icon name="plus" size={15} /></button>
+      <button class="icon-btn" title={t("explorer.menu.newFile")} onclick={() => startNew("file")}><Icon name="new-file" size={15} /></button>
+      <button class="icon-btn" title={t("explorer.menu.newFolder")} onclick={() => startNew("folder")}><Icon name="new-folder" size={15} /></button>
+      <button class="icon-btn" title={t("explorer.menu.refresh")} onclick={() => tree.refreshAll()}><Icon name="refresh" size={15} /></button>
+      <button class="icon-btn" title={t("explorer.collapseAll")} onclick={() => tree.collapseAll()}><Icon name="collapse" size={15} /></button>
+      <button class="icon-btn" title={t("explorer.menu.openFolder")} onclick={openFolderDialog}><Icon name="plus" size={15} /></button>
     </div>
   </div>
 
@@ -458,21 +459,21 @@
       <input
         bind:this={filterEl}
         class="filter-input"
-        placeholder="Filter by name"
+        placeholder={t("explorer.filter")}
         value={tree.filter}
         oninput={(e) => (tree.filter = (e.target as HTMLInputElement).value)}
         onkeydown={filterKey}
         onblur={() => !tree.filter && (filterOpen = false)}
       />
-      <button class="icon-btn small" title="Clear filter" onclick={clearFilter}><Icon name="close" size={13} /></button>
+      <button class="icon-btn small" title={t("explorer.clearFilter")} onclick={clearFilter}><Icon name="close" size={13} /></button>
     </div>
   {/if}
 
   {#if tree.roots.length === 0}
     <div class="empty">
       <Icon name="folder-open" size={36} stroke={1.2} />
-      <p>Open a folder to see your documents here.</p>
-      <button class="btn primary" onclick={openFolderDialog}>Open Folder…</button>
+      <p>{t("explorer.empty")}</p>
+      <button class="btn primary" onclick={openFolderDialog}>{t("explorer.menu.openFolder")}</button>
     </div>
   {:else}
     <div
@@ -517,7 +518,7 @@
             </span>
             <span
               class="ic"
-              title={ic.name === "folder-indexed" ? "Searchable by content — this folder is indexed" : undefined}
+              title={ic.name === "folder-indexed" ? t("explorer.indexedFolder") : undefined}
             >
               <Icon name={row.phantom === "folder" ? "folder" : row.phantom === "file" ? "file" : ic.name} size={16} color={ic.color} />
             </span>
@@ -528,7 +529,7 @@
                   class:invalid={!!tree.editing.error}
                   value={tree.editing.value}
                   spellcheck="false"
-                  placeholder={row.phantom === "folder" ? "Folder name" : row.phantom === "file" ? "File name, e.g. notes.txt" : ""}
+                  placeholder={row.phantom === "folder" ? t("explorer.ph.folder") : row.phantom === "file" ? t("explorer.ph.file") : ""}
                   oninput={onEditInput}
                   onclick={(e) => e.stopPropagation()}
                   ondblclick={(e) => e.stopPropagation()}
@@ -545,10 +546,7 @@
                     row.match[1],
                   )}{:else}{row.name}{/if}
               </span>
-              {#if tree.isIndexedFile(row)}
-                <span class="idx" title="Searchable by content"></span>
-              {/if}
-              {#if workspace.tabFor(row.path)?.dirty}<span class="dirty" title="Unsaved changes"></span>{/if}
+              {#if workspace.tabFor(row.path)?.dirty}<span class="dirty" title={t("explorer.unsaved")}></span>{/if}
               {#if row.isDir && tree.errors.has(row.path) && tree.expanded.has(row.path)}
                 <span class="err" title={tree.errors.get(row.path)}><Icon name="warning" size={13} /></span>
               {/if}
@@ -697,14 +695,6 @@
     background: color-mix(in srgb, var(--warn) 35%, transparent);
     color: inherit;
     border-radius: 2px;
-  }
-  .idx {
-    flex: none;
-    width: 5px;
-    height: 5px;
-    border-radius: 50%;
-    background: var(--accent);
-    opacity: 0.55;
   }
   .dirty {
     flex: none;

@@ -194,7 +194,7 @@ export const et: Record<string, string> = {
   "runtime.installed": "Paigaldatud",
   "runtime.fromDisk": "Kasuta arvutis juba olevat mootorit…",
   "runtime.binaryFilter": "llama-server programm",
-  "runtime.version": "Versioon {version} ({variant})",
+  "runtime.version": "Versioon {version}",
   "runtime.chatState": "assistent: {state}",
   "runtime.embedState": "otsingu abiline: {state}",
   "runtime.state.stopped": "puhkab",

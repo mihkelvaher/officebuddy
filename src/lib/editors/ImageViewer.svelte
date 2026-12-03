@@ -5,6 +5,7 @@
   import { ui } from "$lib/stores/ui.svelte";
   import Icon from "$lib/workbench/Icon.svelte";
   import { extOf, formatBytes } from "$lib/workbench/paths";
+  import { t } from "$lib/i18n";
 
   let { tab, active }: { tab: EditorTab; active: boolean } = $props();
   let url = $state<string | null>(null);
@@ -59,22 +60,22 @@
     <span class="grow"></span>
     <button
       class="icon-btn"
-      title="Zoom out"
+      title={t("editor.zoomOut")}
       onclick={() => {
         fit = false;
         zoom = Math.max(0.05, zoom / 1.25);
       }}><Icon name="zoom-out" size={16} /></button
     >
-    <span class="zoom">{fit ? "Fit" : Math.round(zoom * 100) + "%"}</span>
+    <span class="zoom">{fit ? t("editor.fit") : Math.round(zoom * 100) + "%"}</span>
     <button
       class="icon-btn"
-      title="Zoom in"
+      title={t("editor.zoomIn")}
       onclick={() => {
         fit = false;
         zoom = Math.min(16, zoom * 1.25);
       }}><Icon name="zoom-in" size={16} /></button
     >
-    <button class="icon-btn" class:active={fit} title="Fit to window" onclick={() => (fit = true)}><Icon name="fit" size={16} /></button>
+    <button class="icon-btn" class:active={fit} title={t("editor.fitWindow")} onclick={() => (fit = true)}><Icon name="fit" size={16} /></button>
     <button
       class="tb"
       onclick={() => {
@@ -85,7 +86,7 @@
   </div>
   <div class="stage" class:fit>
     {#if error}
-      <div class="msg">Could not open this picture: {error}</div>
+      <div class="msg">{t("editor.err.image", { error })}</div>
     {:else if url}
       <img
         src={url}

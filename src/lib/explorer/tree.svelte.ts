@@ -2,6 +2,7 @@
 import { SvelteMap, SvelteSet } from "svelte/reactivity";
 import { listDir, listIndexRoots, watchPaths, type DirEntry, type IndexRoot } from "$lib/api";
 import { appSettings } from "$lib/stores/settings.svelte";
+import { t } from "$lib/i18n";
 import { basename, dirname, extOf, isWithin, naturalCompare, isWindows } from "$lib/workbench/paths";
 
 export interface Row {
@@ -49,8 +50,25 @@ class Tree {
   private watchTimer: ReturnType<typeof setTimeout> | null = null;
   private lastWatch = "";
 
+  /** Workspace folders shown at the top level. A folder inside another one is shown only once, nested. */
   get roots(): string[] {
-    return appSettings.value.workspaceFolders ?? [];
+    const list = [...new Set(appSettings.value.workspaceFolders ?? [])];
+    return list.filter((p) => !list.some((q) => q !== p && normKey(q) !== normKey(p) && isWithin(p, q)));
+  }
+
+  /** Expand every folder from the workspace root down to `path` (inclusive) and select it. */
+  async revealPath(path: string) {
+    const root = this.roots.find((r) => isWithin(path, r));
+    if (!root) return;
+    let dir = root;
+    await this.expand(dir);
+    const sep = root.includes("\\") ? "\\" : "/";
+    const rest = path.slice(root.length).split(/[\\/]/).filter(Boolean);
+    for (const part of rest) {
+      dir = `${dir.replace(/[\\/]+$/, "")}${sep}${part}`;
+      await this.expand(dir);
+    }
+    this.select(path);
   }
 
   rows = $derived.by(() => this.computeRows());
@@ -240,18 +258,18 @@ class Tree {
     return this.children.get(dir) ?? [];
   }
   validateName(name: string, dir: string, except?: string): { error: string | null; warning: string | null } {
-    if (!name.trim()) return { error: "Please type a name.", warning: null };
-    if (/[\\/:*?"<>|]/.test(name)) return { error: 'A name can\'t contain any of these characters: \\ / : * ? " < > |', warning: null };
-    if (name === "." || name === "..") return { error: "This name is not allowed.", warning: null };
-    if (name.length > 255) return { error: "The name is too long.", warning: null };
+    if (!name.trim()) return { error: t("explorer.name.empty"), warning: null };
+    if (/[\\/:*?"<>|]/.test(name)) return { error: t("explorer.name.badChars"), warning: null };
+    if (name === "." || name === "..") return { error: t("explorer.name.notAllowed"), warning: null };
+    if (name.length > 255) return { error: t("explorer.name.tooLong"), warning: null };
     const lower = name.toLowerCase();
     const clash = this.siblingsOf(dir).some(
       (e) => e.name.toLowerCase() === lower && (!except || normKey(e.path) !== normKey(except)),
     );
-    if (clash) return { error: `“${name}” already exists in this folder. Please choose a different name.`, warning: null };
-    if (name !== name.trim()) return { error: null, warning: "The name starts or ends with a space." };
+    if (clash) return { error: t("explorer.name.exists", { name }), warning: null };
+    if (name !== name.trim()) return { error: null, warning: t("explorer.name.spaces") };
     if (except && !except.endsWith(".") && extOf(except) && extOf(name) !== extOf(except)) {
-      return { error: null, warning: "Changing the file extension may make the file unusable." };
+      return { error: null, warning: t("explorer.name.extChange") };
     }
     return { error: null, warning: null };
   }

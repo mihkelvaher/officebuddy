@@ -3,7 +3,7 @@
   import { addModelFromDisk, type CatalogModel, type ModelRole } from "$lib/api";
   import { models } from "./models.svelte";
   import { t, formatBytes } from "$lib/i18n";
-  import { friendlyError, pickFile } from "$lib/settings/ui";
+  import { fitText, friendlyError, pickFile } from "$lib/settings/ui";
   import DownloadBar from "./DownloadBar.svelte";
   import Icon from "$lib/chat/Icon.svelte";
 
@@ -91,7 +91,7 @@
         <div class="desc">{chosen.description}</div>
         <div class="meta">
           <span>{t("models.downloadSize", { size: formatBytes(chosen.sizeBytes) })}</span>
-          <span class="fit {fitTone(chosen)}">{chosen.fitLabel}</span>
+          <span class="fit {fitTone(chosen)}">{fitText(chosen)}</span>
         </div>
       </div>
     </div>
@@ -104,7 +104,7 @@
               <input type="radio" name="model-{role}" checked={chosen.id === m.id} onchange={() => (chosenId = m.id)} />
               <span class="oname">{m.name}</span>
               <span class="muted small">{formatBytes(m.sizeBytes)}</span>
-              <span class="fit small {fitTone(m)}">{m.fitLabel}</span>
+              <span class="fit small {fitTone(m)}">{fitText(m)}</span>
             </label>
           {/each}
         </div>

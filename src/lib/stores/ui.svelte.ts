@@ -1,5 +1,6 @@
 // Workbench UI state: context menu, modal dialogs, toasts, layout (OWNER: E1).
 import type { IconName } from "$lib/workbench/Icon.svelte";
+import { t } from "$lib/i18n";
 
 export interface MenuItem {
   label: string;
@@ -62,10 +63,10 @@ class Ui {
       this.dialog = { title, message, buttons, cancelId, resolve };
     });
   }
-  async confirm(title: string, message?: string, okLabel = "OK", danger = false): Promise<boolean> {
+  async confirm(title: string, message?: string, okLabel?: string, danger = false): Promise<boolean> {
     const r = await this.choose(title, message, [
-      { id: "cancel", label: "Cancel" },
-      { id: "ok", label: okLabel, kind: danger ? "danger" : "primary" },
+      { id: "cancel", label: t("common.cancel") },
+      { id: "ok", label: okLabel ?? t("common.ok"), kind: danger ? "danger" : "primary" },
     ]);
     return r === "ok";
   }

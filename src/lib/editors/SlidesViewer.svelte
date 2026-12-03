@@ -3,6 +3,7 @@
   import { openWithOs, readSlides, type Slide } from "$lib/api";
   import { workspace, type EditorTab, type Locator } from "$lib/stores/workspace.svelte";
   import { ui } from "$lib/stores/ui.svelte";
+  import { t, tn } from "$lib/i18n";
   import Icon from "$lib/workbench/Icon.svelte";
 
   let { tab, active }: { tab: EditorTab; active: boolean } = $props();
@@ -48,7 +49,7 @@
       return;
     }
     const el = (s.anchorNode instanceof Element ? s.anchorNode : s.anchorNode?.parentElement)?.closest<HTMLElement>("[data-slide]");
-    workspace.reportSelection({ kind: "selection", path: tab.path, text, label: `${tab.name}: slide ${el?.dataset.slide ?? "?"}` });
+    workspace.reportSelection({ kind: "selection", path: tab.path, text, label: `${tab.name}: ${t("loc.slide", { n: el?.dataset.slide ?? "?" })}` });
   }
 
   onMount(() => {
@@ -76,25 +77,25 @@
   });
 
   $effect(() => {
-    if (active) ui.cursorInfo = slides.length ? `${slides.length} slides` : "";
+    if (active) ui.cursorInfo = slides.length ? tn("editor.slides.count", slides.length) : "";
   });
 </script>
 
 <div class="slides">
   <div class="toolbar">
-    <span class="muted">Presentation text — read-only</span>
+    <span class="muted">{t("editor.slides.readOnly")}</span>
     <span class="grow"></span>
-    <button class="btn small" onclick={() => openWithOs(tab.path).catch((e) => ui.error("Could not open", e))}>
-      <Icon name="open" size={14} /> Open in PowerPoint / default app
+    <button class="btn small" onclick={() => openWithOs(tab.path).catch((e) => ui.error(t("explorer.err.open"), e))}>
+      <Icon name="open" size={14} /> {t("editor.slides.openOs")}
     </button>
   </div>
   <div class="scroll selectable" bind:this={scroller}>
     {#if error}
-      <div class="msg">Could not read this presentation: {error}</div>
+      <div class="msg">{t("editor.slides.err", { error })}</div>
     {:else if loading}
-      <div class="msg muted">Opening…</div>
+      <div class="msg muted">{t("editor.opening")}</div>
     {:else if !slides.length}
-      <div class="msg muted">This presentation has no text.</div>
+      <div class="msg muted">{t("editor.slides.empty")}</div>
     {/if}
     {#each slides as s (s.index)}
       <div class="card" class:flash={flashIdx === s.index} data-slide={s.index}>
@@ -103,7 +104,7 @@
           {#if s.title}<h3>{s.title}</h3>{/if}
           {#if s.text}<div class="text">{s.text}</div>{/if}
           {#if s.notes}
-            <div class="notes"><span class="label">Speaker notes</span>{s.notes}</div>
+            <div class="notes"><span class="label">{t("editor.slides.notes")}</span>{s.notes}</div>
           {/if}
         </div>
       </div>

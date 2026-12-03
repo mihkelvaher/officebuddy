@@ -6,6 +6,7 @@
   import Icon from "$lib/workbench/Icon.svelte";
   import { basename, formatBytes } from "$lib/workbench/paths";
   import { kindOf } from "./kinds";
+  import { i18n, t, tn } from "$lib/i18n";
 
   let { path, onClose }: { path: string; onClose: () => void } = $props();
 
@@ -19,17 +20,18 @@
   let mode = $state<"diff" | "text">("diff");
   let busy = $state(false);
 
-  const REASON: Record<Version["reason"], string> = {
-    save: "Saved",
-    "ai-edit": "Before an assistant edit",
-    manual: "Saved by you",
-    restore: "Before restoring an older version",
+  const REASON_KEY: Record<Version["reason"], string> = {
+    save: "versions.reason.save",
+    "ai-edit": "versions.reason.aiEdit",
+    manual: "versions.reason.manual",
+    restore: "versions.reason.restore",
   };
+  const reasonLabel = (r: Version["reason"]) => (REASON_KEY[r] ? t(REASON_KEY[r]) : "");
 
   function fmtDate(s: string) {
     const d = new Date(s);
     if (isNaN(d.getTime())) return s;
-    return d.toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" });
+    return d.toLocaleString(i18n.locale, { dateStyle: "medium", timeStyle: "short" });
   }
 
   async function loadList() {
@@ -65,7 +67,7 @@
       versionText = await readVersionText(v.id);
       await computeDiff();
     } catch (e) {
-      versionText = `Could not read this version: ${e}`;
+      versionText = t("versions.err.read", { error: String(e) });
     }
   }
 
@@ -82,7 +84,7 @@
       const kind = p.added ? "add" : p.removed ? "del" : "same";
       if (kind === "same" && ls.length > 7) {
         out.push(...ls.slice(0, 3).map((text) => ({ kind, text }) as const));
-        out.push({ kind: "skip", text: `… ${ls.length - 6} unchanged lines …` });
+        out.push({ kind: "skip", text: String(ls.length - 6) });
         out.push(...ls.slice(-3).map((text) => ({ kind, text }) as const));
       } else out.push(...ls.map((text) => ({ kind, text }) as const));
     }
@@ -93,10 +95,9 @@
     if (!sel) return;
     const tab = workspace.tabFor(path);
     const ok = await ui.confirm(
-      `Restore the version from ${fmtDate(sel.createdAt)}?`,
-      (tab?.dirty ? "Your unsaved changes in the open tab will be lost. " : "") +
-        "The current file is kept in File history first, so you can go back.",
-      "Restore",
+      t("versions.restore.confirm", { date: fmtDate(sel.createdAt) }),
+      (tab?.dirty ? t("versions.restore.dirty") + " " : "") + t("versions.restore.detail"),
+      t("versions.restore.button"),
     );
     if (!ok) return;
     busy = true;
@@ -104,12 +105,12 @@
       await restoreVersion(sel.id);
       if (tab) workspace.setDirty(tab.id, false);
       await workspace.instanceFor(path)?.reload?.();
-      ui.toast("Version restored", "ok");
+      ui.toast(t("versions.restored"), "ok");
       await loadList();
       await loadCurrent();
       await computeDiff();
     } catch (e) {
-      ui.error("Could not restore", e);
+      ui.error(t("versions.err.restore"), e);
     }
     busy = false;
   }
@@ -118,26 +119,26 @@
     busy = true;
     try {
       if (workspace.tabFor(path)?.dirty) {
-        const r = await ui.choose("Save your changes first?", "A version is made from the file on disk. Unsaved changes are not included.", [
-          { id: "cancel", label: "Cancel" },
-          { id: "skip", label: "Use saved file" },
-          { id: "save", label: "Save and continue", kind: "primary" },
+        const r = await ui.choose(t("versions.saveFirst.title"), t("versions.saveFirst.text"), [
+          { id: "cancel", label: t("common.cancel") },
+          { id: "skip", label: t("versions.saveFirst.skip") },
+          { id: "save", label: t("versions.saveFirst.save"), kind: "primary" },
         ]);
         if (r === "cancel") return;
         if (r === "save" && !(await workspace.save(path))) return;
       }
       await snapshotVersion(path, "manual");
-      ui.toast("Version saved", "ok");
+      ui.toast(t("versions.saved"), "ok");
       await loadList();
     } catch (e) {
-      ui.error("Could not save a version", e);
+      ui.error(t("versions.err.save"), e);
     } finally {
       busy = false;
     }
   }
 
   async function remove(v: Version) {
-    const ok = await ui.confirm(`Delete the version from ${fmtDate(v.createdAt)}?`, "This can't be undone.", "Delete", true);
+    const ok = await ui.confirm(t("versions.delete.confirm", { date: fmtDate(v.createdAt) }), t("versions.delete.detail"), t("common.delete"), true);
     if (!ok) return;
     try {
       await deleteVersion(v.id);
@@ -148,7 +149,7 @@
       }
       await loadList();
     } catch (e) {
-      ui.error("Could not delete the version", e);
+      ui.error(t("versions.err.delete"), e);
     }
   }
 
@@ -168,24 +169,24 @@
 <svelte:window onkeydown={onKey} />
 
 <div class="overlay" role="presentation" onmousedown={(e) => e.target === e.currentTarget && onClose()}>
-  <div class="panel" role="dialog" aria-label="File history">
+  <div class="panel" role="dialog" aria-label={t("versions.title")}>
     <header>
       <Icon name="history" size={18} />
       <div class="ttl">
-        <div class="name">File history — {basename(path)}</div>
-        <div class="muted small">OfficeBuddy keeps earlier versions when you save or when the assistant edits.</div>
+        <div class="name">{t("versions.titleFor", { name: basename(path) })}</div>
+        <div class="muted small">{t("versions.intro")}</div>
       </div>
-      <button class="btn" onclick={snapshotNow} disabled={busy}><Icon name="save" size={14} /> Save a version now</button>
-      <button class="icon-btn" title="Close" onclick={onClose}><Icon name="close" size={16} /></button>
+      <button class="btn" onclick={snapshotNow} disabled={busy}><Icon name="save" size={14} /> {t("versions.saveNow")}</button>
+      <button class="icon-btn" title={t("common.close")} onclick={onClose}><Icon name="close" size={16} /></button>
     </header>
     <div class="body">
       <div class="list">
         {#if loading}
-          <div class="pad muted">Loading…</div>
+          <div class="pad muted">{t("common.loading")}</div>
         {:else if error}
-          <div class="pad err">Could not load the history: {error}</div>
+          <div class="pad err">{t("versions.err.load", { error })}</div>
         {:else if !versions.length}
-          <div class="pad muted">No earlier versions yet. A version is kept each time you save.</div>
+          <div class="pad muted">{t("versions.none")}</div>
         {/if}
         {#each versions as v (v.id)}
           <div
@@ -197,10 +198,10 @@
             onkeydown={(e) => e.key === "Enter" && pick(v)}
           >
             <div class="date">{fmtDate(v.createdAt)}</div>
-            <div class="muted small">{v.label || REASON[v.reason] || v.reason} · {formatBytes(v.size)}</div>
+            <div class="muted small">{v.label || reasonLabel(v.reason) || v.reason} · {formatBytes(v.size)}</div>
             <button
-              class="icon-btn del"
-              title="Delete this version"
+              class="icon-btn ver-del"
+              title={t("versions.delete.title")}
               onclick={(e) => {
                 e.stopPropagation();
                 void remove(v);
@@ -213,32 +214,32 @@
         {#if sel}
           <div class="pbar">
             <div class="seg">
-              <button class:on={mode === "diff"} onclick={() => (mode = "diff")} disabled={currentText == null}>Changes since then</button>
-              <button class:on={mode === "text"} onclick={() => (mode = "text")}>Full text</button>
+              <button class:on={mode === "diff"} onclick={() => (mode = "diff")} disabled={currentText == null}>{t("versions.mode.diff")}</button>
+              <button class:on={mode === "text"} onclick={() => (mode = "text")}>{t("versions.mode.text")}</button>
             </div>
             <span class="grow"></span>
-            <button class="btn primary" onclick={restore} disabled={busy}><Icon name="undo" size={14} /> Restore this version</button>
+            <button class="btn primary" onclick={restore} disabled={busy}><Icon name="undo" size={14} /> {t("versions.restore.this")}</button>
           </div>
           <div class="content selectable">
             {#if versionText == null}
-              <div class="pad muted">Loading…</div>
+              <div class="pad muted">{t("common.loading")}</div>
             {:else if mode === "diff" && currentText != null}
               {#if lines.every((l) => l.kind === "same" || l.kind === "skip")}
-                <div class="pad muted">This version has the same text as the current file.</div>
+                <div class="pad muted">{t("versions.same")}</div>
               {/if}
               <div class="legend muted small">
-                <span class="sw del"></span> only in this version <span class="sw add"></span> only in the current file
+                <span class="sw sw-del"></span> {t("versions.legend.old")} <span class="sw sw-add"></span> {t("versions.legend.new")}
               </div>
               {#each lines as l}
-                <div class="line {l.kind}">{l.text || " "}</div>
+                <div class="line {l.kind}">{l.kind === "skip" ? tn("versions.unchanged", Number(l.text)) : l.text || " "}</div>
               {/each}
             {:else}
-              {#if mode === "diff"}<div class="pad muted small">The current file can't be compared here; showing the text of this version.</div>{/if}
+              {#if mode === "diff"}<div class="pad muted small">{t("versions.noCompare")}</div>{/if}
               <pre class="full">{versionText}</pre>
             {/if}
           </div>
         {:else}
-          <div class="pad muted">Choose a version on the left.</div>
+          <div class="pad muted">{t("versions.pick")}</div>
         {/if}
       </div>
     </div>
@@ -318,14 +319,14 @@
   .date {
     font-weight: 500;
   }
-  .del {
+  .ver-del {
     position: absolute;
     right: 4px;
     top: 50%;
     transform: translateY(-50%);
     visibility: hidden;
   }
-  .ver:hover .del {
+  .ver:hover .ver-del {
     visibility: visible;
   }
   .preview {
@@ -383,10 +384,10 @@
     border-radius: 2px;
     margin-left: 8px;
   }
-  .sw.add {
+  .sw-add {
     background: var(--diff-add);
   }
-  .sw.del {
+  .sw-del {
     background: var(--diff-del);
   }
   .line {

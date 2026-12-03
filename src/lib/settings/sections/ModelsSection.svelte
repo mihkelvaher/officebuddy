@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { fitText, hardwareText } from "$lib/settings/ui";
   import { onMount } from "svelte";
   import { addModelFromDisk, deleteModel, type CatalogModel, type LocalModel, type ModelRole } from "$lib/api";
   import { models } from "$lib/setup/models.svelte";
@@ -74,7 +75,7 @@
 <div class="group">
   <h3>{t("models.thisComputer")}</h3>
   {#if models.hardware}
-    <p>{models.hardware.summary}</p>
+    <p>{hardwareText(models.hardware)}</p>
     <p class="muted small">{t("models.freeDisk", { gb: Math.round(models.hardware.freeDiskGb) })}</p>
   {:else}
     <p class="muted">{models.hardwareError ?? t("onb.computer.looking")}</p>
@@ -100,7 +101,7 @@
             <div class="grow">
               <div><strong>{m.name}</strong>{#if m.recommended} <span class="muted small">· {t("models.recommended")}</span>{/if}{#if active} <span class="ok small">· {t("models.active")}</span>{/if}</div>
               <div class="muted small">{m.description}</div>
-              <div class="small"><span class="muted">{formatBytes(m.sizeBytes)}</span> · <span class={fitTone(m)}>{m.fitLabel}</span></div>
+              <div class="small"><span class="muted">{formatBytes(m.sizeBytes)}</span> · <span class={fitTone(m)}>{fitText(m)}</span></div>
               {#if dl && dl.state !== "done"}<DownloadBar entry={dl} oncancel={() => models.cancel(m.id)} />{/if}
             </div>
             <div class="actions">

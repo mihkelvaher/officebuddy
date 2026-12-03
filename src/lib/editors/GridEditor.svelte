@@ -4,8 +4,9 @@
   import { workspace, type EditorTab, type Locator } from "$lib/stores/workspace.svelte";
   import { ui } from "$lib/stores/ui.svelte";
   import { isEditable } from "./kinds";
-  import { colName, detectDelimiter, display, parseCsv, parseInput, parseRef, ref, serializeCsv, toTsv } from "./sheet";
+  import { colName, detectDelimiter, display, parseCsv, parseInput, parseRef, recalcSheet, ref, serializeCsv, toTsv } from "./sheet";
   import { extOf, modKey } from "$lib/workbench/paths";
+  import { t, tn } from "$lib/i18n";
 
   let { tab, active }: { tab: EditorTab; active: boolean } = $props();
 
@@ -116,7 +117,7 @@
 
   async function save(): Promise<boolean> {
     if (!editable) {
-      ui.toast("This kind of spreadsheet can only be viewed here.");
+      ui.toast(t("editor.grid.viewOnlyKind"));
       return false;
     }
     if (editing) commitEdit(0, 0);
@@ -134,7 +135,7 @@
       workspace.setDirty(tab.id, false);
       return true;
     } catch (e) {
-      ui.error("Could not save", e);
+      ui.error(t("editor.err.save"), e);
       return false;
     }
   }
@@ -159,13 +160,14 @@
     if (f) sh.formulas[a1] = f;
     else delete sh.formulas[a1];
     changes.set(`${sh.name}!${a1}`, { sheet: sh.name, cell: a1, value, formula: f });
+    recalcSheet(sh);
     version++;
     workspace.setDirty(tab.id, true);
   }
 
   function startEdit(initial?: string) {
     if (!editable) {
-      ui.toast("This spreadsheet is read-only here. Open it with the default app to change it.");
+      ui.toast(t("editor.grid.viewOnly"));
       return;
     }
     editing = { r: focus.r, c: focus.c, value: initial ?? rawInput(focus.r, focus.c) };
@@ -211,9 +213,10 @@
   function reportSel() {
     if (!sheet) return;
     const cells = (sel.r1 - sel.r0 + 1) * (sel.c1 - sel.c0 + 1);
-    if (active) ui.cursorInfo = `${rangeLabel()}${cells > 1 ? ` (${cells} cells)` : ""}`;
+    if (active) ui.cursorInfo = `${rangeLabel()}${cells > 1 ? " " + tn("editor.grid.cells", cells) : ""}`;
     const text = toTsv(sheet.rows, sel.r0, sel.c0, Math.min(sel.r1, dataRows - 1), Math.min(sel.c1, Math.max(0, dataCols - 1)));
-    if (!text.trim()) {
+    // a single cell is just the cursor position; only a real range becomes chat context
+    if (cells < 2 || !text.trim()) {
       workspace.reportSelection(null);
       return;
     }
@@ -455,9 +458,9 @@
 
 <div class="grid-editor">
   {#if error}
-    <div class="msg">Could not open this spreadsheet: {error}</div>
+    <div class="msg">{t("editor.grid.err.open", { error })}</div>
   {:else if loading}
-    <div class="msg muted">Opening…</div>
+    <div class="msg muted">{t("editor.opening")}</div>
   {:else}
     <div class="fbar">
       <span class="ref">{ref(focus.r, focus.c)}</span>
@@ -474,7 +477,7 @@
         }}
         spellcheck="false"
       />
-      {#if !editable}<span class="ro">Read-only</span>{/if}
+      {#if !editable}<span class="ro">{t("editor.viewOnly")}</span>{/if}
     </div>
     <div class="grid" style="--hw:{HDR_W}px;--rh:{ROW_H}px;--cw:{COL_W}px">
       <div class="corner"></div>

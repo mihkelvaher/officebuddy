@@ -147,7 +147,7 @@ class ChatStore {
       return;
     }
     const id = newDraftId();
-    this.sessions[id] = this.blankSession(id, t("chat.newChat"));
+    this.sessions[id] = this.blankSession(id, ""); // empty: the tab shows t("chat.newChat") so it follows the UI language
     this.tabs.push(id);
     this.activate(id);
   }

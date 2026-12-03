@@ -6,21 +6,31 @@
   import { modLabel, revealLabel } from "$lib/workbench/paths";
   import EditorHost from "./EditorHost.svelte";
   import { fileIcon, iconColor } from "./kinds";
+  // aliased: `t` is used for tabs in this component
+  import { t as tr, escapeHtml } from "$lib/i18n";
 
   function tabMenu(e: MouseEvent, t: EditorTab) {
     e.preventDefault();
     ui.openMenu(e, [
-      { label: "Close", shortcut: modLabel("W"), run: () => workspace.closeTab(t.path) },
-      { label: "Close Others", run: () => workspace.closeOthers(t.path) },
-      { label: "Close All", run: () => workspace.closeAll() },
+      { label: tr("common.close"), shortcut: modLabel("W"), run: () => workspace.closeTab(t.path) },
+      { label: tr("editor.tab.closeOthers"), run: () => workspace.closeOthers(t.path) },
+      { label: tr("editor.tab.closeAll"), run: () => workspace.closeAll() },
       "separator",
-      { label: "Keep Open", disabled: !t.preview, run: () => workspace.pin(t.path) },
-      { label: "Save", icon: "save", shortcut: modLabel("S"), disabled: !t.dirty, run: () => workspace.save(t.path) },
+      { label: tr("editor.tab.keepOpen"), disabled: !t.preview, run: () => workspace.pin(t.path) },
+      { label: tr("common.save"), icon: "save", shortcut: modLabel("S"), disabled: !t.dirty, run: () => workspace.save(t.path) },
       "separator",
-      { label: "File History…", icon: "history", run: () => (ui.historyPath = t.path) },
-      { label: revealLabel(), icon: "reveal", run: () => revealInOs(t.path).catch((er) => ui.error("Could not show", er)) },
+      { label: tr("explorer.menu.history"), icon: "history", run: () => (ui.historyPath = t.path) },
+      { label: revealLabel(), icon: "reveal", run: () => revealInOs(t.path).catch((er) => ui.error(tr("explorer.err.reveal"), er)) },
     ]);
   }
+
+  let tabsEl = $state<HTMLDivElement>();
+  // keep the active tab visible when many tabs are open
+  $effect(() => {
+    void workspace.activePath;
+    void workspace.tabs.length;
+    queueMicrotask(() => tabsEl?.querySelector<HTMLElement>(".tab.active")?.scrollIntoView({ block: "nearest", inline: "nearest" }));
+  });
 
   function onAux(e: MouseEvent, t: EditorTab) {
     if (e.button === 1) {
@@ -32,7 +42,7 @@
 
 <div class="area">
   {#if workspace.tabs.length}
-    <div class="tabs" role="tablist">
+    <div class="tabs" role="tablist" bind:this={tabsEl}>
       {#each workspace.tabs as t (t.id)}
         {@const ic = fileIcon(t.path)}
         <div
@@ -55,7 +65,7 @@
           <span class="name">{t.name}</span>
           <button
             class="close"
-            title={t.dirty ? "Unsaved changes — close" : "Close"}
+            title={t.dirty ? tr("editor.tab.closeDirty") : tr("common.close")}
             onclick={(e) => {
               e.stopPropagation();
               void workspace.closeTab(t.path);
@@ -79,12 +89,12 @@
       <div class="logo">
         <Icon name="docx" size={44} stroke={1.1} color="var(--accent)" />
       </div>
-      <h2>Nothing open yet</h2>
-      <p>Pick a document in the file list on the left to view or edit it.</p>
+      <h2>{tr("editor.welcome.title")}</h2>
+      <p>{tr("editor.welcome.text")}</p>
       <ul>
-        <li><b>Click</b> a file to preview it, <b>double-click</b> to keep it open.</li>
-        <li>Select text in a document and ask the assistant about it on the right.</li>
-        <li>Right-click a folder and choose <b>Index this folder for search</b> to search inside documents.</li>
+        <li>{@html tr("editor.welcome.tip1")}</li>
+        <li>{tr("editor.welcome.tip2")}</li>
+        <li>{@html tr("editor.welcome.tip3", { action: escapeHtml(tr("explorer.menu.index")) })}</li>
       </ul>
     </div>
   {/if}
@@ -111,7 +121,8 @@
     height: 3px;
   }
   .tab {
-    flex: none;
+    flex: 0 1 auto;
+    min-width: 92px;
     display: flex;
     align-items: center;
     gap: 7px;
@@ -121,10 +132,14 @@
     color: var(--fg-2);
     position: relative;
   }
+  .tab > :global(svg) {
+    flex: none;
+  }
   .tab:hover {
     background: var(--hover);
   }
   .tab.active {
+    flex-shrink: 0;
     background: var(--bg);
     color: var(--fg);
   }
@@ -150,11 +165,14 @@
     font-style: italic;
   }
   .name {
+    min-width: 0;
+    flex: 1;
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
   }
   .close {
+    flex: none;
     width: 20px;
     height: 20px;
     display: flex;

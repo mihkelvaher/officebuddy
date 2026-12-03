@@ -16,7 +16,7 @@
         <span>{t("dl.verifying")}</span>
       {:else}
         <span>
-          {formatBytes(entry.received)}{#if entry.total} / {formatBytes(entry.total)}{/if}
+          {formatBytes(entry.received)}{entry.total ? ` / ${formatBytes(entry.total)}` : ""}
           {#if entry.speed > 0} · {formatSpeed(entry.speed)}{/if}
           {#if entry.eta !== null && entry.speed > 0} · {t("dl.left", { time: formatDuration(entry.eta) })}{/if}
         </span>

@@ -11,6 +11,7 @@
   import EditorArea from "$lib/editors/EditorArea.svelte";
   import VersionsView from "$lib/editors/VersionsView.svelte";
   import { modKey } from "./paths";
+  import { t } from "$lib/i18n";
 
   const KEY = "ob.layout";
   let leftW = $state(260);
@@ -41,6 +42,11 @@
     } catch {}
   });
 
+  // On small windows the side panels give up space first so documents stay readable.
+  let winW = $state(typeof window === "undefined" ? 1440 : window.innerWidth);
+  const leftShown = $derived(Math.min(leftW, Math.max(180, Math.round(winW * 0.24))));
+  const rightShown = $derived(Math.min(rightW, Math.max(280, Math.round(winW * 0.32))));
+
   const MIN_SIDE = 180;
   const MIN_CENTER = 280;
   function maxSide(other: number) {
@@ -48,16 +54,25 @@
     return Math.max(MIN_SIDE, total - other - MIN_CENTER);
   }
   function dragLeft(dx: number) {
-    leftW = Math.min(maxSide(ui.rightCollapsed ? 0 : rightW), Math.max(MIN_SIDE, leftW + dx));
+    leftW = Math.min(maxSide(ui.rightCollapsed ? 0 : rightShown), Math.max(MIN_SIDE, leftShown + dx));
   }
   function dragRight(dx: number) {
-    rightW = Math.min(maxSide(ui.leftCollapsed ? 0 : leftW), Math.max(260, rightW - dx));
+    rightW = Math.min(maxSide(ui.leftCollapsed ? 0 : leftShown), Math.max(260, rightShown - dx));
   }
 
   function showView(v: "explorer" | "search") {
+    if (v === "search") focusSearch();
     if (ui.leftView === v && !ui.leftCollapsed) return;
     ui.leftView = v;
     ui.leftCollapsed = false;
+  }
+  /** put the cursor in the search box (the panel may still be loading) */
+  function focusSearch(tries = 10) {
+    setTimeout(() => {
+      const el = document.querySelector<HTMLInputElement>(".view input[type=search]");
+      if (el && el.offsetParent) el.focus();
+      else if (tries > 0) focusSearch(tries - 1);
+    }, 40);
   }
 
   function onKey(e: KeyboardEvent) {
@@ -100,25 +115,25 @@
   }
 </script>
 
-<svelte:window onkeydown={onKey} oncontextmenu={onContextMenu} />
+<svelte:window onkeydown={onKey} oncontextmenu={onContextMenu} bind:innerWidth={winW} />
 
 <div class="wb">
   <div class="main" bind:this={mainEl}>
-    <aside class="side left" class:hidden={ui.leftCollapsed} style="width:{leftW}px">
+    <aside class="side left" class:hidden={ui.leftCollapsed} style="width:{leftShown}px">
       <div class="side-tabs">
         <button
           class="side-tab"
           class:active={ui.leftView === "explorer"}
-          title="Files"
+          title={t("wb.files")}
           onclick={() => showView("explorer")}
         >
-          <Icon name="folder" size={15} /> Files
+          <Icon name="folder" size={15} /> {t("wb.files")}
         </button>
-        <button class="side-tab" class:active={ui.leftView === "search"} title="Search" onclick={() => showView("search")}>
-          <Icon name="search" size={15} /> Search
+        <button class="side-tab" class:active={ui.leftView === "search"} title={t("search.title")} onclick={() => showView("search")}>
+          <Icon name="search" size={15} /> {t("search.title")}
         </button>
         <span class="grow"></span>
-        <button class="icon-btn" title="Hide sidebar" onclick={() => (ui.leftCollapsed = true)}>
+        <button class="icon-btn" title={t("wb.hideSidebar")} onclick={() => (ui.leftCollapsed = true)}>
           <Icon name="sidebar-left" size={15} />
         </button>
       </div>
@@ -136,7 +151,7 @@
     {#if !ui.rightCollapsed}
       <Splitter onDrag={dragRight} />
     {/if}
-    <aside class="side right" class:hidden={ui.rightCollapsed} style="width:{rightW}px">
+    <aside class="side right" class:hidden={ui.rightCollapsed} style="width:{rightShown}px">
       <Lazy name="ChatPanel" />
     </aside>
   </div>

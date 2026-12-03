@@ -3,11 +3,14 @@
 // Reactive: t() reads i18n.lang ($state), so templates re-render when the language changes.
 import { en } from "./en";
 import { et } from "./et";
+import { wbEn } from "./wb.en";
+import { wbEt } from "./wb.et";
 
 export type Lang = "en" | "et";
 export type Params = Record<string, string | number | null | undefined>;
 
-const dicts: Record<Lang, Record<string, string>> = { en, et };
+const enAll: Record<string, string> = { ...en, ...wbEn };
+const dicts: Record<Lang, Record<string, string>> = { en: enAll, et: { ...et, ...wbEt } };
 const STORAGE_KEY = "officebuddy.uiLanguage";
 
 function initialLang(): Lang {
@@ -53,8 +56,8 @@ function interpolate(s: string, params?: Params): string {
 
 /** Translate a key. Falls back to English, then to the key itself. */
 export function t(key: string, params?: Params): string {
-  const d = dicts[i18n.lang] ?? en;
-  const s = d[key] ?? en[key] ?? key;
+  const d = dicts[i18n.lang] ?? enAll;
+  const s = d[key] ?? enAll[key] ?? key;
   return interpolate(s, params);
 }
 

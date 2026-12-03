@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onMount } from "svelte";
-  import { EditorState, Compartment, StateField, StateEffect, RangeSetBuilder, type Text, type Extension } from "@codemirror/state";
+  import { EditorState, Prec, Compartment, StateField, StateEffect, RangeSetBuilder, type Text, type Extension } from "@codemirror/state";
   import {
     EditorView,
     keymap,
@@ -23,8 +23,9 @@
   import { workspace, type EditorTab, type Locator } from "$lib/stores/workspace.svelte";
   import { proposals } from "$lib/stores/proposals.svelte";
   import { ui } from "$lib/stores/ui.svelte";
+  import { t, tn } from "$lib/i18n";
   import Icon from "$lib/workbench/Icon.svelte";
-  import { extOf } from "$lib/workbench/paths";
+  import { extOf, modLabel } from "$lib/workbench/paths";
 
   let { tab, active }: { tab: EditorTab; active: boolean } = $props();
 
@@ -38,6 +39,8 @@
   let preview = $state(false);
   let previewHtml = $state("");
   const isMd = $derived(tab.kind === "markdown");
+  /** Plain documents (notes, markdown) read better in a normal font without line numbers. */
+  const isProse = $derived(["md", "markdown", "mdown", "txt", "text"].includes(extOf(tab.path)));
   const wrapComp = new Compartment();
 
   function langFor(path: string): Extension {
@@ -91,8 +94,8 @@
         };
         return b;
       };
-      w.appendChild(mk("Keep", "keep", "accepted"));
-      w.appendChild(mk("Undo", "undo", "rejected"));
+      w.appendChild(mk(t("editor.hunk.keep"), "keep", "accepted"));
+      w.appendChild(mk(t("editor.hunk.undo"), "undo", "rejected"));
       return w;
     }
     ignoreEvent() {
@@ -135,7 +138,8 @@
     const sel = state.selection.main;
     const line = state.doc.lineAt(sel.head);
     const n = Math.abs(sel.to - sel.from);
-    if (active) ui.cursorInfo = `Ln ${line.number}, Col ${sel.head - line.from + 1}${n ? ` (${n} selected)` : ""}`;
+    if (active) ui.cursorInfo =
+        t("editor.cursor", { line: line.number, col: sel.head - line.from + 1 }) + (n ? " " + tn("editor.selectedChars", n) : "");
     if (!n) {
       workspace.reportSelection(null);
       return;
@@ -146,7 +150,7 @@
       kind: "selection",
       path: tab.path,
       text: state.sliceDoc(sel.from, sel.to),
-      label: a === b ? `${tab.name}: line ${a}` : `${tab.name}: lines ${a}-${b}`,
+      label: a === b ? `${tab.name}: ${t("loc.line", { n: a })}` : `${tab.name}: ${t("editor.lines", { a, b })}`,
     });
   }
 
@@ -154,8 +158,7 @@
     const state = EditorState.create({
       doc: text,
       extensions: [
-        lineNumbers(),
-        highlightActiveLineGutter(),
+        isProse ? [] : [lineNumbers(), highlightActiveLineGutter()],
         highlightActiveLine(),
         drawSelection(),
         history(),
@@ -176,11 +179,19 @@
           if (u.selectionSet || u.docChanged || u.focusChanged) report(u.state);
         }),
         theme,
+        isProse ? Prec.highest(proseTheme) : [],
       ],
     });
     view = new EditorView({ state, parent: host! });
     saved = state.doc;
   }
+
+  const proseTheme = EditorView.theme({
+    "&": { fontSize: "14.5px" },
+    ".cm-scroller": { fontFamily: "var(--font)", lineHeight: "1.65" },
+    ".cm-content": { padding: "20px 0", maxWidth: "860px" },
+    ".cm-line": { padding: "0 28px" },
+  });
 
   const theme = EditorView.theme({
     "&": { height: "100%", fontSize: "13.5px", backgroundColor: "var(--bg)", color: "var(--fg)" },
@@ -200,10 +211,11 @@
     ".cm-searchMatch": { backgroundColor: "color-mix(in srgb, var(--warn) 30%, transparent)" },
     ".cm-searchMatch-selected": { backgroundColor: "color-mix(in srgb, var(--warn) 55%, transparent)" },
     ".cm-hunk-old": { backgroundColor: "var(--diff-del)", textDecoration: "line-through", textDecorationColor: "var(--danger)" },
-    ".cm-hunk": { fontFamily: "var(--font)" },
-    ".cm-hunk-new": { backgroundColor: "var(--diff-add)", fontFamily: "var(--font-mono)", whiteSpace: "pre-wrap" },
+    ".cm-hunk": { fontFamily: "inherit" },
+    ".cm-hunk-new": { backgroundColor: "var(--diff-add)", fontFamily: "inherit", whiteSpace: "pre-wrap" },
     ".cm-hunk-btn": {
       marginLeft: "4px",
+      fontFamily: "var(--font)",
       fontSize: "11px",
       padding: "0 6px",
       borderRadius: "4px",
@@ -265,7 +277,7 @@
       workspace.setDirty(tab.id, !view.state.doc.eq(doc));
       return true;
     } catch (e) {
-      ui.error("Could not save", e);
+      ui.error(t("editor.err.save"), e);
       return false;
     }
   }
@@ -282,7 +294,7 @@
   async function renderPreview() {
     if (!view) return;
     const [{ marked }, DOMPurify] = await Promise.all([import("marked"), import("dompurify")]);
-    const raw = await marked.parse(view.state.doc.toString(), { gfm: true });
+    const raw = await marked.parse(view.state.doc.toString(), { gfm: true, breaks: true });
     previewHtml = DOMPurify.default.sanitize(raw);
   }
 
@@ -342,22 +354,24 @@
 <div class="text-editor">
   <div class="toolbar">
     {#if encoding && encoding.toLowerCase() !== "utf-8"}
-      <span class="muted small" title="The file was read with this text encoding. It will be saved as UTF-8.">{encoding}</span>
+      <span class="muted small" title={t("editor.encoding")}>{encoding}</span>
     {/if}
     <span class="grow"></span>
-    <button class="icon-btn" title="Find (Ctrl/⌘ F)" onclick={() => view && openSearchPanel(view)} disabled={preview}>
-      <Icon name="search" size={15} />
-    </button>
-    <button class="tb-btn" class:on={wrap} onclick={toggleWrap} title="Wrap long lines" disabled={preview}>Wrap</button>
+    {#if !preview}
+      <button class="icon-btn" title={t("editor.find", { key: modLabel("F") })} onclick={() => view && openSearchPanel(view)}>
+        <Icon name="search" size={15} />
+      </button>
+      <button class="tb-btn" class:on={wrap} onclick={toggleWrap} title={t("editor.wrap.title")}>{t("editor.wrap")}</button>
+    {/if}
     {#if isMd}
-      <button class="tb-btn" class:on={preview} onclick={togglePreview} title="Show formatted preview">
+      <button class="tb-btn" class:on={preview} onclick={togglePreview} title={t("editor.preview.title")}>
         <Icon name={preview ? "edit" : "eye"} size={14} />
-        {preview ? "Edit" : "Preview"}
+        {preview ? t("common.edit") : t("editor.preview")}
       </button>
     {/if}
   </div>
   {#if error}
-    <div class="msg">Could not open this file: {error}</div>
+    <div class="msg">{t("editor.err.open", { error })}</div>
   {/if}
   <div class="cm-host" class:hidden={preview} bind:this={host}></div>
   {#if preview}

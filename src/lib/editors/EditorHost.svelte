@@ -2,6 +2,7 @@
   // Lazy-loads the editor component for a tab's kind (pdf.js / tiptap only load when needed).
   import { untrack, type Component } from "svelte";
   import type { EditorTab } from "$lib/stores/workspace.svelte";
+  import { t } from "$lib/i18n";
 
   let { tab, active }: { tab: EditorTab; active: boolean } = $props();
 
@@ -21,11 +22,11 @@
 </script>
 
 {#await promise}
-  <div class="loading">Opening…</div>
+  <div class="loading">{t("editor.opening")}</div>
 {:then m}
   <m.default {tab} {active} />
 {:catch e}
-  <div class="loading">Could not load the editor: {String(e)}</div>
+  <div class="loading">{t("editor.err.load", { error: String(e) })}</div>
 {/await}
 
 <style>

@@ -13,6 +13,7 @@
   import { basename } from "$lib/workbench/paths";
   import { buildDocx } from "./docxExport";
   import { docText, findRange } from "./pmText";
+  import { t, tn } from "$lib/i18n";
 
   let { tab, active }: { tab: EditorTab; active: boolean } = $props();
 
@@ -36,6 +37,8 @@
     return editor?.isActive({ textAlign: a }) ?? false;
   }
   const chain = () => editor!.chain().focus();
+  /** "pictures and notes or text boxes", in the current UI language */
+  const lossyText = () => lossy.map((k) => t(k === "pictures" ? "editor.docx.lossy.pictures" : "editor.docx.lossy.notes")).join(t("editor.docx.and"));
 
   async function load() {
     loading = true;
@@ -48,7 +51,7 @@
       const html = res.value;
       const l: string[] = [];
       if (/<img\b/i.test(html)) l.push("pictures");
-      if (res.messages.some((m) => /footnote|comment|textbox|text box/i.test(m.message))) l.push("notes or text boxes");
+      if (res.messages.some((m) => /footnote|comment|textbox|text box/i.test(m.message))) l.push("notes");
       lossy = l;
       if (editor) {
         editor.commands.setContent(html, { emitUpdate: false });
@@ -92,7 +95,9 @@
     const text = ed.state.doc.textBetween(from, to, "\n\n", "\n");
     if (active) {
       const words = ed.state.doc.textContent.split(/\s+/).filter(Boolean).length;
-      ui.cursorInfo = text ? `${text.split(/\s+/).filter(Boolean).length} of ${words} words selected` : `${words} words`;
+      ui.cursorInfo = text
+        ? tn("editor.docx.wordsSelected", words, { sel: text.split(/\s+/).filter(Boolean).length })
+        : tn("editor.docx.words", words);
     }
     if (!text.trim()) {
       workspace.reportSelection(null);
@@ -115,7 +120,7 @@
       await writeBinaryFile(path, bytes);
       return true;
     } catch (e) {
-      ui.error("Could not save", e);
+      ui.error(t("editor.err.save"), e);
       return false;
     } finally {
       saving = false;
@@ -126,13 +131,12 @@
     if (!editor) return false;
     if (lossy.length) {
       const r = await ui.choose(
-        "Some parts of this document can't be kept",
-        `This document contains ${lossy.join(" and ")}, which this editor can't show. Saving here would remove them. ` +
-          "The previous version stays available in File history.",
+        t("editor.docx.lossy.title"),
+        t("editor.docx.lossy.text", { what: lossyText() }),
         [
-          { id: "cancel", label: "Cancel" },
-          { id: "copy", label: "Save as Copy" },
-          { id: "save", label: "Save Anyway", kind: "danger" },
+          { id: "cancel", label: t("common.cancel") },
+          { id: "copy", label: t("editor.docx.saveCopy") },
+          { id: "save", label: t("editor.docx.saveAnyway"), kind: "danger" },
         ],
       );
       if (r === "cancel") return false;
@@ -158,11 +162,11 @@
     try {
       const np = await duplicatePath(tab.path);
       if (await writeTo(np)) {
-        ui.toast(`Saved a copy as “${basename(np)}”`, "ok");
+        ui.toast(t("editor.docx.copySaved", { name: basename(np) }), "ok");
         await workspace.openFile(np, null, false);
       }
     } catch (e) {
-      ui.error("Could not save a copy", e);
+      ui.error(t("editor.docx.err.copy"), e);
     }
   }
 
@@ -232,12 +236,12 @@
 
 <div class="docx">
   <div class="toolbar" class:disabled={loading || !!error}>
-    <button class="tb" title="Undo" onclick={() => chain().undo().run()}><Icon name="undo" size={15} /></button>
-    <button class="tb" title="Redo" onclick={() => chain().redo().run()}><Icon name="redo" size={15} /></button>
+    <button class="tb" title={t("editor.undo")} onclick={() => chain().undo().run()}><Icon name="undo" size={15} /></button>
+    <button class="tb" title={t("editor.redo")} onclick={() => chain().redo().run()}><Icon name="redo" size={15} /></button>
     <span class="sep"></span>
     <select
       class="style-select"
-      title="Paragraph style"
+      title={t("editor.docx.style")}
       value={is("heading", { level: 1 }) ? "1" : is("heading", { level: 2 }) ? "2" : is("heading", { level: 3 }) ? "3" : "p"}
       onchange={(e) => {
         const v = (e.target as HTMLSelectElement).value;
@@ -245,57 +249,57 @@
         else heading(Number(v) as 1 | 2 | 3);
       }}
     >
-      <option value="p">Normal text</option>
-      <option value="1">Heading 1</option>
-      <option value="2">Heading 2</option>
-      <option value="3">Heading 3</option>
+      <option value="p">{t("editor.docx.normal")}</option>
+      <option value="1">{t("editor.docx.heading", { n: 1 })}</option>
+      <option value="2">{t("editor.docx.heading", { n: 2 })}</option>
+      <option value="3">{t("editor.docx.heading", { n: 3 })}</option>
     </select>
     <span class="sep"></span>
-    <button class="tb" class:on={is("bold")} title="Bold" onclick={() => chain().toggleBold().run()}><Icon name="bold" size={15} /></button>
-    <button class="tb" class:on={is("italic")} title="Italic" onclick={() => chain().toggleItalic().run()}><Icon name="italic" size={15} /></button>
-    <button class="tb" class:on={is("underline")} title="Underline" onclick={() => chain().toggleUnderline().run()}>
+    <button class="tb" class:on={is("bold")} title={t("editor.docx.bold")} onclick={() => chain().toggleBold().run()}><Icon name="bold" size={15} /></button>
+    <button class="tb" class:on={is("italic")} title={t("editor.docx.italic")} onclick={() => chain().toggleItalic().run()}><Icon name="italic" size={15} /></button>
+    <button class="tb" class:on={is("underline")} title={t("editor.docx.underline")} onclick={() => chain().toggleUnderline().run()}>
       <Icon name="underline" size={15} />
     </button>
     <span class="sep"></span>
-    <button class="tb" class:on={is("bulletList")} title="Bulleted list" onclick={() => chain().toggleBulletList().run()}>
+    <button class="tb" class:on={is("bulletList")} title={t("editor.docx.bullets")} onclick={() => chain().toggleBulletList().run()}>
       <Icon name="list-bullet" size={15} />
     </button>
-    <button class="tb" class:on={is("orderedList")} title="Numbered list" onclick={() => chain().toggleOrderedList().run()}>
+    <button class="tb" class:on={is("orderedList")} title={t("editor.docx.numbers")} onclick={() => chain().toggleOrderedList().run()}>
       <Icon name="list-ordered" size={15} />
     </button>
     <span class="sep"></span>
-    <button class="tb" class:on={isAlign("left")} title="Align left" onclick={() => chain().setTextAlign("left").run()}>
+    <button class="tb" class:on={isAlign("left")} title={t("editor.docx.alignLeft")} onclick={() => chain().setTextAlign("left").run()}>
       <Icon name="align-left" size={15} />
     </button>
-    <button class="tb" class:on={isAlign("center")} title="Center" onclick={() => chain().setTextAlign("center").run()}>
+    <button class="tb" class:on={isAlign("center")} title={t("editor.docx.center")} onclick={() => chain().setTextAlign("center").run()}>
       <Icon name="align-center" size={15} />
     </button>
-    <button class="tb" class:on={isAlign("right")} title="Align right" onclick={() => chain().setTextAlign("right").run()}>
+    <button class="tb" class:on={isAlign("right")} title={t("editor.docx.alignRight")} onclick={() => chain().setTextAlign("right").run()}>
       <Icon name="align-right" size={15} />
     </button>
     <span class="grow"></span>
-    <button class="btn ghost small" onclick={saveAsCopy} disabled={saving} title="Save your changes into a new file next to this one">
-      Save as Copy
+    <button class="btn ghost small" onclick={saveAsCopy} disabled={saving} title={t("editor.docx.saveCopy.title")}>
+      {t("editor.docx.saveCopy")}
     </button>
     <button class="btn small" class:primary={tab.dirty} onclick={() => workspace.save(tab.path)} disabled={saving}>
-      <Icon name="save" size={14} /> Save
+      <Icon name="save" size={14} /> {t("common.save")}
     </button>
   </div>
   {#if showNotice}
     <div class="notice">
       <Icon name="info" size={15} />
-      <span>Saving keeps your text and basic formatting. A copy of the previous version is kept in File history.</span>
-      <button class="btn ghost small" onclick={() => (ui.historyPath = tab.path)}>File history</button>
-      <button class="icon-btn" title="Dismiss" onclick={dismissNotice}><Icon name="close" size={14} /></button>
+      <span>{t("editor.docx.notice")}</span>
+      <button class="btn ghost small" onclick={() => (ui.historyPath = tab.path)}>{t("versions.title")}</button>
+      <button class="icon-btn" title={t("common.dismiss")} onclick={dismissNotice}><Icon name="close" size={14} /></button>
     </div>
   {:else if lossy.length && !loading}
     <div class="notice warn">
       <Icon name="warning" size={15} />
-      <span>This document has {lossy.join(" and ")} that are not shown here. Use “Save as Copy” to keep the original untouched.</span>
+      <span>{t("editor.docx.lossy.warn", { what: lossyText(), button: t("editor.docx.saveCopy") })}</span>
     </div>
   {/if}
   {#if error}
-    <div class="msg">Could not open this document: {error}</div>
+    <div class="msg">{t("editor.docx.err.open", { error })}</div>
   {/if}
   <div class="scroll">
     <div class="page-host" bind:this={host}></div>
@@ -313,11 +317,11 @@
     flex: none;
     display: flex;
     align-items: center;
-    gap: 2px;
-    height: 40px;
-    padding: 0 10px;
+    flex-wrap: wrap;
+    gap: 4px 2px;
+    min-height: 40px;
+    padding: 6px 10px;
     border-bottom: 1px solid var(--border);
-    overflow-x: auto;
   }
   .toolbar.disabled {
     opacity: 0.5;

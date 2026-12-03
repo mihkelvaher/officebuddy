@@ -80,7 +80,27 @@ export function escapeHtml(s: string): string {
 
 /** Snippet with matches wrapped in «» → safe HTML with <mark>. */
 export function snippetHtml(snippet: string): string {
-  return escapeHtml(snippet).replace(/«/g, "<mark>").replace(/»/g, "</mark>");
+  // drop Markdown markup (**bold**, # headings, `code`, table pipes) so snippets read like plain text
+  const plain = snippet
+    .replace(/\*\*|__|`/g, "")
+    .replace(/(^|\s)#{1,6}\s/g, "$1")
+    .replace(/\s*\|\s*(-{3,}\s*\|\s*)*/g, " · ")
+    .replace(/\s+/g, " ");
+  return escapeHtml(plain).replace(/«/g, "<mark>").replace(/»/g, "</mark>");
+}
+
+/** Folder of a file shown relative to the workspace folder it lives in: "Documents › Work › Reports". */
+export function friendlyFolder(dir: string, roots: string[]): string {
+  const norm = (p: string) => p.replace(/\\/g, "/").replace(/\/+$/, "");
+  const d = norm(dir);
+  const root = roots
+    .map(norm)
+    .filter((r) => d === r || d.startsWith(r + "/"))
+    .sort((a, b) => b.length - a.length)[0];
+  if (!root) return shortenPath(dir);
+  const name = root.split("/").filter(Boolean).pop() ?? root;
+  const rest = d.slice(root.length).split("/").filter(Boolean);
+  return [name, ...rest].join(" › ");
 }
 
 /** Human label for a search/chat locator: "page 3", "sheet Q1", "slide 2". */

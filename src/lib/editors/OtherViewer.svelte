@@ -6,6 +6,7 @@
   import Icon from "$lib/workbench/Icon.svelte";
   import { revealLabel } from "$lib/workbench/paths";
   import { fileIcon, iconColor } from "./kinds";
+  import { t } from "$lib/i18n";
 
   let { tab }: { tab: EditorTab; active: boolean } = $props();
   const ic = $derived(fileIcon(tab.path));
@@ -16,12 +17,12 @@
 <div class="other">
   <Icon name={ic} size={48} stroke={1.1} color={iconColor(ic)} />
   <h3>{tab.name}</h3>
-  <p class="muted">This file type can't be shown here.</p>
+  <p class="muted">{t("editor.other.cantShow")}</p>
   <div class="actions">
-    <button class="btn primary" onclick={() => openWithOs(tab.path).catch((e) => ui.error("Could not open", e))}>
-      <Icon name="open" size={14} /> Open with default app
+    <button class="btn primary" onclick={() => openWithOs(tab.path).catch((e) => ui.error(t("explorer.err.open"), e))}>
+      <Icon name="open" size={14} /> {t("explorer.menu.openWithOs")}
     </button>
-    <button class="btn" onclick={() => revealInOs(tab.path).catch((e) => ui.error("Could not show", e))}>{revealLabel()}</button>
+    <button class="btn" onclick={() => revealInOs(tab.path).catch((e) => ui.error(t("explorer.err.reveal"), e))}>{revealLabel()}</button>
   </div>
 </div>
 

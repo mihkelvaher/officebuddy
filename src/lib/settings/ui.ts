@@ -1,5 +1,5 @@
 // Small UI helpers shared by chat, search, setup and settings. OWNER: workstream E2.
-import { t } from "$lib/i18n";
+import { i18n, t } from "$lib/i18n";
 
 export type SettingsSection = "general" | "models" | "folders" | "languages" | "memory" | "glossary";
 
@@ -101,4 +101,18 @@ export async function openExternal(url: string) {
   } catch {
     window.open(url, "_blank", "noopener");
   }
+}
+
+/** Localized "how well does this model run here" label (backend fitLabel is English only). */
+export function fitText(m: { fit: string; fitLabel: string }): string {
+  const key = `model.fit.${m.fit}`;
+  const s = t(key);
+  return s === key ? m.fitLabel : s;
+}
+
+/** One-line description of this computer in the UI language (backend summary is English only). */
+export function hardwareText(hw: { summary: string; cpuName: string; ramGb: number; gpu: string | null; acceleration: string }): string {
+  if (i18n.lang === "en") return hw.summary;
+  const accel = hw.acceleration === "cpu" ? t("onb.computer.noGpu") : t("onb.computer.gpu", { gpu: hw.gpu ?? hw.acceleration });
+  return [hw.cpuName, accel, t("onb.computer.memory", { gb: Math.round(hw.ramGb) })].join(" · ");
 }
