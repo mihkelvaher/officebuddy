@@ -1,7 +1,7 @@
 //! Pure edit logic: pi-style exact-text edits with a normalized fallback, argument shims for
 //! small models, and bulk find/replace hunk generation. No I/O here (unit-tested).
 
-use regex::Regex;
+use regex::{Regex, RegexBuilder};
 use serde_json::Value;
 use unicode_normalization::UnicodeNormalization;
 use unicode_segmentation::UnicodeSegmentation;
@@ -262,7 +262,25 @@ pub fn build_regex(o: &ReplaceOpts) -> Result<Regex, String> {
     if !o.match_case {
         pat = format!("(?i){pat}");
     }
-    Regex::new(&pat).map_err(|e| format!("Invalid regular expression: {e}"))
+    if o.replace.chars().count() > MAX_REPLACE_CHARS {
+        return Err(format!("replace is too long (max {MAX_REPLACE_CHARS} characters). Use edit_file for large changes."));
+    }
+    RegexBuilder::new(&pat)
+        .size_limit(REGEX_SIZE_LIMIT)
+        .dfa_size_limit(REGEX_SIZE_LIMIT)
+        .build()
+        .map_err(|e| format!("Invalid regular expression: {e}"))
+}
+
+/// Most matches one replace_in_files call may change (over all files).
+pub const MAX_MATCHES: usize = 200;
+/// Longest replacement text (and longest expanded replacement for one match).
+pub const MAX_REPLACE_CHARS: usize = 2000;
+/// Compiled regex size limit (bytes) so a pathological pattern can't eat memory.
+const REGEX_SIZE_LIMIT: usize = 1 << 20;
+
+pub fn too_many_matches_msg() -> String {
+    format!("Too many matches (more than {MAX_MATCHES}). Narrow the search: use a more specific find text, whole_word, match_case, or fewer paths.")
 }
 
 const CTX: usize = 40;
@@ -291,7 +309,14 @@ fn fwd_chars(s: &str, from: usize, n: usize, ceil: usize) -> usize {
 
 /// One hunk per occurrence (`old`, `new`), with ~40 chars of context so each `old` is unique.
 /// Occurrences whose context windows touch are merged into one hunk (hunks never overlap).
-pub fn replace_hunks(text: &str, re: &Regex, o: &ReplaceOpts) -> Vec<(String, String)> {
+/// Stops with an error once more than `max_matches` matches are found (counted per match,
+/// not per merged hunk).
+pub fn replace_hunks(text: &str, re: &Regex, o: &ReplaceOpts, max_matches: usize) -> Result<Vec<(String, String)>, String> {
+    replace_hunks_counted(text, re, o, max_matches).map(|(h, _)| h)
+}
+
+/// [`replace_hunks`] that also returns the number of matches.
+pub fn replace_hunks_counted(text: &str, re: &Regex, o: &ReplaceOpts, max_matches: usize) -> Result<(Vec<(String, String)>, usize), String> {
     let mut matches: Vec<(usize, usize, String)> = Vec::new();
     for caps in re.captures_iter(text) {
         let m = caps.get(0).unwrap();
@@ -305,7 +330,13 @@ pub fn replace_hunks(text: &str, re: &Regex, o: &ReplaceOpts) -> Vec<(String, St
         } else {
             o.replace.clone()
         };
+        if rep.len() > MAX_REPLACE_CHARS && rep.chars().count() > MAX_REPLACE_CHARS {
+            return Err(format!("A replacement is too long (max {MAX_REPLACE_CHARS} characters). Use a simpler replace pattern."));
+        }
         if rep != m.as_str() {
+            if matches.len() >= max_matches {
+                return Err(too_many_matches_msg());
+            }
             matches.push((m.start(), m.end(), rep));
         }
     }
@@ -342,7 +373,8 @@ pub fn replace_hunks(text: &str, re: &Regex, o: &ReplaceOpts) -> Vec<(String, St
             groups[gi].1 = nwe;
         }
     }
-    groups
+    let n = matches.len();
+    let hunks = groups
         .into_iter()
         .map(|(ws, we, idxs)| {
             let mut new = String::new();
@@ -356,7 +388,8 @@ pub fn replace_hunks(text: &str, re: &Regex, o: &ReplaceOpts) -> Vec<(String, St
             new.push_str(&text[cur..we]);
             (text[ws..we].to_string(), new)
         })
-        .collect()
+        .collect();
+    Ok((hunks, n))
 }
 
 #[cfg(test)]
@@ -446,7 +479,7 @@ mod tests {
         let text = format!("{}Firma A{}firma B{}", "x".repeat(100), "y".repeat(100), "z".repeat(100));
         let o = ReplaceOpts { find: "firma".into(), replace: "ettevõte".into(), ..Default::default() };
         let re = build_regex(&o).unwrap();
-        let h = replace_hunks(&text, &re, &o);
+        let h = replace_hunks(&text, &re, &o, MAX_MATCHES).unwrap();
         assert_eq!(h.len(), 2);
         for (old, new) in &h {
             assert_eq!(text.matches(old.as_str()).count(), 1);
@@ -465,16 +498,35 @@ mod tests {
         let text = "kass ja kass ja koer";
         let o = ReplaceOpts { find: "kass".into(), replace: "kiisu".into(), match_case: true, ..Default::default() };
         let re = build_regex(&o).unwrap();
-        let h = replace_hunks(text, &re, &o);
+        let h = replace_hunks(text, &re, &o, MAX_MATCHES).unwrap();
         assert_eq!(h, vec![(text.to_string(), "kiisu ja kiisu ja koer".to_string())]);
         let o = ReplaceOpts { find: "kass".into(), replace: "x".into(), whole_word: true, match_case: true, ..Default::default() };
         let re = build_regex(&o).unwrap();
-        assert!(replace_hunks("kassid", &re, &o).is_empty());
+        assert!(replace_hunks("kassid", &re, &o, MAX_MATCHES).unwrap().is_empty());
         let o = ReplaceOpts { find: r"(\d+) EUR".into(), replace: "$1 €".into(), regex: true, match_case: true, ..Default::default() };
         let re = build_regex(&o).unwrap();
-        assert_eq!(replace_hunks("hind 12 EUR", &re, &o)[0].1, "hind 12 €");
+        assert_eq!(replace_hunks("hind 12 EUR", &re, &o, MAX_MATCHES).unwrap()[0].1, "hind 12 €");
         // identical replacement produces no hunk
         let o = ReplaceOpts { find: "a".into(), replace: "a".into(), match_case: true, ..Default::default() };
-        assert!(replace_hunks("aaa", &build_regex(&o).unwrap(), &o).is_empty());
+        assert!(replace_hunks("aaa", &build_regex(&o).unwrap(), &o, MAX_MATCHES).unwrap().is_empty());
+    }
+
+    #[test]
+    fn replace_limits() {
+        // the cap counts matches, even when they would merge into one hunk
+        let o = ReplaceOpts { find: "a".into(), replace: "b".into(), whole_word: true, ..Default::default() };
+        let re = build_regex(&o).unwrap();
+        assert_eq!(replace_hunks(&"a ".repeat(200), &re, &o, MAX_MATCHES).unwrap().len(), 1);
+        assert!(replace_hunks(&"a ".repeat(201), &re, &o, MAX_MATCHES).unwrap_err().starts_with("Too many matches"));
+        // long replacement text
+        let o = ReplaceOpts { find: "a".into(), replace: "x".repeat(MAX_REPLACE_CHARS + 1), ..Default::default() };
+        assert!(build_regex(&o).unwrap_err().contains("too long"));
+        // expansion blow-up via $0
+        let o = ReplaceOpts { find: "a+".into(), replace: "$0".repeat(100), regex: true, ..Default::default() };
+        let re = build_regex(&o).unwrap();
+        assert!(replace_hunks(&"a".repeat(1000), &re, &o, MAX_MATCHES).unwrap_err().contains("too long"));
+        // huge compiled regex is refused
+        let o = ReplaceOpts { find: r"\w{1000}{1000}".into(), replace: "x".into(), regex: true, ..Default::default() };
+        assert!(build_regex(&o).unwrap_err().starts_with("Invalid regular expression"));
     }
 }

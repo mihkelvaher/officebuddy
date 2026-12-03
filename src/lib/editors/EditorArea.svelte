@@ -8,6 +8,7 @@
   import { fileIcon, iconColor } from "./kinds";
   // aliased: `t` is used for tabs in this component
   import { t as tr, escapeHtml } from "$lib/i18n";
+  import { sanitizeHtml } from "$lib/util/sanitize";
 
   function tabMenu(e: MouseEvent, t: EditorTab) {
     e.preventDefault();
@@ -92,9 +93,9 @@
       <h2>{tr("editor.welcome.title")}</h2>
       <p>{tr("editor.welcome.text")}</p>
       <ul>
-        <li>{@html tr("editor.welcome.tip1")}</li>
+        <li>{@html sanitizeHtml(tr("editor.welcome.tip1"))}</li>
         <li>{tr("editor.welcome.tip2")}</li>
-        <li>{@html tr("editor.welcome.tip3", { action: escapeHtml(tr("explorer.menu.index")) })}</li>
+        <li>{@html sanitizeHtml(tr("editor.welcome.tip3", { action: escapeHtml(tr("explorer.menu.index")) }))}</li>
       </ul>
     </div>
   {/if}

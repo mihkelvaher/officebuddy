@@ -170,6 +170,23 @@ const CONTRACT = [
   "4. The agreement is valid from 1 January 2027.",
 ];
 
+const linksTest = `# Links test
+
+Remote image (must be blocked): ![tracker](https://example.com/pixel.png?secret=1)
+
+Inline data image (allowed): ![dot](data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==)
+
+<img src="x" onerror="alert('xss')"> <span style="color:red" onclick="alert(1)">styled span</span>
+
+<svg><circle r="5"/></svg><iframe src="https://example.com"></iframe><form action="https://example.com"><input name="q"></form>
+
+- [Web link](https://example.com/page)
+- [File link](/Users/demo/Documents/Work/Meeting%20notes.md)
+- [Relative link](notes.txt)
+- [Script link](javascript:alert(1))
+- [Mail link](mailto:someone@example.com)
+`;
+
 export function buildFs(): Map<string, FsNode> {
   const fs = new Map<string, FsNode>();
   const dir = (p: string, age = 30) => fs.set(p, { isDir: true, mtime: now - age * day });
@@ -197,6 +214,9 @@ export function buildFs(): Map<string, FsNode> {
   file(`${HOME}/Projects/README.md`, { text: readme }, 9);
   file(`${HOME}/Projects/Conference talk.pptx`, { bin: "pptx", slides, size: 1_240_000 }, 9);
   file(`${HOME}/Projects/notes.txt`, { text: projNotes }, 8);
+  // security / edge-case fixtures (sanitizer, link handling, TOO_LARGE)
+  file(`${HOME}/Projects/Links test.md`, { text: linksTest }, 2);
+  file(`${HOME}/Projects/Huge export.csv`, { text: "", size: 300_000_000 }, 6);
   file(`${HOME}/Projects/Old drafts/draft 1.txt`, { text: "First draft of the talk.\n" }, 90);
   file(`${HOME}/To do.md`, { text: todo }, 0);
   file(`${HOME}/.DS_Store`, { text: "" }, 0);

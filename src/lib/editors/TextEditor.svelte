@@ -25,13 +25,20 @@
   import { ui } from "$lib/stores/ui.svelte";
   import { t, tn } from "$lib/i18n";
   import Icon from "$lib/workbench/Icon.svelte";
-  import { extOf, modLabel } from "$lib/workbench/paths";
+  import { dirname, extOf, modLabel } from "$lib/workbench/paths";
+  import { sanitizeHtml } from "$lib/util/sanitize";
+  import { handleLinkClick } from "$lib/util/links";
+  import { isTooLarge, saveChecked } from "./fileSync";
+  import { countOccurrences } from "./pmText";
+  import TooLarge from "./TooLarge.svelte";
 
   let { tab, active }: { tab: EditorTab; active: boolean } = $props();
 
   let host = $state<HTMLDivElement>();
   let view: EditorView | null = null;
   let saved: Text | null = null;
+  /** disk mtime of the content we loaded / last saved (sent as expectedMtime) */
+  let mtime: number | null = null;
   let loading = $state(true);
   let error = $state<string | null>(null);
   let encoding = $state("utf-8");
@@ -109,8 +116,9 @@
     for (const p of list) {
       for (const h of p.hunks) {
         if (h.status !== "pending" || h.oldText == null || h.newText == null || !h.oldText) continue;
+        // only where the change can actually apply: exactly one match
+        if (countOccurrences(text, h.oldText) !== 1) continue;
         const i = text.indexOf(h.oldText);
-        if (i < 0) continue;
         ranges.push({ from: i, to: i + h.oldText.length, p: p.id, h: h.id, nt: h.newText });
       }
     }
@@ -253,6 +261,7 @@
     try {
       const f = await readTextFile(tab.path);
       encoding = f.encoding;
+      mtime = f.mtime;
       if (view) {
         view.dispatch({ changes: { from: 0, to: view.state.doc.length, insert: f.text } });
         saved = view.state.doc;
@@ -271,15 +280,16 @@
   async function save(): Promise<boolean> {
     if (!view) return false;
     const doc = view.state.doc;
-    try {
-      await writeTextFile(tab.path, doc.toString());
-      saved = doc;
-      workspace.setDirty(tab.id, !view.state.doc.eq(doc));
-      return true;
-    } catch (e) {
-      ui.error(t("editor.err.save"), e);
+    const text = doc.toString();
+    const r = await saveChecked(tab.name, mtime, (exp) => writeTextFile(tab.path, text, exp));
+    if (!r.ok) {
+      if (r.reload) await load();
       return false;
     }
+    mtime = r.mtime;
+    saved = doc;
+    if (view) workspace.setDirty(tab.id, !view.state.doc.eq(doc));
+    return true;
   }
 
   function reveal(loc: Locator) {
@@ -293,9 +303,9 @@
 
   async function renderPreview() {
     if (!view) return;
-    const [{ marked }, DOMPurify] = await Promise.all([import("marked"), import("dompurify")]);
+    const { marked } = await import("marked");
     const raw = await marked.parse(view.state.doc.toString(), { gfm: true, breaks: true });
-    previewHtml = DOMPurify.default.sanitize(raw);
+    previewHtml = sanitizeHtml(raw);
   }
 
   function togglePreview() {
@@ -317,8 +327,11 @@
         getText: () => view?.state.doc.toString() ?? "",
         applyEdit(oldText, newText) {
           if (!view) return false;
-          const i = view.state.doc.toString().indexOf(oldText);
-          if (i < 0 || !oldText) return false;
+          if (!oldText) return false;
+          const text = view.state.doc.toString();
+          // apply only when the text to replace is unambiguous (exactly one occurrence)
+          if (countOccurrences(text, oldText) !== 1) return false;
+          const i = text.indexOf(oldText);
           view.dispatch({ changes: { from: i, to: i + oldText.length, insert: newText } });
           return true;
         },
@@ -370,12 +383,15 @@
       </button>
     {/if}
   </div>
-  {#if error}
+  {#if error && isTooLarge(error)}
+    <TooLarge {tab} />
+  {:else if error}
     <div class="msg">{t("editor.err.open", { error })}</div>
   {/if}
-  <div class="cm-host" class:hidden={preview} bind:this={host}></div>
+  <div class="cm-host" class:hidden={preview || isTooLarge(error)} bind:this={host}></div>
   {#if preview}
-    <div class="md-preview selectable">{@html previewHtml}</div>
+    <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
+    <div class="md-preview selectable" onclick={(e) => handleLinkClick(e, dirname(tab.path))}>{@html previewHtml}</div>
   {/if}
 </div>
 
@@ -474,5 +490,13 @@
   }
   .md-preview :global(a) {
     color: var(--accent);
+    cursor: pointer;
+  }
+  .md-preview :global(img) {
+    max-width: 100%;
+  }
+  .md-preview :global(.img-blocked) {
+    color: var(--fg-2);
+    font-style: italic;
   }
 </style>

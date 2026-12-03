@@ -189,6 +189,20 @@ function entry(p: string): DirEntry {
     indexed: !!rootFor(p) && (n.isDir || SUPPORTED.has(ext)),
   };
 }
+/** Files above this are refused like the real backend does ("TOO_LARGE: …"). */
+const MAX_OPEN_BYTES = 100_000_000;
+function notTooLarge(p: string, n: FsNode) {
+  if (sizeOf(n) > MAX_OPEN_BYTES) throw `TOO_LARGE: ${p} is ${Math.round(sizeOf(n) / 1e6)} MB`;
+}
+/** Optimistic-concurrency check like the real writers: expectedMtime must match the file on disk. */
+function checkMtime(p: string, n: FsNode, expected: unknown) {
+  if (expected != null && expected !== n.mtime) throw `CONFLICT: ${p} was changed on disk`;
+}
+/** Bump mtime by at least 1 ms so a quick second save still differs. */
+function touch(n: FsNode): number {
+  n.mtime = Math.max(Date.now(), n.mtime + 1);
+  return n.mtime;
+}
 function need(p: string): FsNode {
   const n = fs.get(p);
   if (!n) throw `File not found: ${p}`;
@@ -223,13 +237,18 @@ function fsChanged(...dirs: string[]) {
 }
 
 // binary generators -------------------------------------------------------
-async function makeDocx(paras: string[]): Promise<ArrayBuffer> {
-  const { Document, Packer, Paragraph, HeadingLevel, TextRun } = await import("docx");
+/** rich: add a header/footer and a coloured run, so the "parts would be lost" save warning shows. */
+async function makeDocx(paras: string[], rich = false): Promise<ArrayBuffer> {
+  const { Document, Packer, Paragraph, HeadingLevel, TextRun, Header, Footer } = await import("docx");
   const doc = new Document({
     sections: [
       {
+        headers: rich ? { default: new Header({ children: [new Paragraph("Demo Office OÜ — confidential")] }) } : undefined,
+        footers: rich ? { default: new Footer({ children: [new Paragraph("Page footer")] }) } : undefined,
         children: paras.map((p, i) =>
-          i === 0 ? new Paragraph({ text: p, heading: HeadingLevel.HEADING_1 }) : new Paragraph({ children: [new TextRun(p)] }),
+          i === 0
+            ? new Paragraph({ text: p, heading: HeadingLevel.HEADING_1 })
+            : new Paragraph({ children: [new TextRun(rich && i === 1 ? { text: p, color: "C00000" } : p)] }),
         ),
       },
     ],
@@ -566,25 +585,27 @@ const handlers: Record<string, (a: Args) => unknown> = {
   read_text_file: (a) => {
     const n = need(a.path);
     if (n.isDir) throw "Is a folder";
+    notTooLarge(a.path, n);
     if (n.text === undefined) throw "This file is not a text file";
     return { text: n.text, encoding: "utf-8", mtime: n.mtime };
   },
   write_text_file: (a) => {
     const n = need(a.path);
+    checkMtime(a.path, n, a.expectedMtime);
     if (settings.versioning && n.text !== undefined) {
       const v: Version = { id: versionSeq++, path: a.path, size: n.text.length, createdAt: iso(), reason: "save", label: null };
       versions.unshift(v);
       versionText[v.id] = n.text;
     }
     n.text = a.text;
-    n.mtime = Date.now();
-    return n.mtime;
+    return touch(n);
   },
   read_binary_file: async (a) => {
     const n = need(a.path);
+    notTooLarge(a.path, n);
     switch (n.bin) {
       case "docx":
-        return makeDocx(n.paras ?? []);
+        return makeDocx(n.paras ?? [], a.path.includes("Q3 report"));
       case "pdf":
         return makePdf(n.paras ?? []);
       case "png":
@@ -597,12 +618,14 @@ const handlers: Record<string, (a: Args) => unknown> = {
   watch_paths: () => {},
   read_workbook: (a) => {
     const n = need(a.path);
+    notTooLarge(a.path, n);
     if (!n.workbook) throw "Could not read this spreadsheet";
     return structuredClone(n.workbook);
   },
   write_cells: (a) => {
     const n = need(a.path);
     if (!n.workbook) throw "Could not write this spreadsheet";
+    checkMtime(a.path, n, a.expectedMtime);
     for (const c of a.changes as CellChange[]) {
       const sheet = n.workbook.sheets.find((s) => s.name === c.sheet);
       if (!sheet) continue;
@@ -616,8 +639,7 @@ const handlers: Record<string, (a: Args) => unknown> = {
       if (c.formula) sheet.formulas[c.cell] = c.formula;
       else delete sheet.formulas[c.cell];
     }
-    n.mtime = Date.now();
-    return n.mtime;
+    return touch(n);
   },
   read_slides: (a) => {
     const n = need(a.path);
@@ -830,6 +852,15 @@ const handlers: Record<string, (a: Args) => unknown> = {
   "plugin:opener|open_url": (a) => console.info("[devmock] open url", a.url),
   "plugin:opener|open_path": () => {},
   "plugin:opener|reveal_item_in_dir": () => {},
+};
+
+// Test hook: simulate another program changing a file on disk (→ CONFLICT on the next save).
+(window as unknown as { __devmock: unknown }).__devmock = {
+  touchFile(path: string, text?: string) {
+    const n = need(path);
+    if (text !== undefined && n.text !== undefined) n.text = text;
+    return touch(n);
+  },
 };
 
 mockWindows("main");

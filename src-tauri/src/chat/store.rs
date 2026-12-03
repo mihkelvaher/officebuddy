@@ -75,7 +75,10 @@ pub fn set_flags(conn: &Connection, id: &str, pinned: bool, archived: bool) -> r
 }
 
 pub fn delete_conversation(conn: &Connection, id: &str) -> rusqlite::Result<()> {
-    conn.execute("DELETE FROM messages_fts WHERE conversation_id = ?1", [id])?;
+    conn.execute(
+        "DELETE FROM messages_fts WHERE rowid IN (SELECT fts_rowid FROM messages WHERE conversation_id = ?1 AND fts_rowid IS NOT NULL)",
+        [id],
+    )?;
     conn.execute("DELETE FROM messages WHERE conversation_id = ?1", [id])?;
     conn.execute("DELETE FROM conversations WHERE id = ?1", [id])?;
     Ok(())
@@ -102,19 +105,38 @@ pub fn insert_message(conn: &Connection, id: &str, conv: &str, role: &str, conte
     Ok(created)
 }
 
+fn delete_message_fts(conn: &Connection, id: &str) -> rusqlite::Result<()> {
+    conn.execute(
+        "DELETE FROM messages_fts WHERE rowid = (SELECT fts_rowid FROM messages WHERE id = ?1)",
+        [id],
+    )?;
+    conn.execute("UPDATE messages SET fts_rowid = NULL WHERE id = ?1 AND fts_rowid IS NOT NULL", [id])?;
+    Ok(())
+}
+
+/// (Re)index a message for history search. Does nothing if the message (or its conversation)
+/// no longer exists, e.g. the conversation was deleted while the assistant was answering.
 pub fn index_message_fts(conn: &Connection, id: &str, conv: &str, content: &str, norm: &str) -> rusqlite::Result<()> {
-    conn.execute("DELETE FROM messages_fts WHERE message_id = ?1", [id])?;
+    let exists = conn
+        .query_row("SELECT 1 FROM messages WHERE id = ?1 AND conversation_id = ?2", params![id, conv], |_| Ok(()))
+        .optional()?
+        .is_some();
+    if !exists {
+        return Ok(());
+    }
+    delete_message_fts(conn, id)?;
     if !content.trim().is_empty() {
         conn.execute(
             "INSERT INTO messages_fts (content, norm, conversation_id, message_id) VALUES (?1,?2,?3,?4)",
             params![content, norm, conv, id],
         )?;
+        conn.execute("UPDATE messages SET fts_rowid = ?2 WHERE id = ?1", params![id, conn.last_insert_rowid()])?;
     }
     Ok(())
 }
 
 pub fn delete_message(conn: &Connection, id: &str) -> rusqlite::Result<()> {
-    conn.execute("DELETE FROM messages_fts WHERE message_id = ?1", [id])?;
+    delete_message_fts(conn, id)?;
     conn.execute("DELETE FROM messages WHERE id = ?1", [id])?;
     Ok(())
 }
@@ -327,7 +349,7 @@ pub fn test_db() -> Connection {
     c.execute_batch(
         "CREATE TABLE roots (id INTEGER PRIMARY KEY, path TEXT NOT NULL UNIQUE, added_at TEXT NOT NULL, enabled INTEGER NOT NULL DEFAULT 1);
          CREATE TABLE conversations (id TEXT PRIMARY KEY, title TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, pinned INTEGER NOT NULL DEFAULT 0, archived INTEGER NOT NULL DEFAULT 0);
-         CREATE TABLE messages (id TEXT PRIMARY KEY, conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE, ord INTEGER NOT NULL, role TEXT NOT NULL, content TEXT NOT NULL, payload TEXT, created_at TEXT NOT NULL, embedding BLOB);
+         CREATE TABLE messages (id TEXT PRIMARY KEY, conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE, ord INTEGER NOT NULL, role TEXT NOT NULL, content TEXT NOT NULL, payload TEXT, created_at TEXT NOT NULL, embedding BLOB, fts_rowid INTEGER);
          CREATE VIRTUAL TABLE messages_fts USING fts5(content, norm, conversation_id UNINDEXED, message_id UNINDEXED, tokenize='unicode61 remove_diacritics 0');
          CREATE TABLE memories (id INTEGER PRIMARY KEY, text TEXT NOT NULL, created_at TEXT NOT NULL, source TEXT);
          CREATE TABLE glossary (id INTEGER PRIMARY KEY, term TEXT NOT NULL UNIQUE COLLATE NOCASE, definition TEXT NOT NULL, aliases TEXT, created_at TEXT NOT NULL);",
@@ -368,6 +390,30 @@ mod tests {
         assert_eq!(list[0].preview, "Valmis");
         delete_conversation(&c, &conv.id).unwrap();
         assert!(list_conversations(&c, true).unwrap().is_empty());
+    }
+
+    #[test]
+    fn message_fts_keyed_by_rowid() {
+        let c = test_db();
+        let fts = |c: &Connection| -> i64 { c.query_row("SELECT count(*) FROM messages_fts", [], |r| r.get(0)).unwrap() };
+        let a = create_conversation(&c, "").unwrap();
+        let b = create_conversation(&c, "").unwrap();
+        insert_message(&c, "m1", &a.id, "user", "tere", &Payload::default()).unwrap();
+        insert_message(&c, "m2", &b.id, "user", "head aega", &Payload::default()).unwrap();
+        index_message_fts(&c, "m1", &a.id, "tere", "tere").unwrap();
+        index_message_fts(&c, "m1", &a.id, "tere jälle", "tere jälle").unwrap(); // re-index replaces
+        index_message_fts(&c, "m2", &b.id, "head aega", "head aeg").unwrap();
+        assert_eq!(fts(&c), 2);
+        let rid: i64 = c.query_row("SELECT fts_rowid FROM messages WHERE id='m1'", [], |r| r.get(0)).unwrap();
+        let content: String = c.query_row("SELECT content FROM messages_fts WHERE rowid = ?1", [rid], |r| r.get(0)).unwrap();
+        assert_eq!(content, "tere jälle");
+        delete_conversation(&c, &a.id).unwrap();
+        assert_eq!(fts(&c), 1);
+        // conversation deleted during a run: indexing the vanished message is a no-op
+        index_message_fts(&c, "m1", &a.id, "hilja", "hilja").unwrap();
+        assert_eq!(fts(&c), 1);
+        delete_message(&c, "m2").unwrap();
+        assert_eq!(fts(&c), 0);
     }
 
     #[test]

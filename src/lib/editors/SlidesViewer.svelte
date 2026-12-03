@@ -1,4 +1,6 @@
 <script lang="ts">
+  import { isTooLarge } from "./fileSync";
+  import TooLarge from "./TooLarge.svelte";
   import { onMount, tick } from "svelte";
   import { openWithOs, readSlides, type Slide } from "$lib/api";
   import { workspace, type EditorTab, type Locator } from "$lib/stores/workspace.svelte";
@@ -90,7 +92,9 @@
     </button>
   </div>
   <div class="scroll selectable" bind:this={scroller}>
-    {#if error}
+    {#if error && isTooLarge(error)}
+      <TooLarge {tab} />
+    {:else if error}
       <div class="msg">{t("editor.slides.err", { error })}</div>
     {:else if loading}
       <div class="msg muted">{t("editor.opening")}</div>

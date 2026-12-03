@@ -40,9 +40,26 @@ pub fn skip_dir(path: &Path, name: &str) -> bool {
     false
 }
 
+/// Files that typically hold credentials or keys (never indexed, never shown to the assistant).
+pub fn is_secret_file(name: &str) -> bool {
+    let n = name.to_ascii_lowercase();
+    const EXACT: &[&str] = &[".npmrc", ".netrc", "_netrc", ".git-credentials", ".pgpass", ".htpasswd", "known_hosts", "authorized_keys"];
+    const EXTS: &[&str] = &[".pem", ".key", ".p12", ".pfx", ".jks", ".keystore", ".kdbx", ".ppk", ".gpg", ".asc", ".ovpn"];
+    n.starts_with(".env")
+        || n.starts_with("id_rsa")
+        || n.starts_with("id_dsa")
+        || n.starts_with("id_ecdsa")
+        || n.starts_with("id_ed25519")
+        || (n.starts_with("credentials") && n.ends_with(".json"))
+        || n.starts_with("client_secret") && n.ends_with(".json")
+        || n == "credentials"
+        || EXACT.contains(&n.as_str())
+        || EXTS.iter().any(|e| n.ends_with(e))
+}
+
 /// Name/type/size rules for a file (size `None` = unknown, not checked).
 pub fn accept_file(name: &str, size: Option<u64>) -> bool {
-    if name.starts_with('.') || name.starts_with("~$") {
+    if name.starts_with('.') || name.starts_with("~$") || is_secret_file(name) {
         return false;
     }
     let ext = ext_of(Path::new(name));
@@ -60,7 +77,7 @@ pub fn excluded_under(root: &Path, path: &Path) -> bool {
         if i + 1 < comps.len() && skip_dir(&cur, &name) {
             return true;
         }
-        if i + 1 == comps.len() && name.starts_with('.') {
+        if i + 1 == comps.len() && (name.starts_with('.') || is_secret_file(&name)) {
             return true;
         }
     }
@@ -196,7 +213,7 @@ pub fn sync_scope(
     data_dir: &Path,
     stop: &dyn Fn() -> bool,
 ) -> anyhow::Result<SyncStats> {
-    let mut stats = SyncStats::default();
+    let stats = SyncStats::default();
     if !root.is_dir() {
         return Ok(stats);
     }
@@ -205,10 +222,17 @@ pub fn sync_scope(
         return Ok(stats);
     }
     let scope_s = scope.to_string_lossy().into_owned();
+    // Retried as a whole while the database is busy (the walk above is not repeated).
+    crate::indexer::process::retry_busy(|| apply_scope(conn, lang, root_id, root, &scope_s, &found))
+}
+
+fn apply_scope(conn: &Connection, lang: &LangRegistry, root_id: i64, root: &Path, scope_s: &str, found: &[Found]) -> anyhow::Result<SyncStats> {
+    let mut stats = SyncStats::default();
     let prefix = format!("{}{}", scope_s.trim_end_matches(['/', '\\']), std::path::MAIN_SEPARATOR);
+    let tx = crate::indexer::process::write_tx(conn)?;
     let mut existing: HashMap<String, (i64, i64, i64)> = HashMap::new();
     {
-        let mut st = conn.prepare(
+        let mut st = tx.prepare(
             "SELECT id, path, size, mtime FROM files
              WHERE root_id = ?1 AND (path = ?2 OR substr(path, 1, ?3) = ?4)",
         )?;
@@ -217,8 +241,7 @@ pub fn sync_scope(
             existing.insert(r.get(1)?, (r.get(0)?, r.get(2)?, r.get(3)?));
         }
     }
-    let tx = conn.unchecked_transaction()?;
-    for f in &found {
+    for f in found {
         match existing.remove(&f.path) {
             Some((id, size, mtime)) => {
                 if size != f.size || mtime != f.mtime {
@@ -285,5 +308,10 @@ mod tests {
         assert!(excluded_under(root, Path::new("/r/.git/x.txt")));
         assert!(!excluded_under(root, Path::new("/r/a/b.txt")));
         assert!(excluded_under(root, Path::new("/elsewhere/b.txt")));
+        for secret in ["id_rsa", "id_ed25519.pub", "server.PEM", "my.key", "credentials-prod.json", ".npmrc", ".netrc", ".git-credentials", ".env.local"] {
+            assert!(is_secret_file(secret), "{secret}");
+            assert!(excluded_under(root, &Path::new("/r/a").join(secret)), "{secret}");
+        }
+        assert!(!is_secret_file("keynote.txt") && !is_secret_file("credentials.docx"));
     }
 }

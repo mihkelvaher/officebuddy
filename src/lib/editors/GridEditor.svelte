@@ -6,6 +6,9 @@
   import { isEditable } from "./kinds";
   import { colName, detectDelimiter, display, parseCsv, parseInput, parseRef, recalcSheet, ref, serializeCsv, toTsv } from "./sheet";
   import { extOf, modKey } from "$lib/workbench/paths";
+  import { fileMtime, isTooLarge, saveChecked } from "./fileSync";
+  import TooLarge from "./TooLarge.svelte";
+  import { countOccurrences } from "./pmText";
   import { t, tn } from "$lib/i18n";
 
   let { tab, active }: { tab: EditorTab; active: boolean } = $props();
@@ -27,6 +30,8 @@
   let delim = ",";
   let eol = "\n";
   let changes = new Map<string, CellChange>();
+  /** disk mtime of the loaded / last saved file (sent as expectedMtime) */
+  let mtime: number | null = null;
 
   let anchor = $state({ r: 0, c: 0 });
   let focus = $state({ r: 0, c: 0 });
@@ -97,12 +102,15 @@
     try {
       if (isCsv) {
         const f = await readTextFile(tab.path);
+        mtime = f.mtime;
         delim = detectDelimiter(f.text, ext);
         eol = f.text.includes("\r\n") ? "\r\n" : "\n";
         const rows = parseCsv(f.text, delim).map((r) => r.map((v) => (v === "" ? null : (v as CellValue))));
         sheets = [{ name: tab.name.replace(/\.[^.]+$/, ""), rows, formulas: {} }];
       } else {
+        const mt = await fileMtime(tab.path);
         const wb = await readWorkbook(tab.path);
+        mtime = mt;
         sheets = wb.sheets.length ? wb.sheets : [{ name: "Sheet1", rows: [], formulas: {} }];
       }
       changes = new Map();
@@ -121,23 +129,27 @@
       return false;
     }
     if (editing) commitEdit(0, 0);
-    try {
-      if (isCsv) {
-        await writeTextFile(tab.path, serializeCsv(sheets[0].rows, delim, eol));
-      } else {
-        if (!changes.size) {
-          workspace.setDirty(tab.id, false);
-          return true;
-        }
-        await writeCells(tab.path, [...changes.values()]);
+    let write: (exp: number | null) => Promise<number>;
+    if (isCsv) {
+      const text = serializeCsv(sheets[0].rows, delim, eol);
+      write = (exp) => writeTextFile(tab.path, text, exp);
+    } else {
+      if (!changes.size) {
+        workspace.setDirty(tab.id, false);
+        return true;
       }
-      changes = new Map();
-      workspace.setDirty(tab.id, false);
-      return true;
-    } catch (e) {
-      ui.error(t("editor.err.save"), e);
+      const list = [...changes.values()];
+      write = (exp) => writeCells(tab.path, list, exp);
+    }
+    const r = await saveChecked(tab.name, mtime, write);
+    if (!r.ok) {
+      if (r.reload) await load();
       return false;
     }
+    mtime = r.mtime;
+    changes = new Map();
+    workspace.setDirty(tab.id, false);
+    return true;
   }
 
   // ── mutation ──
@@ -424,19 +436,25 @@
           return true;
         },
         applyEdit(oldText, newText) {
-          // plain text edit: replace in the first cell that contains it
+          // plain text edit: only when exactly one cell contains the text, exactly once
+          if (!oldText) return false;
+          let hit: { i: number; r: number; c: number; s: string } | null = null;
+          let n = 0;
           for (let i = 0; i < sheets.length; i++) {
             const rows = sheets[i].rows;
             for (let r = 0; r < rows.length; r++)
               for (let c = 0; c < rows[r].length; c++) {
                 const s = display(rows[r][c]);
-                if (oldText && s.includes(oldText)) {
-                  setCell(i, r, c, s.replace(oldText, newText), null);
-                  return true;
-                }
+                const k = countOccurrences(s, oldText);
+                if (!k) continue;
+                n += k;
+                if (n > 1) return false;
+                hit = { i, r, c, s };
               }
           }
-          return false;
+          if (!hit) return false;
+          setCell(hit.i, hit.r, hit.c, hit.s.replace(oldText, () => newText), null);
+          return true;
         },
         reveal,
         save,
@@ -457,7 +475,9 @@
 </script>
 
 <div class="grid-editor">
-  {#if error}
+  {#if error && isTooLarge(error)}
+    <TooLarge {tab} />
+  {:else if error}
     <div class="msg">{t("editor.grid.err.open", { error })}</div>
   {:else if loading}
     <div class="msg muted">{t("editor.opening")}</div>

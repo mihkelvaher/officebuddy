@@ -212,3 +212,49 @@ fn estimate_is_monotonic() {
     assert!(super::commands::estimate_seconds(10, 1_000_000) > super::commands::estimate_seconds(1, 1000));
     let _ = Path::new("");
 }
+
+#[test]
+fn batch_commit_isolates_failures_and_waits_for_busy_db() {
+    let f = Fixture::new();
+    f.write("b/one.txt", "alpha words here");
+    f.write("b/two.txt", "beta words here");
+    f.write("b/three.txt", "gamma words here");
+    let id = f.add("b");
+    f.sync(id, "b");
+    let conn = f.db.lock();
+    let batch = process::next_pending_batch(&conn, 25).unwrap();
+    assert_eq!(batch.len(), 3);
+    let items: Vec<(process::Pending, process::Prepared)> = batch
+        .into_iter()
+        .map(|p| {
+            let prep = if p.name == "two.txt" {
+                process::Prepared::Failed("broken".into())
+            } else {
+                let text = std::fs::read_to_string(&p.path).unwrap();
+                process::Prepared::Chunks(process::prepare_chunks(&f.lang, vec![(text, None)]))
+            };
+            (p, prep)
+        })
+        .collect();
+    // Another connection holds the write lock for a moment: BEGIN IMMEDIATE waits/retries
+    // instead of failing the files.
+    let other = crate::db::open_secondary(&f.data.join("t.sqlite")).unwrap();
+    other.execute_batch("PRAGMA busy_timeout=0; BEGIN IMMEDIATE;").unwrap();
+    conn.execute_batch("PRAGMA busy_timeout=0").unwrap();
+    let releaser = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        other.execute_batch("COMMIT").unwrap();
+    });
+    let stored = process::retry_busy(|| process::commit_text_batch(&conn, &items)).unwrap();
+    releaser.join().unwrap();
+    conn.execute_batch("PRAGMA busy_timeout=5000").unwrap();
+    assert_eq!(stored.iter().filter(|s| **s).count(), 2);
+    drop(conn);
+    assert_eq!(f.count("SELECT count(*) FROM files WHERE status = 'text'"), 2);
+    assert_eq!(f.count("SELECT count(*) FROM files WHERE status = 'error' AND error = 'broken'"), 1);
+    assert_eq!(f.search("gamma").len(), 1);
+    // busy errors are recognized
+    let e: anyhow::Error = rusqlite::Error::SqliteFailure(rusqlite::ffi::Error::new(5), None).into();
+    assert!(process::is_busy(&e));
+    assert!(!process::is_busy(&anyhow::anyhow!("other")));
+}

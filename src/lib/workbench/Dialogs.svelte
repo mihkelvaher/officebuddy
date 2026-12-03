@@ -7,7 +7,7 @@
 
   $effect(() => {
     if (ui.dialog && box) {
-      tick().then(() => box?.querySelector<HTMLButtonElement>("button.primary, button.danger")?.focus());
+      tick().then(() => (box?.querySelector<HTMLButtonElement>("button.primary") ?? box?.querySelector<HTMLButtonElement>("button.danger"))?.focus());
     }
   });
 

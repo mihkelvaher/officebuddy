@@ -15,6 +15,56 @@ use tokio_util::sync::CancellationToken;
 
 pub const MAX_TURNS: usize = 8;
 
+/// Conservative chars per token for Estonian/English text with small-model tokenizers.
+pub const CHARS_PER_TOKEN: f32 = 2.5;
+/// Chat-template tokens (role markers, tool-call wrapping) not visible in the message JSON.
+pub const TEMPLATE_OVERHEAD_TOKENS: usize = 300;
+
+/// How the model's context window is split for one run.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Budget {
+    pub max_tokens: u32,
+    /// Size (chars / JSON bytes) all messages may take.
+    pub prompt_chars: usize,
+    pub attach: prompt::AttachCaps,
+    /// Largest tool result put into the messages.
+    pub tool_result_chars: usize,
+}
+
+impl Budget {
+    /// `tools_chars` = serialized size of the tool JSON schemas sent with each request.
+    pub fn new(chat_context: u32, tools_chars: usize) -> Self {
+        // the server is started with at least 2048 (runtime::chat_args)
+        let ctx = chat_context.max(2048) as usize;
+        let max_tokens = (ctx / 4).clamp(512, 2048);
+        let avail_tokens = ctx.saturating_sub(max_tokens + TEMPLATE_OVERHEAD_TOKENS);
+        let prompt_chars = ((avail_tokens as f32 * CHARS_PER_TOKEN) as usize).saturating_sub(tools_chars).max(1500);
+        Self {
+            max_tokens: max_tokens as u32,
+            prompt_chars,
+            attach: prompt::AttachCaps { selection: prompt_chars / 4, file: prompt_chars * 35 / 100, total: prompt_chars / 2 },
+            tool_result_chars: (prompt_chars * 30 / 100).clamp(600, tools::RESULT_CAP + 200),
+        }
+    }
+}
+
+/// llama-server rejects prompts longer than its context with HTTP 400
+/// ("the request exceeds the available context size …").
+pub fn is_context_error(e: &str) -> bool {
+    let l = e.to_lowercase();
+    (l.contains("http 400") || l.contains("400")) && (l.contains("context") || l.contains("exceed"))
+}
+
+/// Tool result as put into the model's messages: capped to fit, then wrapped.
+pub fn tool_message_content(name: &str, text: &str, cap: usize, boundary: &str) -> String {
+    let t = if text.chars().count() > cap {
+        format!("{}\n[Result shortened to fit the model's context. Read less at a time (offset/limit).]", prompt::truncate_chars(text, cap))
+    } else {
+        text.to_string()
+    };
+    prompt::wrap_tool_result(name, &t, boundary)
+}
+
 pub struct RunInput {
     pub conversation_id: String,
     pub user_message_id: String,
@@ -86,8 +136,10 @@ pub async fn run(state: Arc<AppState>, input: RunInput, channel: Channel<ChatEve
     let aid = input.assistant_id.clone();
     send(&channel, ChatEvent::AssistantStart { message_id: aid.clone() });
     let settings = state.settings();
-    let budget = (settings.chat_context as usize).max(2048) * 3;
-    let max_tokens = (settings.chat_context / 4).clamp(512, 2048);
+    let tools_chars: usize = tools::tool_schemas(&input.docs).iter().map(|t| t.to_string().len()).sum();
+    let budget = Budget::new(settings.chat_context, tools_chars);
+    let max_tokens = budget.max_tokens;
+    let boundary = prompt::new_boundary();
 
     // ── build context (short DB lock) ──
     let (memories, glossary, raw) = {
@@ -114,12 +166,13 @@ pub async fn run(state: Arc<AppState>, input: RunInput, channel: Channel<ChatEve
         prompt::open_files_block(&input.docs),
         &chrono::Local::now().format("%Y-%m-%d").to_string(),
     );
-    let user = prompt::user_content(&input.text, &input.context, &input.docs);
-    let hist_budget = budget.saturating_sub(system.len() + user.len() + max_tokens as usize * 3).max(1500);
+    let user = prompt::user_content(&input.text, &input.context, &input.docs, budget.attach, &boundary);
+    let hist_budget = budget.prompt_chars.saturating_sub(system.len() + user.len()).max(300);
     let turns = history_turns(&raw, &input.user_message_id);
     let mut messages = vec![json!({"role":"system","content":system})];
     messages.extend(prompt::trim_history(&turns, hist_budget));
     messages.push(json!({"role":"user","content":user}));
+    let mut retried_context = false;
 
     let mut ctx = ToolCtx::new(state.clone(), input.conversation_id.clone(), aid.clone(), input.docs);
     let mut content_all = String::new();
@@ -132,7 +185,7 @@ pub async fn run(state: Arc<AppState>, input: RunInput, channel: Channel<ChatEve
         if cancel.is_cancelled() {
             break;
         }
-        prompt::compact_loop(&mut messages, budget.saturating_sub(max_tokens as usize * 3), 2);
+        prompt::compact_loop(&mut messages, budget.prompt_chars, 2);
         let tools = if turn + 1 == MAX_TURNS { vec![] } else { tools::tool_schemas(&ctx.docs) };
         let req = ChatRequest { messages: messages.clone(), tools, temperature: Some(settings.chat_temperature), max_tokens: Some(max_tokens) };
         let ch = channel.clone();
@@ -151,7 +204,24 @@ pub async fn run(state: Arc<AppState>, input: RunInput, channel: Channel<ChatEve
                 let _ = ch.send(ChatEvent::ReasoningDelta { message_id: mid.clone(), text: t });
             }
         };
-        let resp = match state.llm.chat(req, cancel.clone(), &mut on_delta).await {
+        let mut resp = state.llm.chat(req, cancel.clone(), &mut on_delta).await;
+        if let Err(e) = &resp {
+            if !retried_context && !cancel.is_cancelled() && is_context_error(&e.to_string()) {
+                // Our estimate was off for this model: retry once with much less context.
+                retried_context = true;
+                log::warn!("chat: context exceeded, retrying with aggressive compaction: {e}");
+                // the current user message is the last one (history before it may have been dropped)
+                if let Some(user_idx) = messages.iter().rposition(|m| m["role"] == "user") {
+                    let user = prompt::user_content(&input.text, &input.context, &ctx.docs, budget.attach.halved(), &boundary);
+                    messages[user_idx]["content"] = json!(user);
+                }
+                prompt::compact_aggressive(&mut messages, budget.prompt_chars * 2 / 3);
+                let tools = if turn + 1 == MAX_TURNS { vec![] } else { tools::tool_schemas(&ctx.docs) };
+                let req = ChatRequest { messages: messages.clone(), tools, temperature: Some(settings.chat_temperature), max_tokens: Some(max_tokens) };
+                resp = state.llm.chat(req, cancel.clone(), &mut on_delta).await;
+            }
+        }
+        let resp = match resp {
             Ok(r) => r,
             Err(e) => {
                 if !cancel.is_cancelled() {
@@ -222,12 +292,14 @@ pub async fn run(state: Arc<AppState>, input: RunInput, channel: Channel<ChatEve
             info.result = Some(out.text.clone());
             info.is_error = Some(out.is_error);
             send(&channel, ChatEvent::ToolEnd { message_id: aid.clone(), call: info.clone() });
-            messages.push(json!({"role": "tool", "tool_call_id": id, "name": name, "content": out.text}));
+            messages.push(json!({"role": "tool", "tool_call_id": id, "name": name, "content": tool_message_content(&name, &out.text, budget.tool_result_chars, &boundary)}));
             infos.push(info);
             {
                 let db = state.db.lock();
-                let tp = Payload { tool_call_id: Some(id.clone()), name: Some(name.clone()), is_error: Some(out.is_error), ..Default::default() };
-                let _ = store::insert_message(&db, &store::new_id(), &input.conversation_id, "tool", &out.text, &tp);
+                if matches!(store::get_conversation(&db, &input.conversation_id), Ok(Some(_))) {
+                    let tp = Payload { tool_call_id: Some(id.clone()), name: Some(name.clone()), is_error: Some(out.is_error), ..Default::default() };
+                    let _ = store::insert_message(&db, &store::new_id(), &input.conversation_id, "tool", &out.text, &tp);
+                }
             }
             let new_props: Vec<EditProposal> = std::mem::take(&mut ctx.new_proposals);
             if !new_props.is_empty() {
@@ -245,8 +317,13 @@ pub async fn run(state: Arc<AppState>, input: RunInput, channel: Channel<ChatEve
     }
 
     // ── finish ──
-    let keep = !content_all.trim().is_empty() || !infos.is_empty();
-    if keep {
+    // The user may have deleted the conversation while the assistant was answering: then
+    // nothing is written back (no FTS rows, no title, no embeddings for vanished messages).
+    let conv_exists = matches!(store::get_conversation(&state.db.lock(), &input.conversation_id), Ok(Some(_)));
+    let keep = conv_exists && (!content_all.trim().is_empty() || !infos.is_empty());
+    if !conv_exists {
+        log::info!("chat: conversation {} was deleted during the run; result discarded", input.conversation_id);
+    } else if keep {
         let mut p = Payload {
             tool_calls: (!infos.is_empty()).then(|| infos.clone()),
             proposals: (!ctx.proposals.is_empty()).then(|| ctx.proposals.clone()),
@@ -299,6 +376,64 @@ pub async fn run(state: Arc<AppState>, input: RunInput, channel: Channel<ChatEve
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// chat_context 4096, an attached large open file and two full read_file results: what is sent
+    /// (messages + tool schemas + template overhead + answer room) fits the window at 2.5 chars/token.
+    #[test]
+    fn budget_4096_with_large_file_and_two_reads() {
+        let docs = vec![OpenDoc {
+            path: "/docs/leping.md".into(),
+            kind: "markdown".into(),
+            text: "Käesolev leping sõlmitakse poolte vahel. ".repeat(2000),
+            editable: true,
+            active: true,
+            dirty: false,
+        }];
+        let tools_chars: usize = tools::tool_schemas(&docs).iter().map(|t| t.to_string().len()).sum();
+        let b = Budget::new(4096, tools_chars);
+        let window_chars = (4096.0 * CHARS_PER_TOKEN) as usize;
+        let fits = |m: &[serde_json::Value]| {
+            prompt::messages_size(m) + tools_chars + ((b.max_tokens as usize + TEMPLATE_OVERHEAD_TOKENS) as f32 * CHARS_PER_TOKEN) as usize
+                <= window_chars
+        };
+        assert!(b.attach.file < b.prompt_chars / 2 && b.attach.selection <= b.prompt_chars / 4);
+        let boundary = prompt::new_boundary();
+        let system = prompt::system_message(None, None, prompt::open_files_block(&docs), "2026-01-01");
+        let ctx = vec![ContextItem { kind: "file".into(), path: docs[0].path.clone(), text: None, label: "leping.md".into() }];
+        let user = prompt::user_content("Tee kokkuvõte", &ctx, &docs, b.attach, &boundary);
+        let turns = vec![prompt::HistTurn { user: "vana küsimus ".repeat(300), assistant: "vana vastus ".repeat(300), ..Default::default() }];
+        let hist_budget = b.prompt_chars.saturating_sub(system.len() + user.len()).max(300);
+        let mut messages = vec![json!({"role":"system","content":system})];
+        messages.extend(prompt::trim_history(&turns, hist_budget));
+        messages.push(json!({"role":"user","content":user}));
+        prompt::compact_loop(&mut messages, b.prompt_chars, 2);
+        assert!(fits(&messages), "turn 1: {}", prompt::messages_size(&messages));
+        let read_result = tools::paged_lines(&"Rida tekstiga, milles on üsna palju sõnu ja numbreid 12345.\n".repeat(400), None, None);
+        assert!(read_result.len() > 3500);
+        for (i, path) in ["/docs/a.txt", "/docs/b.txt"].iter().enumerate() {
+            let args = json!({"path": path}).to_string();
+            messages.push(json!({"role":"assistant","content":"","tool_calls":[{"id":format!("c{i}"),"type":"function","function":{"name":"read_file","arguments":args}}]}));
+            messages.push(json!({"role":"tool","tool_call_id":format!("c{i}"),"name":"read_file",
+                "content": tool_message_content("read_file", &read_result, b.tool_result_chars, &boundary)}));
+            prompt::compact_loop(&mut messages, b.prompt_chars, 2);
+            assert!(fits(&messages), "turn {}: {} budget {} {:?}", i + 2, prompt::messages_size(&messages), b.prompt_chars, messages.iter().map(|m| m.to_string().len()).collect::<Vec<_>>());
+        }
+        // the newest read result is still there (shortened, not omitted)
+        let last = messages.last().unwrap()["content"].as_str().unwrap();
+        assert!(last.contains("1| Rida tekstiga"), "{last}");
+        // aggressive retry shrinks further
+        let before = prompt::messages_size(&messages);
+        prompt::compact_aggressive(&mut messages, b.prompt_chars * 2 / 3);
+        assert!(prompt::messages_size(&messages) <= (b.prompt_chars * 2 / 3).max(before / 2) );
+    }
+
+    #[test]
+    fn context_errors() {
+        assert!(is_context_error("AI engine error (HTTP 400): the request exceeds the available context size, try increasing it"));
+        assert!(is_context_error("AI engine error (HTTP 400): input is too large to process. increase the physical batch size or context"));
+        assert!(!is_context_error("AI engine error (HTTP 500): no scripted answer left"));
+        assert!(!is_context_error("connection refused"));
+    }
 
     #[test]
     fn titles() {

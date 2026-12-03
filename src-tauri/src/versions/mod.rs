@@ -217,6 +217,16 @@ pub fn snapshot(
     Ok(if result.created { result.version } else { None })
 }
 
+/// Snapshot before a save. Returns the stored snapshot file that holds the file's current bytes
+/// (new or an identical earlier one), or None when no such snapshot is kept.
+pub fn backup(state: &AppState, path: &Path, reason: &str) -> Result<Option<PathBuf>> {
+    let result = capture(state, path, reason, None)?;
+    Ok(match result.version {
+        Some(v) => Some(lookup(state, v.id)?.1).filter(|p| p.is_file()),
+        None => None,
+    })
+}
+
 /// All versions of `path`, newest first.
 pub fn list(state: &AppState, path: &Path) -> Result<Vec<Version>> {
     let key = path_key(path)?;

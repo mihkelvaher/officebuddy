@@ -375,4 +375,11 @@ export const en: Record<string, string> = {
   "glossary.empty": "The glossary is empty.",
   "glossary.noMatch": "Nothing matches.",
   "glossary.deleteConfirm": "Delete “{term}” from the glossary?",
+
+  "md.imageBlocked": "[image not loaded]",
+  "link.open.title": "Open this link in your browser?",
+  "link.open.text": "{url}\n\nOnly open links you trust.",
+  "link.open.ok": "Open Link",
+  "link.open.err": "Could not open the link",
+  "link.blocked": "This kind of link can't be opened from here.",
 };

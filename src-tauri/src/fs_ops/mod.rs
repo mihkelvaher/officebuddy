@@ -236,6 +236,7 @@ pub struct TextFile {
 #[tauri::command(async)]
 pub fn read_text_file(path: String) -> CmdResult<TextFile> {
     let path = Path::new(&path);
+    io::check_read_size(path, io::MAX_TEXT_READ)?;
     let (text, encoding) = io::read_text(path)?;
     Ok(TextFile {
         text,
@@ -244,11 +245,13 @@ pub fn read_text_file(path: String) -> CmdResult<TextFile> {
     })
 }
 
-pub(crate) fn before_save(state: &AppState, path: &Path) -> anyhow::Result<()> {
+/// Version snapshot before a save. Returns the snapshot holding the current bytes (the save
+/// then writes in place, see [`io::save_file`]), or None (versioning off / new file).
+pub(crate) fn before_save(state: &AppState, path: &Path) -> anyhow::Result<Option<PathBuf>> {
     if state.settings.read().versioning && path.try_exists()? {
-        versions::snapshot(state, path, "save", None)?;
+        return versions::backup(state, path, "save");
     }
-    Ok(())
+    Ok(None)
 }
 
 #[tauri::command(async)]
@@ -256,24 +259,33 @@ pub fn write_text_file(
     state: State<'_, Arc<AppState>>,
     path: String,
     text: String,
+    expected_mtime: Option<i64>,
 ) -> CmdResult<i64> {
-    Ok(write_text_at(&state, Path::new(&path), &text)?)
+    Ok(write_text_checked(&state, Path::new(&path), &text, expected_mtime)?)
 }
 
 /// Save text keeping the file's encoding/BOM (version snapshot first). Returns the new mtime.
 pub fn write_text_at(state: &AppState, path: &Path, text: &str) -> anyhow::Result<i64> {
+    write_text_checked(state, path, text, None)
+}
+
+/// [`write_text_at`] that first checks the file still has mtime `expected_mtime` (±1 s);
+/// otherwise fails with an error starting with "CONFLICT:".
+pub fn write_text_checked(state: &AppState, path: &Path, text: &str, expected_mtime: Option<i64>) -> anyhow::Result<i64> {
     let _guard = FILE_CHANGES.lock();
+    io::check_expected_mtime(path, expected_mtime)?;
     let encoding = if path.try_exists()? {
         io::TextEncoding::detect(&fs::read(path)?)
     } else {
         io::TextEncoding::detect(&[])
     };
-    before_save(state, path)?;
-    io::atomic_write(path, |out| encoding.write(text, out))
+    let backup = before_save(state, path)?;
+    io::save_file(path, backup.as_deref(), |out| encoding.write(text, out))
 }
 
 #[tauri::command(async)]
 pub fn read_binary_file(path: String) -> CmdResult<Response> {
+    io::check_read_size(Path::new(&path), io::MAX_BINARY_READ)?;
     Ok(Response::new(fs::read(path)?))
 }
 
@@ -305,13 +317,28 @@ pub fn write_binary_file(state: State<'_, Arc<AppState>>, request: Request<'_>) 
             .and_then(|v| v.to_str().ok())
             .context("Please choose a file.")?,
     )?;
+    let expected_mtime = match request.headers().get("expected-mtime").and_then(|v| v.to_str().ok()) {
+        Some(v) if !v.trim().is_empty() => Some(
+            v.trim()
+                .parse::<f64>()
+                .map(|n| n as i64)
+                .map_err(|_| msg("Could not read the file's modification time."))?,
+        ),
+        _ => None,
+    };
     let InvokeBody::Raw(bytes) = request.body() else {
         return Err(msg("Could not read the file contents."));
     };
+    Ok(write_bytes_checked(&state, Path::new(&path), bytes, expected_mtime)?)
+}
+
+/// Save bytes (version snapshot first), refusing with "CONFLICT:" when the file's mtime is no
+/// longer `expected_mtime` (±1 s).
+pub fn write_bytes_checked(state: &AppState, path: &Path, bytes: &[u8], expected_mtime: Option<i64>) -> anyhow::Result<i64> {
     let _guard = FILE_CHANGES.lock();
-    let path = Path::new(&path);
-    before_save(&state, path)?;
-    Ok(io::atomic_write(path, |file| Ok(file.write_all(bytes)?))?)
+    io::check_expected_mtime(path, expected_mtime)?;
+    let backup = before_save(state, path)?;
+    io::save_file(path, backup.as_deref(), |file| Ok(file.write_all(bytes)?))
 }
 
 #[cfg(test)]

@@ -4,7 +4,7 @@
   import StarterKit from "@tiptap/starter-kit";
   import TextAlign from "@tiptap/extension-text-align";
   import { Table, TableRow, TableCell, TableHeader } from "@tiptap/extension-table";
-  import { Fragment, Slice, type Node as PMNode } from "@tiptap/pm/model";
+  import type { Mark, Node as PMNode } from "@tiptap/pm/model";
   import { TextSelection } from "@tiptap/pm/state";
   import { duplicatePath, readBinaryFile, writeBinaryFile } from "$lib/api";
   import { workspace, type EditorTab } from "$lib/stores/workspace.svelte";
@@ -12,7 +12,10 @@
   import Icon from "$lib/workbench/Icon.svelte";
   import { basename } from "$lib/workbench/paths";
   import { buildDocx } from "./docxExport";
-  import { docText, findRange } from "./pmText";
+  import { docText, findRange, findUnique, subRange } from "./pmText";
+  import { inspectDocx, type DocxFeature } from "./docxInspect";
+  import { fileMtime, isTooLarge, saveChecked } from "./fileSync";
+  import TooLarge from "./TooLarge.svelte";
   import { t, tn } from "$lib/i18n";
 
   let { tab, active }: { tab: EditorTab; active: boolean } = $props();
@@ -23,7 +26,9 @@
   let saved: PMNode | null = null;
   let loading = $state(true);
   let error = $state<string | null>(null);
-  let lossy = $state<string[]>([]); // content mammoth/tiptap could not keep
+  let lossy = $state<DocxFeature[]>([]); // content of the original file a save from here would drop
+  /** disk mtime of the loaded / last saved file (sent as expectedMtime) */
+  let mtime: number | null = null;
   let showNotice = $state(false);
   let tickN = $state(0); // toolbar refresh
   let saving = $state(false);
@@ -37,22 +42,28 @@
     return editor?.isActive({ textAlign: a }) ?? false;
   }
   const chain = () => editor!.chain().focus();
-  /** "pictures and notes or text boxes", in the current UI language */
-  const lossyText = () => lossy.map((k) => t(k === "pictures" ? "editor.docx.lossy.pictures" : "editor.docx.lossy.notes")).join(t("editor.docx.and"));
+  /** "headers and footers, comments, pictures", in the current UI language */
+  const lossyText = () => lossy.map((k) => t("editor.docx.lossy." + k)).join(", ");
 
   async function load() {
     loading = true;
     error = null;
     try {
+      // mtime first: if the file changes while we read it, the next save reports a conflict instead of overwriting
+      const mt = await fileMtime(tab.path);
       const bytes = await readBinaryFile(tab.path);
       const mammoth = (await import("mammoth")).default;
       const arrayBuffer = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer;
       const res = await mammoth.convertToHtml({ arrayBuffer });
       const html = res.value;
-      const l: string[] = [];
-      if (/<img\b/i.test(html)) l.push("pictures");
-      if (res.messages.some((m) => /footnote|comment|textbox|text box/i.test(m.message))) l.push("notes");
-      lossy = l;
+      const l = new Set(await inspectDocx(bytes));
+      if (/<img\b/i.test(html)) l.add("images");
+      if (res.messages.some((m) => /footnote|endnote/i.test(m.message))) l.add("footnotes");
+      if (res.messages.some((m) => /comment/i.test(m.message))) l.add("comments");
+      if (res.messages.some((m) => /textbox|text box/i.test(m.message))) l.add("textboxes");
+      const order: DocxFeature[] = ["headers", "footnotes", "comments", "textboxes", "images", "fonts", "tracked", "fields"];
+      lossy = order.filter((f) => l.has(f));
+      mtime = mt;
       if (editor) {
         editor.commands.setContent(html, { emitUpdate: false });
       } else {
@@ -112,11 +123,22 @@
     });
   }
 
+  async function buildBytes(): Promise<Uint8Array | null> {
+    if (!editor) return null;
+    try {
+      return await buildDocx(editor.getJSON());
+    } catch (e) {
+      ui.error(t("editor.err.save"), e);
+      return null;
+    }
+  }
+
+  /** Write into a new file (Save as copy) — no mtime check, the file was just created. */
   async function writeTo(path: string): Promise<boolean> {
-    if (!editor) return false;
     saving = true;
     try {
-      const bytes = await buildDocx(editor.getJSON());
+      const bytes = await buildBytes();
+      if (!bytes) return false;
       await writeBinaryFile(path, bytes);
       return true;
     } catch (e) {
@@ -130,13 +152,14 @@
   async function save(): Promise<boolean> {
     if (!editor) return false;
     if (lossy.length) {
+      // "Save as copy" is the default (focused) choice: the original file stays untouched
       const r = await ui.choose(
         t("editor.docx.lossy.title"),
         t("editor.docx.lossy.text", { what: lossyText() }),
         [
           { id: "cancel", label: t("common.cancel") },
-          { id: "copy", label: t("editor.docx.saveCopy") },
-          { id: "save", label: t("editor.docx.saveAnyway"), kind: "danger" },
+          { id: "save", label: t("editor.docx.saveAnyway") },
+          { id: "copy", label: t("editor.docx.saveCopy"), kind: "primary" },
         ],
       );
       if (r === "cancel") return false;
@@ -146,16 +169,26 @@
       }
     }
     const doc = editor.state.doc;
-    const ok = await writeTo(tab.path);
-    if (ok) {
-      saved = doc;
-      lossy = [];
-      workspace.setDirty(tab.id, !editor.state.doc.eq(doc));
-      try {
-        if (!localStorage.getItem(NOTICE_KEY)) showNotice = true;
-      } catch {}
+    saving = true;
+    try {
+      const bytes = await buildBytes();
+      if (!bytes) return false;
+      const r = await saveChecked(tab.name, mtime, (exp) => writeBinaryFile(tab.path, bytes, exp));
+      if (!r.ok) {
+        if (r.reload) await load();
+        return false;
+      }
+      mtime = r.mtime;
+    } finally {
+      saving = false;
     }
-    return ok;
+    saved = doc;
+    lossy = [];
+    if (editor) workspace.setDirty(tab.id, !editor.state.doc.eq(doc));
+    try {
+      if (!localStorage.getItem(NOTICE_KEY)) showNotice = true;
+    } catch {}
+    return true;
   }
 
   async function saveAsCopy() {
@@ -177,28 +210,60 @@
     } catch {}
   }
 
+  /**
+   * Apply an AI hunk without losing formatting: only the part that differs between oldText and newText is
+   * replaced, and inserted text takes the marks (bold, italic, …) found at that spot. Fails (false → the UI
+   * says "couldn't apply") when oldText is missing or ambiguous, or when the change would cross a
+   * paragraph / table-cell boundary.
+   */
   function applyEdit(oldText: string, newText: string): boolean {
-    if (!editor) return false;
-    const r = findRange(editor.state.doc, oldText);
-    if (!r) return false;
+    if (!editor || !oldText) return false;
     const { state } = editor;
+    const m = findUnique(state.doc, oldText);
+    if (!m) return false;
+    const max = Math.min(oldText.length, newText.length);
+    let pre = 0;
+    while (pre < max && oldText[pre] === newText[pre]) pre++;
+    let suf = 0;
+    while (suf < max - pre && oldText[oldText.length - 1 - suf] === newText[newText.length - 1 - suf]) suf++;
+    if (pre === oldText.length && pre === newText.length) return true; // nothing to change
+    const r = subRange(m, pre, oldText.length - suf);
+    if (!r) return false;
+    const mid = newText.slice(pre, newText.length - suf);
     const schema = state.schema;
-    const parts = newText.split("\n\n");
-    let tr = state.tr;
-    if (parts.length === 1) {
-      if (newText) tr = tr.insertText(newText, r.from, r.to);
-      else tr = tr.delete(r.from, r.to);
-    } else {
-      const paras = parts.map((p) => schema.nodes.paragraph.create(null, p ? schema.text(p) : null));
-      tr = tr.replace(r.from, r.to, new Slice(Fragment.fromArray(paras), 1, 1));
-    }
+    const rFrom = state.doc.resolve(r.from);
+    const marks: readonly Mark[] = (r.from === r.to ? rFrom.marks() : rFrom.marksAcross(state.doc.resolve(r.to))) ?? rFrom.marks();
+    const tr = state.tr.setStoredMarks(null);
+    if (r.to > r.from) tr.delete(r.from, r.to);
+    let pos = r.from;
+    mid.split("\n\n").forEach((para, i) => {
+      if (i > 0) {
+        tr.split(pos); // new paragraph of the same kind, inside the same block container
+        pos += 2;
+      }
+      para.split("\n").forEach((line, j) => {
+        if (j > 0) {
+          const br = schema.nodes.hardBreak;
+          if (br) {
+            tr.insert(pos, br.create());
+            pos += 1;
+          } else {
+            line = " " + line;
+          }
+        }
+        if (line) {
+          tr.insert(pos, schema.text(line, marks));
+          pos += line.length;
+        }
+      });
+    });
     editor.view.dispatch(tr.scrollIntoView());
     return true;
   }
 
   function highlight(text: string) {
     if (!editor) return;
-    const r = findRange(editor.state.doc, text);
+    const r = findRange(editor.state.doc, text, false);
     if (!r) return;
     const tr = editor.state.tr.setSelection(TextSelection.create(editor.state.doc, r.from, r.to)).scrollIntoView();
     editor.view.dispatch(tr);
@@ -298,10 +363,12 @@
       <span>{t("editor.docx.lossy.warn", { what: lossyText(), button: t("editor.docx.saveCopy") })}</span>
     </div>
   {/if}
-  {#if error}
+  {#if error && isTooLarge(error)}
+    <TooLarge {tab} />
+  {:else if error}
     <div class="msg">{t("editor.docx.err.open", { error })}</div>
   {/if}
-  <div class="scroll">
+  <div class="scroll" class:hidden={isTooLarge(error)}>
     <div class="page-host" bind:this={host}></div>
   </div>
 </div>
@@ -394,6 +461,9 @@
     overflow: auto;
     background: var(--bg-2);
     padding: 24px 16px 60px;
+  }
+  .hidden {
+    display: none;
   }
   .page-host {
     max-width: 816px;

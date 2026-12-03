@@ -60,13 +60,18 @@ export const openWithOs = (path: string) => invoke<void>("open_with_os", { path 
 export interface TextFile { text: string; encoding: string; mtime: number }
 export const readTextFile = (path: string) => invoke<TextFile>("read_text_file", { path });
 /** Writes atomically; takes a version snapshot first if versioning is on. Returns new mtime. */
-export const writeTextFile = (path: string, text: string) => invoke<number>("write_text_file", { path, text });
+export const writeTextFile = (path: string, text: string, expectedMtime?: number | null) =>
+  invoke<number>("write_text_file", { path, text, expectedMtime: expectedMtime ?? null });
 /** Raw bytes (for docx/pdf/images). */
 export const readBinaryFile = (path: string) =>
   invoke<ArrayBuffer>("read_binary_file", { path }).then((b) => new Uint8Array(b));
 /** Write bytes (docx export). Takes version snapshot first. Returns new mtime. */
-export const writeBinaryFile = (path: string, data: Uint8Array) =>
-  invoke<number>("write_binary_file", data, { headers: { path: encodeURIComponent(path) } });
+export const writeBinaryFile = (path: string, data: Uint8Array, expectedMtime?: number | null) =>
+  invoke<number>("write_binary_file", data, {
+    headers: expectedMtime != null
+      ? { path: encodeURIComponent(path), "expected-mtime": String(expectedMtime) }
+      : { path: encodeURIComponent(path) },
+  });
 /** Start watching folders shown in the tree; backend emits "fs-changed". Replaces previous watch set. */
 export const watchPaths = (paths: string[]) => invoke<void>("watch_paths", { paths });
 export interface FsChanged { paths: string[] } // parent dirs whose listing changed
@@ -78,7 +83,8 @@ export interface Sheet { name: string; rows: CellValue[][]; /** formulas by "A1"
 export interface Workbook { sheets: Sheet[] }
 export const readWorkbook = (path: string) => invoke<Workbook>("read_workbook", { path });
 export interface CellChange { sheet: string; cell: string /* "B3" */; value: CellValue; formula?: string | null }
-export const writeCells = (path: string, changes: CellChange[]) => invoke<number>("write_cells", { path, changes });
+export const writeCells = (path: string, changes: CellChange[], expectedMtime?: number | null) =>
+  invoke<number>("write_cells", { path, changes, expectedMtime: expectedMtime ?? null });
 // Presentations (read-only text v1)
 export interface Slide { index: number; title: string; text: string; notes: string }
 export const readSlides = (path: string) => invoke<Slide[]>("read_slides", { path });

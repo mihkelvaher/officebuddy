@@ -1,44 +1,20 @@
 <script lang="ts" module>
   import { Marked } from "marked";
-  import DOMPurify from "dompurify";
+  import { sanitizeHtml } from "$lib/util/sanitize";
+  import { looksLikePath, toPath } from "$lib/util/links";
 
   const md = new Marked({ gfm: true, breaks: true, async: false });
 
-  /** Absolute file path (macOS/Linux or Windows) or file:// URL? */
-  export function looksLikePath(s: string): boolean {
-    const v = s.trim();
-    if (/^file:\/\//i.test(v)) return true;
-    if (/^[A-Za-z]:[\\/]/.test(v)) return true;
-    if (/^\\\\[^\\]+\\/.test(v)) return true; // UNC
-    if (/^\/(Users|home|Volumes|mnt|tmp|private|var|opt)\//.test(v)) return true;
-    return false;
-  }
-
-  function toPath(href: string): string {
-    let p = href.trim();
-    if (/^file:\/\//i.test(p)) {
-      p = p.replace(/^file:\/\//i, "");
-      if (/^\/[A-Za-z]:\//.test(p)) p = p.slice(1);
-    }
-    try {
-      p = decodeURIComponent(p);
-    } catch {
-      /* keep raw */
-    }
-    return p;
-  }
-
   export function renderMarkdown(text: string): string {
-    const html = md.parse(text) as string;
-    return DOMPurify.sanitize(html, { ADD_ATTR: ["target"], FORBID_TAGS: ["style", "form", "input", "img"] });
+    return sanitizeHtml(md.parse(text) as string);
   }
 
-  export { toPath };
+  export { looksLikePath, toPath };
 </script>
 
 <script lang="ts">
   import { workspace } from "$lib/stores/workspace.svelte";
-  import { openExternal } from "$lib/settings/ui";
+  import { handleLinkClick } from "$lib/util/links";
   import { toasts } from "./toastStore.svelte";
   import { t } from "$lib/i18n";
 
@@ -81,16 +57,8 @@
   }
 
   function onclick(e: MouseEvent) {
-    const target = e.target as HTMLElement;
-    const a = target.closest("a");
-    if (a) {
-      e.preventDefault();
-      const href = a.getAttribute("href") ?? "";
-      if (/^https?:\/\//i.test(href) || /^mailto:/i.test(href)) openExternal(href);
-      else if (href && !href.startsWith("#")) openPath(toPath(href));
-      return;
-    }
-    const code = target.closest("code.file-link");
+    if (handleLinkClick(e)) return;
+    const code = (e.target as HTMLElement).closest("code.file-link");
     if (code) openPath(toPath(code.textContent ?? ""));
   }
 </script>
@@ -144,6 +112,13 @@
     cursor: pointer;
     text-decoration: underline;
     text-underline-offset: 2px;
+  }
+  .md :global(.img-blocked) {
+    color: var(--fg-2);
+    font-style: italic;
+  }
+  .md :global(img) {
+    max-width: 100%;
   }
   .md :global(table) {
     border-collapse: collapse;

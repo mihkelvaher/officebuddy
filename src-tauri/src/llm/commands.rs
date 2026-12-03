@@ -149,7 +149,10 @@ pub async fn add_model_from_disk(
     role: ModelRole,
     copy: bool,
 ) -> CmdResult<LocalModel> {
-    let src = PathBuf::from(&path);
+    if has_parent_dir(&path) {
+        return Err(msg("That file could not be found."));
+    }
+    let src = std::fs::canonicalize(&path).map_err(|_| msg("That file could not be found."))?;
     if !src.is_file() {
         return Err(msg("That file could not be found."));
     }
@@ -157,7 +160,8 @@ pub async fn add_model_from_disk(
         return Err(msg("That file is not a model file OfficeBuddy can use (a .gguf file is needed)."));
     }
     let models = state.paths.models();
-    let target = if copy && !src.starts_with(&models) {
+    let models_canon = std::fs::canonicalize(&models).unwrap_or_else(|_| models.clone());
+    let target = if copy && !src.starts_with(&models_canon) {
         let name = src.file_name().ok_or_else(|| msg("Invalid file name"))?;
         let dest = models.join(name);
         let size = std::fs::metadata(&src)?.len();
@@ -200,20 +204,44 @@ pub fn set_active_model(state: State<'_, Arc<AppState>>, role: ModelRole, path: 
     Ok(())
 }
 
+/// Text-level check: no `..` components.
+fn has_parent_dir(p: &str) -> bool {
+    Path::new(p).components().any(|c| matches!(c, std::path::Component::ParentDir))
+}
+
+/// The canonical path of `p` if it is a regular `.gguf` file directly inside the (canonical)
+/// models folder. Symlinks and other file types are not accepted.
+pub fn model_file_in_dir(models: &Path, p: &Path) -> Option<PathBuf> {
+    let meta = std::fs::symlink_metadata(p).ok()?;
+    if !meta.file_type().is_file() {
+        return None;
+    }
+    let is_gguf = p.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("gguf"));
+    let (c, m) = (std::fs::canonicalize(p).ok()?, std::fs::canonicalize(models).ok()?);
+    (is_gguf && c.parent() == Some(m.as_path())).then_some(c)
+}
+
 /// Deletes model files inside officebuddy_data/models; files elsewhere are only unregistered.
 #[tauri::command]
 pub fn delete_model(state: State<'_, Arc<AppState>>, path: String) -> CmdResult<()> {
+    if has_parent_dir(&path) {
+        return Err(msg("Invalid model path."));
+    }
     let p = resolve_model_path(&state.paths.root, &path);
     for role in [ModelRole::Chat, ModelRole::Embed] {
         if configured(&state, role).is_some_and(|c| same_path(&c, &p)) {
             set_role_model(&state, role, None)?;
         }
     }
-    if p.starts_with(state.paths.models()) {
-        if p.is_file() {
-            std::fs::remove_file(&p)?;
-        }
-        let _ = std::fs::remove_file(download::partial_path(&p));
+    if let Some(file) = model_file_in_dir(&state.paths.models(), &p) {
+        std::fs::remove_file(&file)?;
+    }
+    let partial = download::partial_path(&p);
+    if std::fs::symlink_metadata(&partial).is_ok_and(|m| m.file_type().is_file())
+        && std::fs::canonicalize(&partial).ok().and_then(|c| c.parent().map(Path::to_path_buf))
+            == std::fs::canonicalize(state.paths.models()).ok()
+    {
+        let _ = std::fs::remove_file(partial);
     }
     Ok(())
 }
@@ -349,9 +377,14 @@ pub async fn set_runtime_from_disk(state: State<'_, Arc<AppState>>, path: String
     if !name.starts_with("llama-server") {
         return Err(msg("Please choose the llama-server program (llama-server or llama-server.exe)."));
     }
-    if let Some(dir) = bin.parent() {
-        runtime::prepare_binary(dir, &bin).await;
-    }
+    // Servers must not hold the old custom copy while it is replaced.
+    state.llm.stop_all();
+    let paths = state.paths.clone();
+    let (bin, libs) = tauri::async_runtime::spawn_blocking(move || runtime::copy_custom_runtime(&paths, &bin))
+        .await
+        .map_err(|e| msg(e.to_string()))?
+        .map_err(|e| msg(format!("Could not copy the AI engine into OfficeBuddy's folder: {e}")))?;
+    runtime::prepare_binary(&bin, &libs).await;
     let version = runtime::probe_version(&bin)
         .await
         .ok_or_else(|| msg("That program did not start correctly. Is it a llama-server build for this computer?"))?;
@@ -360,4 +393,32 @@ pub async fn set_runtime_from_disk(state: State<'_, Arc<AppState>>, path: String
     state.llm.stop_all();
     state.llm.emit_status();
     Ok(state.llm.status())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn model_deletion_scope() {
+        let base = std::env::temp_dir().join(format!("ob-models-{}", uuid::Uuid::new_v4()));
+        let models = base.join("models");
+        std::fs::create_dir_all(models.join("sub")).unwrap();
+        std::fs::write(models.join("a.gguf"), "GGUF").unwrap();
+        std::fs::write(models.join("notes.txt"), "x").unwrap();
+        std::fs::write(models.join("sub/b.gguf"), "GGUF").unwrap();
+        std::fs::write(base.join("outside.gguf"), "GGUF").unwrap();
+        assert!(model_file_in_dir(&models, &models.join("a.gguf")).is_some());
+        assert!(model_file_in_dir(&models, &models.join("notes.txt")).is_none());
+        assert!(model_file_in_dir(&models, &models.join("sub/b.gguf")).is_none());
+        assert!(model_file_in_dir(&models, &models.join("../outside.gguf")).is_none());
+        assert!(model_file_in_dir(&models, &models.join("sub")).is_none());
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(base.join("outside.gguf"), models.join("link.gguf")).unwrap();
+            assert!(model_file_in_dir(&models, &models.join("link.gguf")).is_none(), "symlink to outside");
+        }
+        assert!(has_parent_dir("models/../../etc/x.gguf") && !has_parent_dir("models/a.gguf"));
+        std::fs::remove_dir_all(base).unwrap();
+    }
 }

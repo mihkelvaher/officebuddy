@@ -7,7 +7,7 @@ use crate::{
     error::CmdResult,
     fs_ops::{
         FILE_CHANGES, before_save, extension,
-        io::{atomic_write, mtime},
+        io::{check_expected_mtime, mtime, save_file},
     },
     state::AppState,
 };
@@ -263,7 +263,7 @@ impl CellChange {
 fn save_cells(
     path: &Path,
     changes: &[CellChange],
-    snapshot: impl FnOnce() -> Result<()>,
+    snapshot: impl FnOnce() -> Result<Option<std::path::PathBuf>>,
 ) -> Result<i64> {
     if changes.is_empty() {
         return Ok(mtime(&path.metadata()?));
@@ -305,8 +305,8 @@ fn save_cells(
             }
         }
     }
-    snapshot()?;
-    atomic_write(path, |out| {
+    let backup = snapshot()?;
+    save_file(path, backup.as_deref(), |out| {
         umya_spreadsheet::writer::xlsx::write_writer(&book, out)
             .context("Could not save this spreadsheet.")
     })
@@ -314,7 +314,19 @@ fn save_cells(
 
 /// Write cell changes (a version snapshot is taken first when versioning is on). Returns the new mtime.
 pub fn write_cells_at(state: &AppState, path: &Path, changes: &[CellChange]) -> Result<i64> {
+    write_cells_checked(state, path, changes, None)
+}
+
+/// [`write_cells_at`] that refuses with an error starting "CONFLICT:" when the file's mtime is
+/// no longer `expected_mtime` (±1 s), i.e. another program changed it after it was opened.
+pub fn write_cells_checked(
+    state: &AppState,
+    path: &Path,
+    changes: &[CellChange],
+    expected_mtime: Option<i64>,
+) -> Result<i64> {
     let _guard = FILE_CHANGES.lock();
+    check_expected_mtime(path, expected_mtime)?;
     save_cells(path, changes, || before_save(state, path))
 }
 
@@ -323,8 +335,9 @@ pub fn write_cells(
     state: State<'_, Arc<AppState>>,
     path: String,
     changes: Vec<CellChange>,
+    expected_mtime: Option<i64>,
 ) -> CmdResult<i64> {
-    Ok(write_cells_at(&state, Path::new(&path), &changes)?)
+    Ok(write_cells_checked(&state, Path::new(&path), &changes, expected_mtime)?)
 }
 
 #[cfg(test)]
@@ -362,7 +375,7 @@ mod tests {
                 change("D4", "0004".into(), None),
                 change("E4", 99.into(), Some("=C4*2")),
             ],
-            || Ok(()),
+            || Ok(None),
         )
         .unwrap();
         let book = workbook(&path).unwrap();

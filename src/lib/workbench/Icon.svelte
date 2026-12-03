@@ -91,6 +91,7 @@
   role={title ? "img" : undefined}
 >
   {#if title}<title>{title}</title>{/if}
+  <!-- static, app-bundled SVG path constants only (never user/model content), so no sanitizer here -->
   {@html P[name] ?? P.file}
 </svg>
 

@@ -355,7 +355,7 @@ fn chat_agent_tools_proposals_and_history() {
     let sys = reqs[0]["messages"][0]["content"].as_str().unwrap();
     assert!(sys.contains("<open_files>") && sys.contains(&md_path));
     let user = reqs[0]["messages"].as_array().unwrap().last().unwrap()["content"].as_str().unwrap().to_string();
-    assert!(user.contains("<file path=") && user.contains("Saata arve kliendile"), "attached file context: {user}");
+    assert!(user.starts_with("<file:") && user.contains(" path=") && user.contains("Saata arve kliendile"), "attached file context: {user}");
     let m1 = reqs[1]["messages"].as_array().unwrap();
     let asst = &m1[m1.len() - 2];
     assert_eq!(asst["tool_calls"][0]["function"]["name"], "search_files");
@@ -363,7 +363,8 @@ fn chat_agent_tools_proposals_and_history() {
     let tool = &m1[m1.len() - 1];
     assert_eq!((tool["role"].as_str(), tool["tool_call_id"].as_str()), (Some("tool"), Some("call_a")));
     let m2 = reqs[2]["messages"].as_array().unwrap();
-    assert!(m2.last().unwrap()["content"].as_str().unwrap().starts_with("Proposed 1 change(s)"));
+    let last = m2.last().unwrap()["content"].as_str().unwrap();
+    assert!(last.starts_with("<tool_result:") && last.contains("name=\"edit_file\"") && last.contains("\nProposed 1 change(s)"), "{last}");
 
     // Persisted: get_messages replays tool calls (with results) and proposals.
     let msgs = store::get_messages(&e.state.db.lock(), &conv.id).unwrap();
@@ -521,4 +522,112 @@ fn external_server_url_normalization() {
     assert_eq!(n(" http://h:1 ").as_deref(), Some("http://h:1"));
     assert_eq!(n("http://h:1/v1").as_deref(), Some("http://h:1"));
     assert_eq!(n("  "), None);
+}
+
+// ───────────────────────────── review fixes ─────────────────────────────
+
+#[test]
+fn chat_context_overflow_retries_once_with_less_context() {
+    let fake = FakeLlm::start();
+    let e = Env::new(|s| s.chat_context = 4096);
+    e.state.llm.set_server_url(ModelRole::Chat, Some(&fake.url));
+    fake.push(http_error("400 Bad Request", "the request exceeds the available context size, try increasing it"));
+    fake.push(sse_text(&["Lühike vastus."]));
+    let text = "Lepingu punkt. ".repeat(3000);
+    let docs = vec![OpenDoc { path: "/x/leping.md".into(), kind: "markdown".into(), text, editable: true, active: true, dirty: false }];
+    let ctx = vec![ContextItem { kind: "file".into(), path: "/x/leping.md".into(), text: None, label: "leping.md".into() }];
+    let conv = store::create_conversation(&e.state.db.lock(), "").unwrap();
+    let events = send(&e, &conv.id, "Tee kokkuvõte", docs, ctx);
+    assert!(!types(&events).contains(&"error".to_string()), "{:#?}", events.lock().unwrap());
+    let reqs = fake.chat_requests();
+    assert_eq!(reqs.len(), 2);
+    let size = |r: &Value| r["messages"].to_string().len();
+    assert!(size(&reqs[1]) < size(&reqs[0]), "retry sends less: {} vs {}", size(&reqs[1]), size(&reqs[0]));
+    // what was sent first already fits a 4096-token window at 2.5 chars/token
+    let first = size(&reqs[0]) + reqs[0]["tools"].to_string().len();
+    assert!(first < 4096 * 5 / 2, "{first}");
+    let msgs = store::get_messages(&e.state.db.lock(), &conv.id).unwrap();
+    assert_eq!(msgs[1].content, "Lühike vastus.");
+}
+
+#[test]
+fn chat_conversation_deleted_during_run_leaves_nothing_behind() {
+    let fake = FakeLlm::start();
+    let e = Env::new(|_| {});
+    e.state.llm.set_server_url(ModelRole::Chat, Some(&fake.url));
+    let mut script = sse_text(&["Vastus ", "tuleb."]);
+    script.insert(1, json!({"_sleep_ms": 600}));
+    fake.push(script);
+    let conv = store::create_conversation(&e.state.db.lock(), "").unwrap();
+    let (ch, events) = channel();
+    let handle = chat::start_message(e.state.clone(), conv.id.clone(), "Tere".into(), vec![], vec![], ch).unwrap();
+    let t0 = std::time::Instant::now();
+    while !types(&events).contains(&"delta".to_string()) {
+        assert!(t0.elapsed().as_secs() < 10, "no delta");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    store::delete_conversation(&e.state.db.lock(), &conv.id).unwrap();
+    tauri::async_runtime::block_on(handle).unwrap();
+    assert_eq!(e.count("SELECT count(*) FROM messages_fts"), 0);
+    assert_eq!(e.count("SELECT count(*) FROM messages"), 0);
+    assert_eq!(e.count("SELECT count(*) FROM conversations"), 0);
+    assert!(!types(&events).contains(&"titleChanged".to_string()));
+}
+
+#[test]
+fn search_does_not_need_the_main_db_lock() {
+    let e = Env::new(|_| {});
+    e.write("memo.txt", "Eelarve kinnitati juhatuse koosolekul.");
+    e.index_docs();
+    e.wait_indexed(1);
+    let guard = e.state.db.lock(); // e.g. a long command holding the main connection
+    let (tx, rx) = std::sync::mpsc::channel();
+    let st = e.state.clone();
+    std::thread::spawn(move || {
+        let q = officebuddy_lib::search::SearchQuery { text: "eelarve".into(), ..Default::default() };
+        let _ = tx.send(tauri::async_runtime::block_on(officebuddy_lib::search::search(&st, q)).map(|h| h.len()));
+    });
+    let n = rx.recv_timeout(std::time::Duration::from_secs(10)).expect("search blocked on the main DB mutex").unwrap();
+    drop(guard);
+    assert_eq!(n, 1);
+}
+
+#[test]
+fn saves_detect_conflicts_and_keep_file_identity() {
+    use officebuddy_lib::fs_ops::{write_bytes_checked, write_text_checked};
+    let e = Env::new(|s| s.versioning = true);
+    let p = e.write("märkmed.txt", "v1");
+    let mtime = |p: &Path| std::fs::metadata(p).unwrap().modified().unwrap().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as i64;
+    let m1 = mtime(&p);
+    let m2 = write_text_checked(&e.state, &p, "v2", Some(m1)).unwrap();
+    // another program changes the file later
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    std::fs::write(&p, "external").unwrap();
+    let past = std::time::SystemTime::now() - std::time::Duration::from_secs(5);
+    std::fs::File::options().write(true).open(&p).unwrap().set_modified(past + std::time::Duration::from_secs(10)).unwrap();
+    let err = write_text_checked(&e.state, &p, "v3", Some(m2)).unwrap_err().to_string();
+    assert!(err.starts_with("CONFLICT:"), "{err}");
+    assert_eq!(std::fs::read_to_string(&p).unwrap(), "external");
+    let err = write_bytes_checked(&e.state, &p, b"v3", Some(m2)).unwrap_err().to_string();
+    assert!(err.starts_with("CONFLICT:"), "{err}");
+    // without an expected mtime (user chose "overwrite") it saves; with versioning on the save
+    // writes in place, so hard links (and xattrs/ACLs) of the file survive
+    #[cfg(unix)]
+    {
+        let link = p.with_file_name("link.txt");
+        std::fs::hard_link(&p, &link).unwrap();
+        write_text_checked(&e.state, &p, "v4", None).unwrap();
+        assert_eq!(std::fs::read_to_string(&link).unwrap(), "v4");
+        let m = mtime(&p);
+        write_bytes_checked(&e.state, &p, b"v5", Some(m)).unwrap();
+        assert_eq!(std::fs::read_to_string(&link).unwrap(), "v5");
+    }
+    let versions = officebuddy_lib::versions::list(&e.state, &p).unwrap();
+    assert!(versions.len() >= 2, "snapshots taken before saves");
+    // write_cells checks too
+    let x = e.write("t.csv", "a,b\n1,2\n");
+    let change = || -> Vec<officebuddy_lib::office::CellChange> { serde_json::from_value(json!([{"sheet": "Sheet1", "cell": "A2", "value": 5}])).unwrap() };
+    let err = officebuddy_lib::office::write_cells_checked(&e.state, &x, &change(), Some(mtime(&x) - 10_000)).unwrap_err().to_string();
+    assert!(err.starts_with("CONFLICT:"), "{err}");
+    officebuddy_lib::office::write_cells_checked(&e.state, &x, &change(), Some(mtime(&x))).unwrap();
 }

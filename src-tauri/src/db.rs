@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 pub type Db = Arc<Mutex<Connection>>;
 
-const SCHEMA_VERSION: i64 = 1;
+const SCHEMA_VERSION: i64 = 2;
 
 pub fn open(path: &Path) -> anyhow::Result<Db> {
     let conn = Connection::open(path)?;
@@ -26,14 +26,44 @@ pub fn open_secondary(path: &Path) -> anyhow::Result<Connection> {
     Ok(conn)
 }
 
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn migrates_v1_messages_fts_to_rowid_mapping() {
+        let c = rusqlite::Connection::open_in_memory().unwrap();
+        c.execute_batch(super::SCHEMA_V1).unwrap();
+        c.execute_batch(
+            "PRAGMA user_version=1;
+             INSERT INTO conversations VALUES ('c','t','x','x',0,0);
+             INSERT INTO messages (id, conversation_id, ord, role, content, created_at) VALUES ('m1','c',1,'user','tere','x');
+             INSERT INTO messages_fts (rowid, content, norm, conversation_id, message_id) VALUES (77,'tere','','c','m1');",
+        )
+        .unwrap();
+        super::migrate(&c).unwrap();
+        let r: i64 = c.query_row("SELECT fts_rowid FROM messages WHERE id='m1'", [], |r| r.get(0)).unwrap();
+        assert_eq!(r, 77);
+        super::migrate(&c).unwrap(); // idempotent
+    }
+}
+
 fn migrate(conn: &Connection) -> anyhow::Result<()> {
     let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     if v < 1 {
         conn.execute_batch(SCHEMA_V1)?;
     }
+    if v < 2 {
+        // messages_fts rows are keyed by `messages.fts_rowid`, so deletes don't scan the
+        // UNINDEXED message_id / conversation_id columns.
+        conn.execute_batch(SCHEMA_V2)?;
+    }
     conn.execute_batch(&format!("PRAGMA user_version={SCHEMA_VERSION}"))?;
     Ok(())
 }
+
+const SCHEMA_V2: &str = r#"
+ALTER TABLE messages ADD COLUMN fts_rowid INTEGER;
+UPDATE messages SET fts_rowid = (SELECT f.rowid FROM messages_fts f WHERE f.message_id = messages.id LIMIT 1);
+"#;
 
 const SCHEMA_V1: &str = r#"
 -- Folders the user chose to index ("indexed roots").

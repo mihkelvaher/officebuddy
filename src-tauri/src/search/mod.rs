@@ -83,17 +83,43 @@ pub async fn search(state: &AppState, q: SearchQuery) -> anyhow::Result<Vec<Sear
             }
         }
     }
-    let lang = state.lang.read();
-    let conn = state.db.lock();
-    let matrix = match &qvec {
-        Some((fp, _)) => vectors::get(&conn, fp).unwrap_or(None),
-        None => None,
-    };
-    let meaning = match (&qvec, &matrix) {
-        (Some((_, v)), Some(m)) if m.dims == v.len() => Some((v.as_slice(), m.as_ref())),
-        _ => None,
-    };
-    run_search(&conn, &lang, &q, meaning)
+    // Everything below runs on a blocking thread with its own read connection: loading the
+    // vector matrix (can take seconds for large indexes) and scoring never hold the main DB
+    // mutex that commands and the chat use, and never block the async runtime.
+    let db_path = state.paths.db();
+    let lang = state.lang.clone();
+    tauri::async_runtime::spawn_blocking(move || -> anyhow::Result<Vec<SearchHit>> {
+        with_read_conn(&db_path, |conn| {
+            let matrix = match &qvec {
+                Some((fp, _)) => vectors::get(conn, fp).unwrap_or(None),
+                None => None,
+            };
+            let meaning = match (&qvec, &matrix) {
+                (Some((_, v)), Some(m)) if m.dims == v.len() => Some((v.as_slice(), m.as_ref())),
+                _ => None,
+            };
+            let lang = lang.read();
+            run_search(conn, &lang, &q, meaning)
+        })
+    })
+    .await
+    .map_err(|e| anyhow::anyhow!("search failed: {e}"))?
+}
+
+thread_local! {
+    /// One read connection per blocking-pool thread (reopened if the DB path differs).
+    static READ_CONN: std::cell::RefCell<Option<(std::path::PathBuf, Connection)>> = const { std::cell::RefCell::new(None) };
+}
+
+fn with_read_conn<T>(db: &Path, f: impl FnOnce(&Connection) -> anyhow::Result<T>) -> anyhow::Result<T> {
+    READ_CONN.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        if slot.as_ref().is_none_or(|(p, _)| p != db) {
+            *slot = Some((db.to_path_buf(), crate::db::open_secondary(db)?));
+        }
+        let (_, conn) = slot.as_ref().expect("connection just opened");
+        f(conn)
+    })
 }
 
 /// Keyword-only search on a given connection (no model needed).

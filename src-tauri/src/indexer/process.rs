@@ -1,8 +1,42 @@
 //! Text phase (extract → chunks + FTS) and embed phase (chunks → f16 vectors).
 
 use crate::lang::LangRegistry;
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use std::path::Path;
+use std::time::Duration;
+
+/// Write transaction that takes the write lock up front (BEGIN IMMEDIATE): a deferred
+/// transaction that reads first and then writes can fail with SQLITE_BUSY immediately (no
+/// busy_timeout wait) when another connection wrote in between.
+pub fn write_tx(conn: &Connection) -> rusqlite::Result<Transaction<'_>> {
+    Transaction::new_unchecked(conn, TransactionBehavior::Immediate)
+}
+
+/// SQLITE_BUSY / SQLITE_LOCKED somewhere in the error chain.
+pub fn is_busy(e: &anyhow::Error) -> bool {
+    e.chain().any(|c| match c.downcast_ref::<rusqlite::Error>() {
+        Some(rusqlite::Error::SqliteFailure(f, _)) => {
+            matches!(f.code, rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)
+        }
+        _ => false,
+    })
+}
+
+/// Run `f`, retrying up to 3 times (0.2 s, 0.6 s, 1.8 s) while the database is busy.
+pub fn retry_busy<T>(mut f: impl FnMut() -> anyhow::Result<T>) -> anyhow::Result<T> {
+    let mut wait = Duration::from_millis(200);
+    for _ in 0..3 {
+        match f() {
+            Err(e) if is_busy(&e) => {
+                log::info!("database busy, retrying in {wait:?}");
+                std::thread::sleep(wait);
+                wait *= 3;
+            }
+            r => return r,
+        }
+    }
+    f()
+}
 
 /// `chunks.embed_model` marker for chunks that never get a vector (digits-only / no prose).
 pub const NO_PROSE: &str = "-";
@@ -29,12 +63,14 @@ pub struct PreparedChunk {
 
 /// Newest-modified pending file first.
 pub fn next_pending(conn: &Connection) -> rusqlite::Result<Option<Pending>> {
-    conn.query_row(
-        "SELECT id, path, name, size, mtime FROM files WHERE status = 'pending' ORDER BY mtime DESC LIMIT 1",
-        [],
-        |r| Ok(Pending { id: r.get(0)?, path: r.get(1)?, name: r.get(2)?, size: r.get(3)?, mtime: r.get(4)? }),
-    )
-    .optional()
+    Ok(next_pending_batch(conn, 1)?.into_iter().next())
+}
+
+/// Up to `n` pending files, newest-modified first.
+pub fn next_pending_batch(conn: &Connection, n: usize) -> rusqlite::Result<Vec<Pending>> {
+    conn.prepare_cached("SELECT id, path, name, size, mtime FROM files WHERE status = 'pending' ORDER BY mtime DESC LIMIT ?1")?
+        .query_map([n as i64], |r| Ok(Pending { id: r.get(0)?, path: r.get(1)?, name: r.get(2)?, size: r.get(3)?, mtime: r.get(4)? }))?
+        .collect()
 }
 
 /// Segments → chunk texts. Extract already chunks long text; oversize segments are split again.
@@ -83,7 +119,54 @@ pub fn prepare_chunks(lang: &LangRegistry, chunks: Vec<(String, Option<serde_jso
 
 /// Store prepared chunks for a file. Returns false if the file changed or was removed meanwhile.
 pub fn commit_text(conn: &Connection, p: &Pending, chunks: &[PreparedChunk]) -> anyhow::Result<bool> {
-    let tx = conn.unchecked_transaction()?;
+    let tx = write_tx(conn)?;
+    let stored = commit_text_in(&tx, p, chunks)?;
+    tx.commit()?;
+    Ok(stored)
+}
+
+/// Outcome of the CPU part for one file of a batch.
+pub enum Prepared {
+    Chunks(Vec<PreparedChunk>),
+    /// Extraction failed: the file is marked 'error' with this message.
+    Failed(String),
+}
+
+/// Commit the text phase of several files in one IMMEDIATE transaction. Each file runs in its
+/// own savepoint, so a failing file is rolled back and marked 'error' without affecting the
+/// others. Returns per file whether its chunks were stored.
+pub fn commit_text_batch(conn: &Connection, items: &[(Pending, Prepared)]) -> anyhow::Result<Vec<bool>> {
+    let tx = write_tx(conn)?;
+    let mut out = Vec::with_capacity(items.len());
+    for (p, prep) in items {
+        match prep {
+            Prepared::Chunks(chunks) => {
+                tx.execute_batch("SAVEPOINT file")?;
+                match commit_text_in(&tx, p, chunks) {
+                    Ok(stored) => {
+                        tx.execute_batch("RELEASE file")?;
+                        out.push(stored);
+                    }
+                    Err(e) if is_busy(&e) => return Err(e),
+                    Err(e) => {
+                        tx.execute_batch("ROLLBACK TO file; RELEASE file")?;
+                        log::warn!("index {}: {e:#}", p.path);
+                        mark_error(&tx, p.id, &format!("{e:#}"))?;
+                        out.push(false);
+                    }
+                }
+            }
+            Prepared::Failed(msg) => {
+                mark_error(&tx, p.id, msg)?;
+                out.push(false);
+            }
+        }
+    }
+    tx.commit()?;
+    Ok(out)
+}
+
+fn commit_text_in(tx: &Connection, p: &Pending, chunks: &[PreparedChunk]) -> anyhow::Result<bool> {
     let current: Option<(i64, i64, String)> = tx
         .query_row("SELECT size, mtime, status FROM files WHERE id = ?1", [p.id], |r| {
             Ok((r.get(0)?, r.get(1)?, r.get(2)?))
@@ -111,7 +194,6 @@ pub fn commit_text(conn: &Connection, p: &Pending, chunks: &[PreparedChunk]) -> 
         "UPDATE files SET status = 'text', error = NULL, indexed_at = ?2 WHERE id = ?1",
         params![p.id, chrono::Utc::now().to_rfc3339()],
     )?;
-    tx.commit()?;
     Ok(true)
 }
 
@@ -159,7 +241,7 @@ pub fn next_embed_batch(conn: &Connection, max: usize) -> rusqlite::Result<Optio
 
 /// Write vectors (f16 LE) for chunks; `None` = this chunk failed permanently.
 pub fn store_embeddings(conn: &Connection, fingerprint: &str, items: &[(i64, Option<Vec<f32>>)]) -> rusqlite::Result<()> {
-    let tx = conn.unchecked_transaction()?;
+    let tx = write_tx(conn)?;
     {
         let mut st = tx.prepare_cached(
             "UPDATE chunks SET embedding = ?2, embed_model = ?3 WHERE id = ?1 AND embed_model IS NULL",
@@ -178,7 +260,7 @@ pub fn store_embeddings(conn: &Connection, fingerprint: &str, items: &[(i64, Opt
 
 /// Embedding model changed: forget all vectors from other models.
 pub fn reset_embeddings(conn: &Connection, fingerprint: &str) -> rusqlite::Result<usize> {
-    let tx = conn.unchecked_transaction()?;
+    let tx = write_tx(conn)?;
     let n = tx.execute(
         "UPDATE chunks SET embedding = NULL, embed_model = NULL
          WHERE embed_model IS NOT NULL AND embed_model NOT IN (?1, ?2)",
@@ -201,7 +283,7 @@ pub fn renormalize_batch(conn: &Connection, lang: &LangRegistry, after: i64, n: 
         .collect::<Result<_, _>>()?;
     let Some(last) = rows.last().map(|r| r.0) else { return Ok(None) };
     let prepared: Vec<_> = rows.into_iter().map(|(id, t, name)| (id, lang.normalize(&t), t, crate::lang::fold(&name))).collect();
-    let tx = conn.unchecked_transaction()?;
+    let tx = write_tx(conn)?;
     for (id, norm, text, name) in &prepared {
         tx.execute("DELETE FROM chunks_fts WHERE rowid = ?1", [id])?;
         tx.execute("INSERT INTO chunks_fts (rowid, text, norm, name) VALUES (?1, ?2, ?3, ?4)", params![id, text, norm, name])?;
@@ -216,7 +298,7 @@ pub fn renormalize_names(conn: &Connection, lang: &LangRegistry) -> rusqlite::Re
         .prepare("SELECT f.id, f.path, r.path FROM files f JOIN roots r ON r.id = f.root_id")?
         .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
         .collect::<Result<_, _>>()?;
-    let tx = conn.unchecked_transaction()?;
+    let tx = write_tx(conn)?;
     for (id, path, root) in rows {
         tx.execute("DELETE FROM chunks_fts WHERE rowid = ?1", [-id])?;
         tx.execute(

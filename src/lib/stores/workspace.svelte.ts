@@ -19,6 +19,9 @@ export interface EditorTab {
 
 export type Locator = Record<string, unknown>;
 
+/** Max characters of one open document sent to the assistant per message. */
+export const OPEN_DOC_MAX_CHARS = 60_000;
+
 /** What an editor component registers once its content is loaded. */
 export interface EditorInstance {
   /** Text representation for the assistant (see OpenDoc.text). */
@@ -253,6 +256,7 @@ class Workspace {
       } catch (e) {
         console.warn("getText failed", t.path, e);
       }
+      if (text.length > OPEN_DOC_MAX_CHARS) text = text.slice(0, OPEN_DOC_MAX_CHARS) + "\n[…truncated]";
       docs.push({
         path: t.path,
         kind: t.kind,

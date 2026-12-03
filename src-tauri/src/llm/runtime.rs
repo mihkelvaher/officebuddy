@@ -31,17 +31,34 @@ pub fn default_variant() -> &'static str {
     }
 }
 
+/// A prebuilt llama.cpp release asset for one variant.
+#[derive(Debug, Clone, Copy)]
+pub struct RuntimeAsset {
+    pub variant: &'static str,
+    /// Platform part of the asset name: `llama-<tag>-bin-<platform>.zip`.
+    pub platform: &'static str,
+    /// SHA-256 of the `.zip` asset for [`LLAMA_CPP_TAG`]. When Some, the download is verified
+    /// and only the .zip is accepted.
+    pub sha256: Option<&'static str>,
+}
+
+// TODO: fill in the SHA-256 of each pinned asset (from the GitHub release page / `shasum -a 256`)
+// whenever LLAMA_CPP_TAG changes. They were left None because this build had no network access.
+pub const RUNTIME_ASSETS: &[RuntimeAsset] = &[
+    RuntimeAsset { variant: VARIANT_MACOS_ARM64, platform: "macos-arm64", sha256: None },
+    RuntimeAsset { variant: VARIANT_MACOS_X64, platform: "macos-x64", sha256: None },
+    RuntimeAsset { variant: VARIANT_WIN_CPU, platform: "win-cpu-x64", sha256: None },
+    RuntimeAsset { variant: VARIANT_WIN_VULKAN, platform: "win-vulkan-x64", sha256: None },
+    RuntimeAsset { variant: VARIANT_LINUX_CPU, platform: "ubuntu-x64", sha256: None },
+];
+
+pub fn asset(variant: &str) -> Option<&'static RuntimeAsset> {
+    RUNTIME_ASSETS.iter().find(|a| a.variant == variant)
+}
+
 /// Release asset base name (without extension) for a variant.
 pub fn asset_stem(variant: &str, tag: &str) -> Option<String> {
-    let platform = match variant {
-        VARIANT_MACOS_ARM64 => "macos-arm64",
-        VARIANT_MACOS_X64 => "macos-x64",
-        VARIANT_WIN_CPU => "win-cpu-x64",
-        VARIANT_WIN_VULKAN => "win-vulkan-x64",
-        VARIANT_LINUX_CPU => "ubuntu-x64",
-        _ => return None,
-    };
-    Some(format!("llama-{tag}-bin-{platform}"))
+    asset(variant).map(|a| format!("llama-{tag}-bin-{}", a.platform))
 }
 
 pub fn asset_url(stem: &str, ext: &str) -> String {
@@ -159,8 +176,32 @@ pub async fn probe_version(binary: &Path) -> Option<String> {
     parse_version(&text)
 }
 
-/// Make the binary runnable: exec bit and (macOS) remove Gatekeeper quarantine. Best effort.
-pub async fn prepare_binary(dir: &Path, binary: &Path) {
+/// Is this a shared library llama-server loads (ggml backends, libllama, Metal shaders)?
+pub fn is_runtime_lib(name: &str) -> bool {
+    let n = name.to_ascii_lowercase();
+    n.ends_with(".dylib") || n.ends_with(".dll") || n.ends_with(".so") || n.contains(".so.") || n.ends_with(".metallib")
+}
+
+/// The shared libraries next to `binary` (same folder only, not recursive).
+pub fn sibling_libs(binary: &Path) -> Vec<PathBuf> {
+    let Some(dir) = binary.parent() else { return vec![] };
+    let mut v: Vec<PathBuf> = std::fs::read_dir(dir)
+        .map(|rd| {
+            rd.flatten()
+                .filter(|e| e.file_type().map(|t| t.is_file() || t.is_symlink()).unwrap_or(false))
+                .filter(|e| is_runtime_lib(&e.file_name().to_string_lossy()))
+                .map(|e| e.path())
+                .collect()
+        })
+        .unwrap_or_default();
+    v.sort();
+    v
+}
+
+/// Make the binary runnable: exec bit, and on macOS remove the Gatekeeper quarantine flag from
+/// exactly the given files (the binary and the libraries it loads) — never recursively from a
+/// folder, which could silently un-quarantine unrelated downloads. Best effort.
+pub async fn prepare_binary(binary: &Path, libs: &[PathBuf]) {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -172,13 +213,53 @@ pub async fn prepare_binary(dir: &Path, binary: &Path) {
     }
     #[cfg(target_os = "macos")]
     {
-        let _ = tokio::process::Command::new("xattr")
-            .args(["-dr", "com.apple.quarantine"])
-            .arg(dir)
-            .output()
-            .await;
+        for f in std::iter::once(binary).chain(libs.iter().map(PathBuf::as_path)) {
+            let _ = tokio::process::Command::new("xattr").args(["-d", "com.apple.quarantine"]).arg(f).output().await;
+        }
     }
-    let _ = (dir, binary);
+    let _ = (binary, libs);
+}
+
+/// Copy a user-chosen llama-server (and the shared libraries in its folder) into
+/// `runtime/custom/`, so the app runs its own copy: nothing outside the data folder gets its
+/// quarantine flag removed, and later changes to the original folder don't affect the app.
+/// Returns the copied binary and libraries.
+pub fn copy_custom_runtime(paths: &DataPaths, binary: &Path) -> anyhow::Result<(PathBuf, Vec<PathBuf>)> {
+    let dest = paths.runtime().join(VARIANT_CUSTOM);
+    let src_dir = binary.parent().ok_or_else(|| anyhow::anyhow!("Please choose the llama-server program."))?;
+    let name = binary.file_name().ok_or_else(|| anyhow::anyhow!("Please choose the llama-server program."))?;
+    let same = matches!((std::fs::canonicalize(src_dir), std::fs::canonicalize(&dest)), (Ok(a), Ok(b)) if a == b);
+    if same {
+        // already our copy (chosen again)
+        let bin = dest.join(name);
+        let libs = sibling_libs(&bin);
+        return Ok((bin, libs));
+    }
+    let staging = paths.runtime().join(format!("{VARIANT_CUSTOM}.tmp"));
+    if staging.exists() {
+        std::fs::remove_dir_all(&staging)?;
+    }
+    std::fs::create_dir_all(&staging)?;
+    let copy_all = || -> anyhow::Result<()> {
+        std::fs::copy(binary, staging.join(name))?;
+        for lib in sibling_libs(binary) {
+            if let Some(n) = lib.file_name() {
+                std::fs::copy(&lib, staging.join(n))?; // follows symlinks: copies the real library
+            }
+        }
+        Ok(())
+    };
+    if let Err(e) = copy_all() {
+        let _ = std::fs::remove_dir_all(&staging);
+        return Err(e);
+    }
+    if dest.exists() {
+        std::fs::remove_dir_all(&dest)?;
+    }
+    std::fs::rename(&staging, &dest)?;
+    let bin = dest.join(name);
+    let libs = sibling_libs(&bin);
+    Ok((bin, libs))
 }
 
 fn extract_zip(archive: &Path, dest: &Path) -> anyhow::Result<()> {
@@ -228,10 +309,13 @@ pub async fn install(
         .ok_or_else(|| DlError::Failed(format!("No AI engine build is available for this computer ({variant}).")))?;
     let rt_dir = paths.runtime();
     let label = "AI engine (llama.cpp)".to_string();
-    // Releases ship .zip; newer macOS/Linux builds may be .tar.gz — try both.
+    let sha256 = asset(variant).and_then(|a| a.sha256);
+    // Releases ship .zip; newer macOS/Linux builds may be .tar.gz — try both (only the
+    // verified .zip when a checksum is pinned).
+    let exts: &[&str] = if sha256.is_some() { &["zip"] } else { &["zip", "tar.gz"] };
     let mut archive = None;
     let mut last_err = None;
-    for ext in ["zip", "tar.gz"] {
+    for &ext in exts {
         let spec = DownloadSpec {
             id: id.into(),
             label: label.clone(),
@@ -239,7 +323,7 @@ pub async fn install(
             dest: rt_dir.join(format!("{stem}.{ext}")),
             size: None,
             exact_size: false,
-            sha256: None,
+            sha256: if ext == "zip" { sha256.map(String::from) } else { None },
         };
         match download::download(http, &spec, cancel, report).await {
             Ok(p) => {
@@ -274,7 +358,8 @@ pub async fn install(
     res.map_err(|e| DlError::Failed(format!("Could not unpack the AI engine: {e}")))?;
     let binary = find_server_binary(&dest)
         .ok_or_else(|| DlError::Failed("The AI engine package did not contain llama-server.".into()))?;
-    prepare_binary(&dest, &binary).await;
+    let libs = sibling_libs(&binary);
+    prepare_binary(&binary, &libs).await;
     let version = probe_version(&binary).await.or_else(|| Some(LLAMA_CPP_TAG.into()));
     let info = RuntimeInfo { binary, variant: variant.into(), version };
     write_config(paths, &info).map_err(|e| DlError::Failed(e.to_string()))?;
@@ -338,6 +423,33 @@ mod tests {
         assert_eq!(asset_stem(VARIANT_WIN_CPU, "b1").unwrap(), "llama-b1-bin-win-cpu-x64");
         assert_eq!(asset_stem(VARIANT_WIN_VULKAN, "b1").unwrap(), "llama-b1-bin-win-vulkan-x64");
         assert!(asset_stem("custom", "b1").is_none());
+        for a in RUNTIME_ASSETS {
+            assert!(a.sha256.is_none_or(|h| h.len() == 64 && h.chars().all(|c| c.is_ascii_hexdigit())), "{}", a.variant);
+        }
+        assert!(asset(default_variant()).is_some());
+    }
+
+    #[test]
+    fn custom_runtime_is_copied_with_its_libraries() {
+        let base = std::env::temp_dir().join(format!("ob-rt-{}", uuid::Uuid::new_v4()));
+        let user = base.join("user").join("llama");
+        std::fs::create_dir_all(user.join("sub")).unwrap();
+        let bin = user.join(binary_name());
+        std::fs::write(&bin, "bin").unwrap();
+        for f in ["libllama.dylib", "ggml-cpu.dll", "libggml.so.1", "default.metallib", "README.md", "sub/libdeep.dylib"] {
+            std::fs::write(user.join(f), "x").unwrap();
+        }
+        let paths = DataPaths { root: base.join("data") };
+        let (copied, libs) = copy_custom_runtime(&paths, &bin).unwrap();
+        assert_eq!(copied, paths.runtime().join(VARIANT_CUSTOM).join(binary_name()));
+        assert_eq!(std::fs::read_to_string(&copied).unwrap(), "bin");
+        let names: Vec<String> = libs.iter().map(|l| l.file_name().unwrap().to_string_lossy().into_owned()).collect();
+        assert_eq!(names, vec!["default.metallib", "ggml-cpu.dll", "libggml.so.1", "libllama.dylib"]);
+        assert!(!paths.runtime().join(VARIANT_CUSTOM).join("README.md").exists());
+        // choosing the copy again keeps it
+        let (again, _) = copy_custom_runtime(&paths, &copied).unwrap();
+        assert!(again.is_file());
+        std::fs::remove_dir_all(base).unwrap();
     }
 
     #[test]

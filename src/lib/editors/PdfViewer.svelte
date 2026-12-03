@@ -1,4 +1,6 @@
 <script lang="ts">
+  import { isTooLarge } from "./fileSync";
+  import TooLarge from "./TooLarge.svelte";
   import { onMount, tick } from "svelte";
   import { readBinaryFile } from "$lib/api";
   import { workspace, type EditorTab, type Locator } from "$lib/stores/workspace.svelte";
@@ -265,7 +267,9 @@
       }}><Icon name="fit" size={16} /></button
     >
   </div>
-  {#if error}
+  {#if error && isTooLarge(error)}
+    <TooLarge {tab} />
+  {:else if error}
     <div class="msg">{t("editor.pdf.err", { error })}</div>
   {:else if loading}
     <div class="msg muted">{t("editor.opening")}</div>

@@ -3,6 +3,7 @@
   import { chat } from "./chat.svelte";
   import { t, dateGroup, formatDate, snippetHtml, type DateGroup } from "$lib/i18n";
   import { askConfirm, friendlyError } from "$lib/settings/ui";
+  import { sanitizeHtml } from "$lib/util/sanitize";
   import { toasts } from "./toastStore.svelte";
   import Icon from "./Icon.svelte";
 
@@ -142,7 +143,7 @@
       {#each hits as h (h.messageId)}
         <button class="hit" onclick={() => open(h.conversationId)}>
           <span class="title">{h.title}</span>
-          <span class="snippet">{@html snippetHtml(h.snippet)}</span>
+          <span class="snippet">{@html sanitizeHtml(snippetHtml(h.snippet))}</span>
           <span class="date">{formatDate(h.createdAt)}</span>
         </button>
       {:else}

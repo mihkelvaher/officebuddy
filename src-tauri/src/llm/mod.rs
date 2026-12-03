@@ -6,6 +6,7 @@ pub mod client;
 pub mod commands;
 pub mod download;
 pub mod hardware;
+pub mod pids;
 pub mod runtime;
 
 pub use catalog::{CatalogModel, Fit, ModelRole};
@@ -117,6 +118,8 @@ const EMBED_BATCH: usize = 16;
 
 struct Proc {
     child: tokio::process::Child,
+    /// Kept separately: `Child::id()` is None once the exit status was collected.
+    pid: Option<u32>,
     port: u16,
     model: PathBuf,
     binary: PathBuf,
@@ -140,12 +143,13 @@ impl Server {
             busy: AtomicUsize::new(0),
         }
     }
-    fn kill(&self) -> bool {
+    /// Kill the running server; returns its PID (to drop from `pids.json`).
+    fn kill(&self) -> Option<u32> {
         if let Some(mut p) = self.proc.lock().take() {
             let _ = p.child.start_kill();
-            return true;
+            return Some(p.pid.unwrap_or(0));
         }
-        false
+        None
     }
 }
 
@@ -262,9 +266,17 @@ impl Inner {
         }
     }
 
+    fn forget_pid(&self, pid: Option<u32>) {
+        if let Some(pid) = pid.filter(|p| *p != 0) {
+            pids::forget(&self.paths.runtime(), pid);
+        }
+    }
+
     fn stop(&self, role: ModelRole) {
         let srv = self.server(role);
-        let killed = srv.kill();
+        let pid = srv.kill();
+        let killed = pid.is_some();
+        self.forget_pid(pid);
         let changed = {
             let mut st = srv.state.lock();
             let was = st.0;
@@ -319,6 +331,10 @@ impl Inner {
         let mut child = cmd
             .spawn()
             .map_err(|e| err(format!("Could not start the AI engine ({}): {e}", rt.binary.display())))?;
+        let pid = child.id();
+        if let Some(pid) = pid {
+            pids::record(&self.paths.runtime(), pid);
+        }
 
         let tail: Arc<Mutex<VecDeque<String>>> = Arc::new(Mutex::new(VecDeque::new()));
         fn pump<R: tokio::io::AsyncRead + Unpin + Send + 'static>(
@@ -352,6 +368,7 @@ impl Inner {
         let deadline = Instant::now() + HEALTH_TIMEOUT;
         loop {
             if let Ok(Some(st)) = child.try_wait() {
+                self.forget_pid(pid);
                 tokio::time::sleep(Duration::from_millis(200)).await; // let readers drain
                 return Err(SpawnError {
                     msg: format!(
@@ -363,6 +380,7 @@ impl Inner {
             }
             if Instant::now() > deadline {
                 let _ = child.start_kill();
+                self.forget_pid(pid);
                 return Err(err(format!(
                     "The AI engine took too long to load the model. Details:\n{}",
                     tail_text(&tail)
@@ -375,7 +393,7 @@ impl Inner {
             }
             tokio::time::sleep(Duration::from_millis(300)).await;
         }
-        Ok(Proc { child, port, model: model.to_path_buf(), binary: rt.binary.clone() })
+        Ok(Proc { child, pid, port, model: model.to_path_buf(), binary: rt.binary.clone() })
     }
 }
 
@@ -396,7 +414,9 @@ fn start_idle_watcher(inner: &Arc<Inner>) {
                     let mut p = srv.proc.lock();
                     match p.as_mut().map(|pr| pr.child.try_wait()) {
                         Some(Ok(Some(_))) | Some(Err(_)) => {
-                            p.take();
+                            if let Some(pr) = p.take() {
+                                inner.forget_pid(pr.pid);
+                            }
                             true
                         }
                         _ => false,
@@ -445,6 +465,11 @@ impl LlmManager {
     pub const EMBED_DIMS: usize = 768;
 
     pub fn new(paths: DataPaths, settings: Settings) -> Self {
+        // llama-servers left running by a crashed / force-quit earlier run
+        let n = pids::cleanup_orphans(&paths.runtime());
+        if n > 0 {
+            log::info!("stopped {n} AI engine process(es) left over from the last run");
+        }
         let local = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(5))
             .no_proxy()
@@ -553,8 +578,10 @@ impl LlmManager {
 
     /// Kill child servers and cancel downloads. Orchestrator calls this on app exit.
     pub fn shutdown(&self) {
-        self.inner.chat.kill();
-        self.inner.embed.kill();
+        let a = self.inner.chat.kill();
+        let b = self.inner.embed.kill();
+        self.inner.forget_pid(a);
+        self.inner.forget_pid(b);
         for (_, t) in self.inner.downloads.lock().drain() {
             t.cancel();
         }
@@ -608,7 +635,9 @@ impl LlmManager {
                     return Ok(pr.port);
                 }
                 let _ = pr.child.start_kill();
+                let pid = pr.pid;
                 *p = None;
+                inner.forget_pid(pid);
             }
         }
         inner.set_state(role, ServerState::Starting, None);

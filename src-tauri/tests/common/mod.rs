@@ -221,6 +221,11 @@ pub fn fake_embedding(text: &str) -> Vec<f32> {
 /// One scripted streaming answer: the JSON `data:` payloads to send (then `[DONE]`).
 pub type Script = Vec<Value>;
 
+/// An HTTP error answer instead of a stream (e.g. llama-server's context overflow).
+pub fn http_error(status: &str, message: &str) -> Script {
+    vec![json!({"_status": status, "_body": {"error": {"code": 400, "message": message, "type": "exceed_context_size_error"}}})]
+}
+
 pub fn sse_text(parts: &[&str]) -> Script {
     let mut out: Script = parts.iter().map(|p| json!({"choices":[{"index":0,"delta":{"content":p}}]})).collect();
     out.push(json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}));
@@ -329,6 +334,11 @@ fn handle(mut stream: TcpStream, sh: &Mutex<Shared>) -> std::io::Result<()> {
             let Some(script) = script else {
                 return respond(&mut stream, "500 Internal Server Error", "application/json", "{\"error\":{\"code\":500,\"message\":\"no scripted answer left\"}}");
             };
+            // `[{"_status": "400 Bad Request", "_body": {...}}]` answers with an HTTP error.
+            if let Some(status) = script.first().and_then(|v| v.get("_status")).and_then(Value::as_str) {
+                let body = script[0].get("_body").cloned().unwrap_or_default().to_string();
+                return respond(&mut stream, status, "application/json", &body);
+            }
             write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n")?;
             for ev in script {
                 if let Some(ms) = ev.get("_sleep_ms").and_then(Value::as_u64) {

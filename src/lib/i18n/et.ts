@@ -375,4 +375,11 @@ export const et: Record<string, string> = {
   "glossary.empty": "Sõnastik on tühi.",
   "glossary.noMatch": "Midagi ei leitud.",
   "glossary.deleteConfirm": "Kas kustutan sõnastikust mõiste „{term}“?",
+
+  "md.imageBlocked": "[pilti ei laaditud]",
+  "link.open.title": "Kas avan selle lingi brauseris?",
+  "link.open.text": "{url}\n\nAva ainult linke, mida usaldad.",
+  "link.open.ok": "Ava link",
+  "link.open.err": "Linki ei õnnestunud avada",
+  "link.blocked": "Seda tüüpi linki ei saa siit avada.",
 };

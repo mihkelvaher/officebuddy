@@ -1,4 +1,6 @@
 <script lang="ts">
+  import { isTooLarge } from "./fileSync";
+  import TooLarge from "./TooLarge.svelte";
   import { onMount } from "svelte";
   import { readBinaryFile } from "$lib/api";
   import { workspace, type EditorTab } from "$lib/stores/workspace.svelte";
@@ -85,7 +87,9 @@
     >
   </div>
   <div class="stage" class:fit>
-    {#if error}
+    {#if error && isTooLarge(error)}
+      <TooLarge {tab} />
+    {:else if error}
       <div class="msg">{t("editor.err.image", { error })}</div>
     {:else if url}
       <img

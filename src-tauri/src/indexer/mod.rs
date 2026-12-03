@@ -133,8 +133,19 @@ const EMBED_RETRY: Duration = Duration::from_secs(60);
 const EMBED_BATCH: usize = 8;
 const EMIT_EVERY: Duration = Duration::from_millis(250);
 const COUNT_EVERY: Duration = Duration::from_secs(1);
-/// Pause between files/batches so the machine stays responsive.
+/// Longest pause between batches so the machine stays responsive.
 const GENTLE: Duration = Duration::from_millis(15);
+/// Text-phase files committed per transaction.
+const TEXT_BATCH: usize = 25;
+/// Stop filling a text batch after this much work (big files commit sooner / alone).
+const TEXT_BATCH_WORK: Duration = Duration::from_millis(250);
+const TEXT_BATCH_CHUNKS: usize = 2000;
+
+/// Pause after a piece of background work: about as long as the work took (≈50% duty cycle
+/// on this thread), at most [`GENTLE`], none for trivial work (< 1 ms).
+fn gentle_pause(work: Duration) -> Duration {
+    if work < Duration::from_millis(1) { Duration::ZERO } else { work.min(GENTLE) }
+}
 
 #[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -305,27 +316,30 @@ impl Worker {
                 self.last_count = None;
                 continue;
             }
-            match process::next_pending(&self.conn) {
-                Ok(Some(p)) => {
-                    self.set_state(IndexState::Indexing, Some(p.name.clone()), None);
+            match process::next_pending_batch(&self.conn, TEXT_BATCH) {
+                Ok(batch) if !batch.is_empty() => {
+                    self.set_state(IndexState::Indexing, Some(batch[0].name.clone()), None);
                     self.flush_status(false);
-                    self.index_text(p);
+                    let t = Instant::now();
+                    self.index_text_batch(batch);
                     self.status_dirty = true;
-                    std::thread::sleep(GENTLE);
+                    std::thread::sleep(gentle_pause(t.elapsed()));
                     continue;
                 }
-                Ok(None) => {}
+                Ok(_) => {}
                 Err(e) => log::warn!("index queue: {e}"),
             }
             if let Some(after) = self.renorm {
                 let lang = self.lang();
+                let t = Instant::now();
                 self.renorm = process::renormalize_batch(&self.conn, &lang, after, 500).unwrap_or(None);
-                std::thread::sleep(GENTLE);
+                std::thread::sleep(gentle_pause(t.elapsed()));
                 continue;
             }
+            let t = Instant::now();
             if self.embed_step() {
                 self.status_dirty = true;
-                std::thread::sleep(GENTLE);
+                std::thread::sleep(gentle_pause(t.elapsed()));
                 continue;
             }
             let state = if self.embed_retry_at.is_some() { IndexState::WaitingModel } else { IndexState::Idle };
@@ -410,32 +424,67 @@ impl Worker {
         Ok(())
     }
 
-    fn index_text(&mut self, p: process::Pending) {
+    /// Text phase for up to [`TEXT_BATCH`] pending files: extract each (CPU, no transaction),
+    /// then store all of them in one IMMEDIATE transaction (per-file savepoints keep errors
+    /// isolated). A busy database leaves the files pending for the next round.
+    fn index_text_batch(&mut self, batch: Vec<process::Pending>) {
         let lang = self.lang();
-        let path = PathBuf::from(&p.path);
-        // The file may have changed since it was queued: re-check before reading.
-        match std::fs::metadata(&path) {
-            Ok(md) if md.len() as i64 == p.size && scan::mtime_ms(&md) == p.mtime => {}
-            Ok(_) => {
-                self.dirty.insert(path);
-                self.last_fs = Instant::now() - DEBOUNCE;
-                let _ = self.conn.execute("UPDATE files SET status = 'error', error = 'changed while reading' WHERE id = ?1 AND status = 'pending'", [p.id]);
-                return;
+        let started = Instant::now();
+        let mut items: Vec<(process::Pending, process::Prepared)> = Vec::new();
+        let mut chunks_total = 0usize;
+        for p in batch {
+            if !items.is_empty() && (started.elapsed() >= TEXT_BATCH_WORK || chunks_total >= TEXT_BATCH_CHUNKS || self.stop_flag()) {
+                break; // the rest stays pending for the next round
             }
-            Err(_) => {
-                let _ = scan::delete_file(&self.conn, p.id);
-                return;
+            let path = PathBuf::from(&p.path);
+            // The file may have changed since it was queued: re-check before reading.
+            match std::fs::metadata(&path) {
+                Ok(md) if md.len() as i64 == p.size && scan::mtime_ms(&md) == p.mtime => {}
+                Ok(_) => {
+                    self.dirty.insert(path);
+                    self.last_fs = Instant::now() - DEBOUNCE;
+                    let _ = self.conn.execute("UPDATE files SET status = 'error', error = 'changed while reading' WHERE id = ?1 AND status = 'pending'", [p.id]);
+                    continue;
+                }
+                Err(_) => {
+                    let _ = process::retry_busy(|| Ok(scan::delete_file(&self.conn, p.id)?));
+                    continue;
+                }
             }
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| process::prepare(&lang, &path)));
+            let prepared = match result {
+                Ok(Ok(chunks)) => {
+                    chunks_total += chunks.len();
+                    process::Prepared::Chunks(chunks)
+                }
+                Ok(Err(e)) => process::Prepared::Failed(format!("{e:#}")),
+                Err(_) => process::Prepared::Failed("This file couldn’t be read.".into()),
+            };
+            items.push((p, prepared));
         }
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| process::prepare(&lang, &path)));
-        let res = match result {
-            Ok(Ok(chunks)) => process::commit_text(&self.conn, &p, &chunks).map(|_| ()),
-            Ok(Err(e)) => process::mark_error(&self.conn, p.id, &format!("{e:#}")).map_err(Into::into),
-            Err(_) => process::mark_error(&self.conn, p.id, "This file couldn’t be read.").map_err(Into::into),
-        };
-        if let Err(e) = res {
-            log::warn!("index {}: {e:#}", p.path);
-            let _ = process::mark_error(&self.conn, p.id, &format!("{e:#}"));
+        if items.is_empty() {
+            return;
+        }
+        if let Err(e) = process::retry_busy(|| process::commit_text_batch(&self.conn, &items)) {
+            if process::is_busy(&e) {
+                // Another connection holds the write lock: keep the files pending, try later.
+                log::warn!("index: database busy, {} file(s) stay pending", items.len());
+                return;
+            }
+            // Unexpected failure of the batch as a whole: isolate per file.
+            log::warn!("index batch failed ({e:#}); committing files one by one");
+            for (p, prep) in &items {
+                let res = match prep {
+                    process::Prepared::Chunks(chunks) => process::retry_busy(|| process::commit_text(&self.conn, p, chunks)).map(|_| ()),
+                    process::Prepared::Failed(m) => process::mark_error(&self.conn, p.id, m).map_err(Into::into),
+                };
+                if let Err(e) = res {
+                    if !process::is_busy(&e) {
+                        log::warn!("index {}: {e:#}", p.path);
+                        let _ = process::mark_error(&self.conn, p.id, &format!("{e:#}"));
+                    }
+                }
+            }
         }
     }
 
@@ -596,3 +645,14 @@ pub(crate) fn enabled_roots(conn: &rusqlite::Connection) -> rusqlite::Result<Vec
 
 #[cfg(test)]
 pub(crate) mod tests;
+
+#[cfg(test)]
+mod pause_tests {
+    use super::*;
+    #[test]
+    fn adaptive_pause() {
+        assert_eq!(gentle_pause(Duration::from_micros(300)), Duration::ZERO);
+        assert_eq!(gentle_pause(Duration::from_millis(4)), Duration::from_millis(4));
+        assert_eq!(gentle_pause(Duration::from_secs(2)), GENTLE);
+    }
+}
