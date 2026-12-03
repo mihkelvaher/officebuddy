@@ -12,6 +12,8 @@ pub struct AppState {
     /// Absolute paths of files currently open in editor tabs.
     /// The chat assistant may only propose edits to these.
     pub open_files: RwLock<HashSet<String>>,
+    /// Language modules used for keyword normalization (rebuilt when settings.languages changes).
+    pub lang: Arc<RwLock<crate::lang::LangRegistry>>,
     pub indexer: crate::indexer::IndexerHandle,
     pub llm: Arc<crate::llm::LlmManager>,
     pub chat: crate::chat::ChatRuntime,

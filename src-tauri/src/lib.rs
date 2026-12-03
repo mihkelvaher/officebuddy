@@ -51,7 +51,9 @@ pub fn run() {
             let settings = settings::Settings::load(&paths.settings());
             let llm = Arc::new(llm::LlmManager::new(paths.clone(), settings.clone()));
             let indexer = indexer::IndexerHandle::start(app.handle().clone(), paths.clone(), llm.clone())?;
+            let lang = Arc::new(parking_lot::RwLock::new(lang::LangRegistry::new(&settings.languages, &paths)));
             let state = Arc::new(AppState {
+                lang,
                 paths,
                 db,
                 settings: parking_lot::RwLock::new(settings),
