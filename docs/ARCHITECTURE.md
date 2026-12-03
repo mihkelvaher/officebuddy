@@ -85,3 +85,9 @@ See `docs/DECISIONS.md` for open questions.
   files, versions/fs_ops/write_cells, and the chat agent loop + semantic search against a fake
   OpenAI-compatible server (scripted SSE chat, bag-of-words embeddings). `OFFICEBUDDY_TEST_TRASH=1`
   also exercises moving a file to the real OS trash.
+
+### Live-window smoke check (dev)
+
+`OFFICEBUDDY_SMOKE=1 npm run tauri dev` — after ~6 s the page writes its rendered text plus any
+JS/CSP errors to `officebuddy_data/logs/smoke.txt` (debug builds only). Useful for automation that
+can't screenshot the native window.

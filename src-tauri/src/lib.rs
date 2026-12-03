@@ -47,6 +47,39 @@ fn set_open_files(state: tauri::State<'_, Arc<AppState>>, paths: Vec<String>) {
     *state.open_files.write() = paths.into_iter().collect();
 }
 
+/// Dev-only smoke test: with `OFFICEBUDDY_SMOKE=1` in a debug build, the page reports its
+/// rendered text and any JS errors to `officebuddy_data/logs/smoke.txt` a few seconds after start.
+/// Lets automation verify the real window (CSP, rendering, IPC) without screen capture.
+#[tauri::command]
+fn smoke_enabled() -> bool {
+    cfg!(debug_assertions) && std::env::var("OFFICEBUDDY_SMOKE").is_ok()
+}
+
+#[tauri::command]
+fn smoke_report(state: tauri::State<'_, Arc<AppState>>, report: String) {
+    if cfg!(debug_assertions) {
+        let _ = std::fs::write(state.paths.logs().join("smoke.txt"), report);
+    }
+}
+
+fn smoke_plugin<R: tauri::Runtime>() -> tauri::plugin::TauriPlugin<R> {
+    tauri::plugin::Builder::new("ob-smoke")
+        .js_init_script(
+            r#"(() => {
+  const errs = [];
+  addEventListener('error', e => errs.push('error: ' + e.message + ' @ ' + (e.filename||'') + ':' + (e.lineno||'')));
+  addEventListener('unhandledrejection', e => errs.push('rejection: ' + (e.reason && (e.reason.message || e.reason))));
+  document.addEventListener('securitypolicyviolation', e => errs.push('csp: ' + e.violatedDirective + ' ' + e.blockedURI));
+  const ce = console.error.bind(console);
+  console.error = (...a) => { errs.push('console: ' + a.map(String).join(' ')); ce(...a); };
+  window.__obSmokeErrors = errs;
+})();"#.to_string(),
+        )
+        .build()
+}
+
+
+
 /// App menu without the default "Close Window" (Cmd+W) accelerator, so Cmd/Ctrl+W closes editor tabs.
 /// The Edit menu is required on macOS for copy/paste shortcuts inside the webview.
 fn build_menu(app: &tauri::AppHandle) -> tauri::Result<tauri::menu::Menu<tauri::Wry>> {
@@ -74,7 +107,11 @@ fn build_menu(app: &tauri::AppHandle) -> tauri::Result<tauri::menu::Menu<tauri::
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    tauri::Builder::default()
+    let mut builder = tauri::Builder::default();
+    if cfg!(debug_assertions) && std::env::var("OFFICEBUDDY_SMOKE").is_ok() {
+        builder = builder.plugin(smoke_plugin());
+    }
+    builder
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
@@ -89,6 +126,8 @@ pub fn run() {
             get_settings,
             save_settings,
             data_dir,
+            smoke_report,
+            smoke_enabled,
             set_open_files,
             fs_ops::list_dir,
             fs_ops::create_file,
