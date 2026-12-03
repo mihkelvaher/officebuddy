@@ -1,0 +1,4 @@
+# Upstream Vabamorf checkout (fetched by build.sh / build.ps1)
+/vendor/
+# Build intermediates
+/build/

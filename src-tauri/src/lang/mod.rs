@@ -1,6 +1,7 @@
 //! Shared analysis for indexing, searching and the language settings preview.
 mod en;
 mod et;
+mod external;
 
 use crate::{error::CmdResult, paths::DataPaths, state::AppState};
 use serde::Serialize;
@@ -17,17 +18,23 @@ pub trait LanguageModule: Send + Sync {
     }
     /// Alternative search terms for a folded token. Stopwords add no alternatives.
     fn terms(&self, token: &str) -> Vec<String>;
+    /// Terms used when the token appears in a search query. Defaults to `terms`.
+    /// Modules that add compound-word parts to the index return a narrower set here,
+    /// so searching "koosolek" doesn't also match every document containing "olek".
+    fn query_terms(&self, token: &str) -> Vec<String> {
+        self.terms(token)
+    }
 }
 
 fn builtins() -> [Box<dyn LanguageModule>; 2] {
     [Box::new(en::English::new()), Box::new(et::Estonian)]
 }
 
-/// A future Vabamorf module can load its dictionary from
-/// `paths.modules().join("et")` (officebuddy_data/modules/et/) and return a
-/// "full" Estonian implementation. The built-in stemmer works without data files.
-fn load_external(_paths: &DataPaths) -> Option<Box<dyn LanguageModule>> {
-    None
+/// A runtime-loaded module for the same language (e.g. the Vabamorf "full"
+/// Estonian module in officebuddy_data/modules/et/) replaces the built-in one;
+/// without one, or if it fails to load, the built-in module is kept.
+fn load_external(paths: &DataPaths, builtin: Box<dyn LanguageModule>) -> Box<dyn LanguageModule> {
+    external::load(paths, builtin).unwrap_or_else(|builtin| builtin)
 }
 
 pub struct LangRegistry {
@@ -39,13 +46,7 @@ impl LangRegistry {
         let modules = builtins()
             .into_iter()
             .filter(|m| enabled.iter().any(|code| code == m.code()))
-            .map(|m| {
-                if m.code() == "et" {
-                    load_external(paths).unwrap_or(m)
-                } else {
-                    m
-                }
-            })
+            .map(|m| load_external(paths, m))
             .collect();
         Self { modules }
     }
@@ -55,9 +56,14 @@ impl LangRegistry {
     }
 
     fn terms(&self, token: &str) -> Vec<String> {
+        self.collect_terms(token, false)
+    }
+
+    fn collect_terms(&self, token: &str, query: bool) -> Vec<String> {
         let mut terms = vec![token.to_owned()];
         for module in &self.modules {
-            for term in module.terms(token) {
+            let module_terms = if query { module.query_terms(token) } else { module.terms(token) };
+            for term in module_terms {
                 if !term.is_empty() && !terms.contains(&term) {
                     terms.push(term);
                 }
@@ -82,14 +88,14 @@ impl LangRegistry {
     pub fn query_terms(&self, query: &str) -> Vec<Vec<String>> {
         fold(query)
             .unicode_words()
-            .map(|word| self.terms(word))
+            .map(|word| self.collect_terms(word, true))
             .collect()
     }
 
     pub fn analyze(&self, text: &str) -> Vec<(String, Vec<String>)> {
         fold(text)
             .unicode_words()
-            .map(|word| (word.to_owned(), self.terms(word)))
+            .map(|word| (word.to_owned(), self.collect_terms(word, true)))
             .collect()
     }
 }

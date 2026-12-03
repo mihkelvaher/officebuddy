@@ -55,6 +55,7 @@ tantivy-stemmers = { version = "0.4", features = ["estonian_freienthal"] }
 encoding_rs = "0.8"
 tokio-util = "0.7"
 fs_extra = "1"
+libloading = "0.8"
 
 
 # Read the optimization guideline for more details: https://tauri.app/concept/size/#cargo-configuration

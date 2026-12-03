@@ -1,0 +1,8 @@
+{
+  global:
+    ob_lang_abi_version;
+    ob_lang_open;
+    ob_lang_terms;
+    ob_lang_close;
+  local: *;
+};
