@@ -23,7 +23,11 @@ Status: 🟡 = needs your call, 🟢 = decided (reversible), ⚪ = later.
 ## Search & language modules
 
 8. 🟢 **Ranking** = DigUp's z-score fusion (meaning z-score + keyword coverage^1.5, ID-lookup mode), not RRF — DigUp measured it better.
-9. 🟡 **Estonian module.** Took: Snowball Estonian stemmer now (BSD, pure Rust, zero setup) as "basic"; Vabamorf (lemmatizer, LGPL C++) as a later "full" module loaded from `officebuddy_data/modules/et/`. Vabamorf needs: a C-ABI wrapper + `cc` build for Mac+Win (~2–4 days) and LGPL compliance (dynamic linking → ship as separate .dylib/.dll). OK to go that way? Also: compound-word splitting (e.g. *raamatupidamine*) only comes with Vabamorf.
+9. 🟡 **Estonian module.** Built both: Snowball stemmer (built-in, "basic") and a **Vabamorf plugin** (`modules/vabamorf/`, "full": lemmas + compound parts, e.g. *läks → minema*, *raamatupidamisaruanne → raamat, pidamine, aruanne*). The plugin is a separate .dylib/.dll loaded at runtime from `officebuddy_data/modules/et/` (~3 MB, ~35 µs/token), so the LGPL code never links into the app; app falls back to Snowball if missing. Built & tested on macOS; **Windows build script untested**. Open questions:
+   - Ship the plugin inside the app download by default, or as an optional "Estonian Pro" download?
+   - LGPL: upstream LICENSE has no version number → needs legal confirmation; we must ship/offer the plugin source.
+   - Compound parts are indexed (so *aruanne* finds *raamatupidamisaruanne*) but not expanded at query time. Lexicalized compounds also split (*aruanne → aru + anne*), adding some noise. Keep?
+   - macOS notarization: plugin must be signed with the same Team ID (or the app needs the disable-library-validation entitlement).
 10. ⚪ More languages (Finnish, Russian, Latvian, Lithuanian have Snowball stemmers → trivial to add). Which matter?
 
 ## Documents & editing
@@ -45,3 +49,4 @@ Status: 🟡 = needs your call, 🟢 = decided (reversible), ⚪ = later.
 
 20. 🟡 **Portable layout.** `officebuddy_data/` next to the app (on macOS next to `OfficeBuddy.app`). On macOS an app in `/Applications` usually can't write next to itself → we'd need to fall back to `~/Library/Application Support/OfficeBuddy` or ship as a folder (app + data) to run from anywhere (e.g. USB / Documents). Which matters more: true portability or standard install?
 21. ⚪ Code signing / notarization (Apple Developer ID, Windows signing cert) — needed before giving it to non-technical users (otherwise scary warnings).
+22. 🟢 Release build: **16 MB app**, ~96 MB RAM at idle (plus the system web view), portable `officebuddy_data/` created next to the `.app`. CI workflow for macOS + Windows added (`.github/workflows/build.yml`) — needs a GitHub remote to run; Windows is otherwise unverified.
