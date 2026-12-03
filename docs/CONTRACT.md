@@ -127,3 +127,14 @@ Tools for the model (no shell): `search_files`, `read_file`, `list_folder`, `edi
 All commands in api.ts sections fs_ops/versions/spreadsheets/presentations. `versions` exposes
 `pub fn snapshot(state: &AppState, path: &Path, reason: &str, label: Option<&str>) -> anyhow::Result<Option<Version>>`
 used by `write_text_file`/`write_binary_file`/`write_cells`.
+
+## Frontend shared stores
+- `src/lib/stores/workspace.svelte.ts` — owner E1; E2 uses `workspace.openFile/getOpenDocs/selection/applyHunks/revealProposal`.
+- `src/lib/stores/proposals.svelte.ts` — owner E2; E1 editors may read `proposals.forPath(path)` for inline diff decorations and call `decide/acceptAll/rejectAll` from editor UI.
+- Components E1 mounts from E2 (E2 must create with these props):
+  - `src/lib/chat/ChatPanel.svelte` — no props; right sidebar, own tabs.
+  - `src/lib/search/SearchPanel.svelte` — no props; uses `workspace.openFile`.
+  - `src/lib/setup/Onboarding.svelte` — `{ onDone: () => void }`; full-screen first-run wizard.
+  - `src/lib/settings/SettingsDialog.svelte` — `{ open: boolean; onClose: () => void; section?: string }` (sections: general, models, folders, languages, memory, glossary).
+  - `src/lib/settings/IndexStatusBadge.svelte` — no props; compact status for the status bar.
+- Styling: CSS variables defined by E1 in `src/app.css` (`--bg`, `--bg-2`, `--bg-3`, `--fg`, `--fg-2`, `--border`, `--accent`, `--accent-fg`, `--danger`, `--ok`, `--warn`, `--radius`, `--font`, `--font-mono`), light + dark via `[data-theme]`. E2 uses only these variables.
