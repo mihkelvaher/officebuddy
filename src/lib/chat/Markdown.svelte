@@ -21,21 +21,30 @@
   let { text, streaming = false }: { text: string; streaming?: boolean } = $props();
   let el: HTMLDivElement | undefined = $state();
 
-  // Re-parse at most once per animation frame while streaming.
+  // While streaming, re-parse at most every STREAM_MS (and only in an animation frame): parsing +
+  // sanitizing the whole message on every frame is costly on slow CPUs once answers get long.
+  const STREAM_MS = 80;
   let html = $state("");
   let pending = false;
+  let lastRender = 0;
   $effect(() => {
     const src = text;
     if (!streaming) {
       html = renderMarkdown(src);
+      lastRender = performance.now();
       return;
     }
     if (pending) return;
     pending = true;
-    requestAnimationFrame(() => {
-      pending = false;
-      html = renderMarkdown(text);
-    });
+    const wait = Math.max(0, lastRender + STREAM_MS - performance.now());
+    const flush = () =>
+      requestAnimationFrame(() => {
+        pending = false;
+        lastRender = performance.now();
+        html = renderMarkdown(text);
+      });
+    if (wait > 0) setTimeout(flush, wait);
+    else flush();
   });
 
   // Mark inline code that contains a file path as clickable.

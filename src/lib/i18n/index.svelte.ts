@@ -67,9 +67,14 @@ export function tn(key: string, n: number, params?: Params): string {
   return t(k, { n: formatNumber(n), ...params });
 }
 
+// Intl formatters are costly to construct; keep one per locale + digits (formatNumber runs in lists/status lines).
+const numberFormats = new Map<string, Intl.NumberFormat>();
 export function formatNumber(n: number, digits = 0): string {
   try {
-    return new Intl.NumberFormat(i18n.locale, { maximumFractionDigits: digits }).format(n);
+    const key = `${i18n.locale}|${digits}`;
+    let f = numberFormats.get(key);
+    if (!f) numberFormats.set(key, (f = new Intl.NumberFormat(i18n.locale, { maximumFractionDigits: digits })));
+    return f.format(n);
   } catch {
     return String(n);
   }

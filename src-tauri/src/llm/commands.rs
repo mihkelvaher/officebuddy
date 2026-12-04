@@ -177,32 +177,51 @@ async fn import_gguf(state: &AppState, path: &str, copy: bool) -> CmdResult<Path
     if !(copy && !src.starts_with(&models_canon)) {
         return Ok(src);
     }
+    tauri::async_runtime::spawn_blocking(move || copy_imported_model(&src, &models))
+        .await
+        .map_err(|e| msg(e.to_string()))?
+}
+
+fn copy_imported_model(src: &Path, models: &Path) -> CmdResult<PathBuf> {
+    use std::{fs, io};
     let name = src.file_name().ok_or_else(|| msg("Invalid file name"))?;
-    let dest = models.join(name);
-    let size = std::fs::metadata(&src)?.len();
-    let existing = std::fs::metadata(&dest).map(|m| m.len()).ok();
-    if existing != Some(size) {
-        let free = hardware::free_disk_bytes(&models).unwrap_or(u64::MAX);
-        if free < size + GIB {
-            return Err(msg(format!(
-                "Not enough free disk space to copy the model: needs {} GB, {} GB free.",
-                gb(size + GIB),
-                gb(free)
-            )));
+    let size = src.metadata()?.len();
+    fs::create_dir_all(models)?;
+    // Only copy once, even if another import claims the candidate name while we write.
+    let mut staged = None;
+    for number in 0.. {
+        let dest = if number == 0 { models.join(name) } else { models.join(crate::fs_ops::copy_name(src, false, number)) };
+        match fs::symlink_metadata(&dest) {
+            Ok(meta) => {
+                if meta.is_file() && meta.len() == size
+                    && crate::versions::same_content(&mut fs::File::open(src)?, &mut fs::File::open(&dest)?)?
+                {
+                    return Ok(dest);
+                }
+                continue;
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
         }
-        tokio::fs::create_dir_all(&models).await?;
-        let tmp = download::partial_path(&dest);
-        let copied = match tokio::fs::copy(&src, &tmp).await {
-            Ok(_) => tokio::fs::rename(&tmp, &dest).await,
-            Err(e) => Err(e),
-        };
-        if let Err(e) = copied {
-            // e.g. disk full: don't leave gigabytes of half-copied model behind
-            let _ = tokio::fs::remove_file(&tmp).await;
-            return Err(e.into());
+        if staged.is_none() {
+            let free = hardware::free_disk_bytes(models).unwrap_or(u64::MAX);
+            if free < size.saturating_add(GIB) {
+                return Err(msg(format!(
+                    "Not enough free disk space to copy the model: needs {} GB, {} GB free.", gb(size + GIB), gb(free)
+                )));
+            }
+            let mut tmp = tempfile::NamedTempFile::new_in(models)?;
+            io::copy(&mut fs::File::open(src)?, tmp.as_file_mut())?;
+            tmp.as_file().sync_all()?;
+            staged = Some(tmp.into_temp_path());
+        }
+        match crate::fs_ops::rename_new(staged.as_ref().unwrap(), &dest) {
+            Ok(()) => return Ok(dest),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e.into()),
         }
     }
-    Ok(dest)
+    unreachable!()
 }
 
 #[tauri::command]
@@ -576,21 +595,7 @@ pub async fn set_runtime_from_disk(state: State<'_, Arc<AppState>>, path: String
     if !name.starts_with("llama-server") {
         return Err(msg("Please choose the llama-server program (llama-server or llama-server.exe)."));
     }
-    {
-        // Servers must not hold (or restart from) the old custom copy while it is replaced.
-        let _paused = state.llm.pause_servers().await;
-        let paths = state.paths.clone();
-        let (bin, libs) = tauri::async_runtime::spawn_blocking(move || runtime::copy_custom_runtime(&paths, &bin))
-            .await
-            .map_err(|e| msg(e.to_string()))?
-            .map_err(|e| msg(format!("Could not copy the AI engine into OfficeBuddy's folder: {e}")))?;
-        runtime::prepare_binary(&bin, &libs).await;
-        let version = runtime::probe_version(&bin)
-            .await
-            .ok_or_else(|| msg("That program did not start correctly. Is it a llama-server build for this computer?"))?;
-        let info = runtime::RuntimeInfo::new(bin, runtime::VARIANT_CUSTOM, Some(version));
-        runtime::write_config(&state.paths, &info)?;
-    }
+    runtime::import_custom_runtime(&state.paths, bin, || state.llm.pause_servers()).await?;
     state.llm.emit_status();
     Ok(state.llm.status())
 }
@@ -598,6 +603,21 @@ pub async fn set_runtime_from_disk(state: State<'_, Arc<AppState>>, path: String
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn importing_different_models_with_the_same_name_preserves_both() {
+        let dir = tempfile::tempdir().unwrap();
+        let models = dir.path().join("models");
+        let src = dir.path().join("project.gguf");
+        std::fs::write(&src, b"GGUF-1").unwrap();
+        let first = copy_imported_model(&src, &models).unwrap();
+        std::fs::write(&src, b"GGUF-2").unwrap();
+        let second = copy_imported_model(&src, &models).unwrap();
+        assert_ne!(first, second);
+        assert_eq!(std::fs::read(first).unwrap(), b"GGUF-1");
+        assert_eq!(std::fs::read(&second).unwrap(), b"GGUF-2");
+        assert_eq!(copy_imported_model(&src, &models).unwrap(), second);
+    }
 
     #[test]
     fn model_deletion_scope() {

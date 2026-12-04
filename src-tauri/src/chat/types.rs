@@ -36,6 +36,8 @@ pub struct OpenDoc {
     #[serde(default)]
     pub text: String,
     #[serde(default)]
+    pub truncated: bool,
+    #[serde(default)]
     pub editable: bool,
     #[serde(default)]
     pub active: bool,

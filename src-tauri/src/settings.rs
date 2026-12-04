@@ -25,7 +25,7 @@ pub struct Settings {
     pub chat_temperature: f32,
     /// Unload models after this many idle seconds (saves RAM).
     pub model_idle_unload_secs: u64,
-    /// Max CPU threads used for indexing/embedding (0 = auto: half the cores).
+    /// Max CPU threads used for indexing/embedding (0 = auto: physical cores, minus one for background indexing; halved on battery).
     pub max_threads: u32,
     /// Pause background indexing when on battery.
     pub pause_on_battery: bool,

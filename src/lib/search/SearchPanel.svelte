@@ -34,11 +34,13 @@
   let selected = $state(-1);
   let seq = 0;
   let timer: ReturnType<typeof setTimeout> | null = null;
+  let quickTimer: ReturnType<typeof setTimeout> | null = null;
 
   onMount(() => {
     indexing.ensure();
     return () => {
       if (timer) clearTimeout(timer);
+      if (quickTimer) clearTimeout(quickTimer);
       for (const p of thumbs.values()) p.then((u) => u && URL.revokeObjectURL(u));
       thumbs.clear();
     };
@@ -154,11 +156,27 @@
   /** Keyword-only quick query right away, full (meaning) query after a 300 ms pause. */
   function schedule() {
     if (timer) clearTimeout(timer);
+    if (quickTimer) clearTimeout(quickTimer);
+    quickTimer = null;
     if (!query.trim()) {
       run(false);
       return;
     }
     run(false); // loading indicator stays until the full query lands
+    timer = setTimeout(() => run(true), 300);
+  }
+
+  /** While typing: coalesce keystrokes (quick query after a short pause, so fast typing doesn't
+   *  send a backend query + re-render per key on slow machines), full query after 300 ms. */
+  function onTyping() {
+    if (!query.trim()) return schedule();
+    if (timer) clearTimeout(timer);
+    if (quickTimer) clearTimeout(quickTimer);
+    loading = true;
+    quickTimer = setTimeout(() => {
+      quickTimer = null;
+      run(false);
+    }, 120);
     timer = setTimeout(() => run(true), 300);
   }
 
@@ -182,6 +200,8 @@
       if (selected >= 0 && flat[selected]) open(flat[selected], false);
       else {
         if (timer) clearTimeout(timer);
+        if (quickTimer) clearTimeout(quickTimer);
+        quickTimer = null;
         run(true);
       }
     } else if (e.key === "ArrowDown") {
@@ -245,7 +265,7 @@
       bind:this={input}
       type="search"
       bind:value={query}
-      oninput={schedule}
+      oninput={onTyping}
       {onkeydown}
       placeholder={t("search.placeholder")}
       aria-label={t("search.placeholder")}

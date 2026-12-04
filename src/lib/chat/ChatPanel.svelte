@@ -20,6 +20,7 @@
   let scroller: HTMLDivElement | undefined = $state();
   let composer: Composer | undefined = $state();
   let stickToBottom = true;
+  let scrollQueued = false;
 
   onMount(() => {
     chat.init();
@@ -51,9 +52,15 @@
     void s.suggestions.length;
     void s.error;
     if (!stickToBottom) return;
-    tick().then(() => {
-      if (scroller) scroller.scrollTop = scroller.scrollHeight;
-    });
+    // coalesce: streamed tokens arrive many times per frame, and reading scrollHeight forces a layout
+    if (scrollQueued) return;
+    scrollQueued = true;
+    tick().then(() =>
+      requestAnimationFrame(() => {
+        scrollQueued = false;
+        if (scroller && stickToBottom) scroller.scrollTop = scroller.scrollHeight;
+      }),
+    );
   });
 
   // Jump to bottom when switching tabs.

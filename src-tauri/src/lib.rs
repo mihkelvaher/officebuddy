@@ -14,6 +14,7 @@ pub mod paths;
 pub mod search;
 pub mod settings;
 pub mod state;
+pub mod sysfonts;
 pub mod versions;
 
 use state::AppState;
@@ -25,7 +26,8 @@ fn get_settings(state: tauri::State<'_, Arc<AppState>>) -> settings::Settings {
     state.settings()
 }
 
-#[tauri::command]
+/// Async (off the UI thread): writes settings.json and may reload language modules.
+#[tauri::command(async)]
 fn save_settings(state: tauri::State<'_, Arc<AppState>>, settings: settings::Settings) -> error::CmdResult<()> {
     let langs_changed = state.settings.read().languages != settings.languages;
     // Persist first: if writing settings.json fails, the engine keeps the old settings too.
@@ -66,7 +68,7 @@ fn smoke_open_path() -> Option<String> {
     std::env::var("OFFICEBUDDY_SMOKE_OPEN").ok().filter(|v| !v.is_empty())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn smoke_report(state: tauri::State<'_, Arc<AppState>>, report: String) {
     if cfg!(debug_assertions) {
         let _ = std::fs::write(state.paths.logs().join("smoke.txt"), report);
@@ -131,6 +133,13 @@ pub fn run() {
         .setup(|app| {
             #[cfg(target_os = "macos")]
             {
+                unsafe extern "C" {
+                    fn officebuddy_install_quit_guard(window: *mut std::ffi::c_void);
+                }
+                if let Some(window) = app.get_webview_window("main") {
+                    // SAFETY: setup runs on AppKit's main thread. The guard keeps a weak NSWindow reference.
+                    unsafe { officebuddy_install_quit_guard(window.ns_window()?); }
+                }
                 app.set_menu(build_menu(app.handle())?)?;
                 app.on_menu_event(|app, event| {
                     if event.id() == "ob-quit" {
@@ -143,18 +152,28 @@ pub fn run() {
                     }
                 });
             }
+            let started = std::time::Instant::now();
             let paths = paths::DataPaths::resolve()?;
             let state = Arc::new(AppState::open(paths, Some(app.handle().clone()))?);
             {
-                // History of files deleted long ago (see versions::prune_orphans).
+                // History of files deleted long ago (see versions::prune_orphans). Not urgent:
+                // wait until the window and the first folder listings are done, so a slow disk
+                // is not shared with them at start.
                 let state = state.clone();
-                std::thread::spawn(move || match versions::prune_orphans(&state, versions::ORPHAN_DAYS) {
-                    Ok(0) => {}
-                    Ok(n) => log::info!("versions: removed {n} orphaned version(s)"),
-                    Err(e) => log::warn!("versions: pruning orphans failed: {e:#}"),
+                let _ = std::thread::Builder::new().name("officebuddy-prune-versions".into()).spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_secs(60));
+                    match versions::prune_orphans(&state, versions::ORPHAN_DAYS) {
+                        Ok(0) => {}
+                        Ok(n) => log::info!("versions: removed {n} orphaned version(s)"),
+                        Err(e) => log::warn!("versions: pruning orphans failed: {e:#}"),
+                    }
                 });
             }
             app.manage(state);
+            if cfg!(debug_assertions) {
+                // No logger is installed; dev builds print startup cost to the terminal.
+                eprintln!("[officebuddy] backend state ready in {} ms", started.elapsed().as_millis());
+            }
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -233,6 +252,8 @@ pub fn run() {
             llm::commands::add_mmproj_from_disk,
             llm::commands::set_active_mmproj,
             llm::commands::image_thumbnail,
+            sysfonts::system_font_faces,
+            sysfonts::read_system_font,
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application")

@@ -76,28 +76,26 @@ fn norm_path(p: &str) -> String {
     p.trim().replace('\\', "/").trim_end_matches('/').to_lowercase()
 }
 
-/// Find an open doc by exact path, case/separator-insensitive path, or unique file name. The
-/// file name alone is used for a bare name or a path that does not exist (a guessed folder),
-/// never for an existing file elsewhere that happens to have the same name.
+/// A qualified path identifies one file. Only a bare name can be a shorthand for a unique tab.
 pub fn find_doc(docs: &[OpenDoc], path: &str) -> Option<usize> {
+    let path = path.trim();
     if let Some(i) = docs.iter().position(|d| d.path == path) {
         return Some(i);
     }
-    let np = norm_path(path);
-    if let Some(i) = docs.iter().position(|d| norm_path(&d.path) == np) {
-        return Some(i);
+    let normalized = norm_path(path);
+    if path.contains(['/', '\\', ':']) {
+        return docs.iter().position(|d| {
+            Path::new(&d.path) == Path::new(path)
+                || (norm_path(&d.path) == normalized
+                    && is_network_path(path) == is_network_path(&d.path)
+                    && same_file::is_same_file(&d.path, path).unwrap_or(false))
+        });
     }
-    if path.contains(['/', '\\']) && (is_network_path(path) || Path::new(path.trim()).exists()) {
-        return None;
-    }
-    let name = np.rsplit('/').next().unwrap_or("");
-    let hits: Vec<usize> = docs
-        .iter()
-        .enumerate()
-        .filter(|(_, d)| norm_path(&d.path).rsplit('/').next() == Some(name))
-        .map(|(i, _)| i)
-        .collect();
-    if hits.len() == 1 { Some(hits[0]) } else { None }
+    let mut hits = docs.iter().enumerate().filter(|(_, d)| {
+        norm_path(&d.path).rsplit('/').next() == Some(&normalized)
+    });
+    let (i, _) = hits.next()?;
+    hits.next().is_none().then_some(i)
 }
 
 fn get_str(a: &Value, k: &str) -> Option<String> {
@@ -201,6 +199,9 @@ pub fn do_replace_in_files(docs: &mut [OpenDoc], args: &Value) -> Result<(Vec<Pl
     let mut planned = Vec::new();
     let mut total = 0;
     for &i in &targets {
+        if docs[i].truncated {
+            return Err(format!("Only part of {} is available. The full file is needed to replace all matches; no changes were proposed.", docs[i].path));
+        }
         let (hunks, n) = edit::replace_hunks_counted(&docs[i].text, &re, &o, edit::MAX_MATCHES - total)?;
         if hunks.is_empty() {
             continue;
@@ -239,12 +240,6 @@ pub fn apply_in_order(text: &str, hunks: &[(String, String)]) -> String {
     }
     out.push_str(&text[cur..]);
     out
-}
-
-fn valid_cell(c: &str) -> bool {
-    let letters = c.chars().take_while(|c| c.is_ascii_alphabetic()).count();
-    let digits = &c[letters..];
-    (1..=3).contains(&letters) && !digits.is_empty() && digits.len() <= 7 && digits.chars().all(|d| d.is_ascii_digit()) && !digits.starts_with('0')
 }
 
 /// Formulas that fetch from or link to the network (data exfiltration / phishing risk when a
@@ -303,9 +298,7 @@ pub fn do_set_cells(docs: &[OpenDoc], args: &Value) -> Result<(Planned, String),
     for (k, it) in items.iter().enumerate() {
         let cell = get_str(it, "cell").or_else(|| get_str(it, "ref")).ok_or_else(|| format!("cells[{k}].cell is required (like \"B3\")."))?;
         let cell = cell.trim().trim_start_matches('$').replace('$', "").to_uppercase();
-        if !valid_cell(&cell) {
-            return Err(format!("cells[{k}].cell \"{cell}\" is not a cell reference like \"B3\"."));
-        }
+        crate::office::coordinates(&cell).map_err(|e| format!("cells[{k}].cell {cell}: {e}"))?;
         let value = it.get("value").cloned().unwrap_or(Value::Null);
         let (value, formula) = match &value {
             Value::String(s) if s.starts_with('=') && s.len() > 1 => (Value::Null, Some(s.clone())),
@@ -635,12 +628,18 @@ impl Access {
         Self { canon_roots: canon(&roots), canon_files: canon(&files), roots, files, network_ok }
     }
 
-    fn allows(roots: &[PathBuf], files: &[PathBuf], p: &Path) -> bool {
-        if files.iter().any(|f| same_file_text(f, p)) {
+    fn allows(roots: &[PathBuf], files: &[PathBuf], p: &Path, verify_identity: bool) -> bool {
+        // A case-folded textual match is only a candidate. Some APFS and Windows folders
+        // distinguish case, including on machines with otherwise case-insensitive volumes.
+        let same = |a: &Path, b: &Path| !verify_identity || a == b || same_file::is_same_file(a, b).unwrap_or(false);
+        if files.iter().any(|f| same_file_text(f, p) && same(f, p)) {
             return true;
         }
         roots.iter().any(|r| match rel_under(r, p) {
-            Some(rel) => rel.as_os_str().is_empty() || !crate::indexer::scan::excluded_under(r, &r.join(rel)),
+            Some(rel) => {
+                let root_in_path: PathBuf = p.components().take(r.components().count()).collect();
+                same(r, &root_in_path) && !crate::indexer::scan::excluded_under(r, &r.join(rel))
+            }
             None => false,
         })
     }
@@ -658,12 +657,12 @@ impl Access {
             return Err(format!("Use an absolute path (got \"{raw}\")."));
         }
         let norm = lexical_normalize(&p).ok_or_else(denied)?;
-        let text_ok = Self::allows(&self.roots, &self.files, &norm) || Self::allows(&self.canon_roots, &self.canon_files, &norm);
+        let text_ok = Self::allows(&self.roots, &self.files, &norm, false) || Self::allows(&self.canon_roots, &self.canon_files, &norm, false);
         if !text_ok {
             return Err(denied());
         }
         let c = crate::indexer::scan::canonical(&norm).map_err(|_| format!("Not found: {raw}"))?;
-        if !Self::allows(&self.canon_roots, &self.canon_files, &c) {
+        if !Self::allows(&self.canon_roots, &self.canon_files, &c, true) {
             return Err(denied());
         }
         Ok(c)
@@ -727,7 +726,7 @@ mod tests {
     }
 
     fn doc(path: &str, kind: &str, text: &str, editable: bool) -> OpenDoc {
-        OpenDoc { path: path.into(), kind: kind.into(), text: text.into(), editable, active: false, dirty: false }
+        OpenDoc { path: path.into(), kind: kind.into(), text: text.into(), editable, active: false, dirty: false, truncated: false }
     }
 
     #[test]
@@ -753,7 +752,7 @@ mod tests {
         let docs = vec![doc("/a/Report.docx", "docx", "", true), doc("/b/x.md", "markdown", "", true)];
         assert_eq!(find_doc(&docs, "/a/Report.docx"), Some(0));
         assert_eq!(find_doc(&docs, "report.docx"), Some(0));
-        assert_eq!(find_doc(&docs, "C:\\b\\x.md"), Some(1));
+        assert_eq!(find_doc(&docs, "C:\\b\\x.md"), None);
         assert_eq!(find_doc(&docs, "y.md"), None);
     }
 
@@ -770,9 +769,9 @@ mod tests {
         // the 2025 report exists on disk: reading it must not return the open 2026 report
         assert_eq!(find_doc(&docs, &other), None);
         assert_eq!(find_doc(&docs, &open), Some(0));
-        // a bare name or a path that does not exist still finds the open document
+        // A bare name finds the tab; a guessed folder must never redirect an edit.
         assert_eq!(find_doc(&docs, "aruanne.md"), Some(0));
-        assert_eq!(find_doc(&docs, &base.join("puudub/Aruanne.md").to_string_lossy()), Some(0));
+        assert_eq!(find_doc(&docs, &base.join("puudub/Aruanne.md").to_string_lossy()), None);
         std::fs::remove_dir_all(base).unwrap();
     }
 
@@ -814,6 +813,27 @@ mod tests {
     }
 
     #[test]
+    fn replace_requires_all_selected_buffers_to_be_complete() {
+        let short = doc("/a.md", "markdown", "old", true);
+        let mut clipped = doc("/b.md", "markdown", "old\n[…truncated]", true);
+        clipped.truncated = true;
+        let mut docs = vec![short, clipped];
+        let err = do_replace_in_files(&mut docs, &json!({"find":"old","replace":"new"})).unwrap_err();
+        assert!(err.contains("/b.md") && err.contains("no changes"));
+        assert_eq!(docs[0].text, "old");
+        assert!(do_replace_in_files(&mut docs, &json!({"find":"old","replace":"new","paths":["/a.md"]})).is_ok());
+    }
+
+    #[test]
+    fn proposals_respect_workbook_save_bounds() {
+        let docs = [doc("/t.xlsx", "spreadsheet", "## Sheet: Q1", true)];
+        let cells = |cell: &str| json!({"path":"/t.xlsx","sheet":"Q1","cells":[{"cell":cell,"value":1}]});
+        assert!(do_set_cells(&docs, &cells("GR20000")).is_ok());
+        assert!(do_set_cells(&docs, &cells("GS1")).is_err());
+        assert!(do_set_cells(&docs, &cells("A20001")).is_err());
+    }
+
+    #[test]
     fn set_cells_tool() {
         let docs = vec![doc("/t.xlsx", "spreadsheet", "## Sheet: Q1\nA\tB\n", true)];
         let (p, _) = do_set_cells(&docs, &json!({"path":"/t.xlsx","sheet":"q1","cells":[{"cell":"b3","value":5},{"ref":"$C$1","value":"=SUM(A1:A2)"}]})).unwrap();
@@ -840,6 +860,29 @@ mod tests {
         for f in ["=SUM(A1:A3)", "=HYPERLINKS_TOTAL+1", "=AVERAGE(DDEX1:DDEX3)"] {
             assert!(!risky_formula(f), "{f}");
         }
+    }
+
+    #[test]
+    fn qualified_paths_respect_the_volumes_case_semantics() {
+        let temp = std::env::temp_dir().join(format!("ob-case-{}", uuid::Uuid::new_v4()));
+        let root = temp.join("Reports");
+        let alias = temp.join("REPORTS");
+        std::fs::create_dir_all(&root).unwrap();
+        let same_dir = alias.exists();
+        if !same_dir {
+            std::fs::create_dir(&alias).unwrap();
+        }
+        let open = root.join("notes.md");
+        let requested = alias.join("notes.md");
+        std::fs::write(&open, "open").unwrap();
+        if !same_dir {
+            std::fs::write(&requested, "other").unwrap();
+        }
+        let docs = [doc(&open.to_string_lossy(), "markdown", "", true)];
+        let access = Access::new(vec![root], vec![]);
+        assert_eq!(access.check(&requested.to_string_lossy()).is_ok(), same_dir);
+        assert_eq!(find_doc(&docs, &requested.to_string_lossy()).is_some(), same_dir);
+        std::fs::remove_dir_all(temp).unwrap();
     }
 
     #[test]

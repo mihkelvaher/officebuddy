@@ -7,14 +7,22 @@ use std::sync::Arc;
 
 pub type Db = Arc<Mutex<Connection>>;
 
-const SCHEMA_VERSION: i64 = 4;
+const SCHEMA_VERSION: i64 = 5;
+
+/// Per-connection settings, the same for the main connection and the background ones (the
+/// indexer worker, search read connections). Before, secondary connections ran with SQLite's
+/// default 2 MB cache and file-backed temp tables (bm25 ORDER BY, GROUP BY sorts hit the disk).
+/// `journal_size_limit`: after a big write (first sync of 100k files) the WAL file is truncated
+/// back to 64 MB at the next checkpoint instead of keeping its peak size on disk forever.
+/// Not used: `mmap_size` (an I/O error on a mapped page crashes instead of returning an error)
+/// and `PRAGMA optimize`/ANALYZE (with statistics SQLite stops using the partial `chunks_image`
+/// index for the picture queue and scans every chunk: 2 ms → 140 ms at 300k chunks).
+const CONN_PRAGMAS: &str = "PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;
+     PRAGMA temp_store=MEMORY; PRAGMA cache_size=-8000; PRAGMA journal_size_limit=67108864;";
 
 pub fn open(path: &Path) -> anyhow::Result<Db> {
     let conn = Connection::open(path)?;
-    conn.execute_batch(
-        "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON;
-         PRAGMA temp_store=MEMORY; PRAGMA cache_size=-8000; PRAGMA busy_timeout=5000;",
-    )?;
+    conn.execute_batch(&format!("PRAGMA journal_mode=WAL; {CONN_PRAGMAS}"))?;
     migrate(&conn)?;
     Ok(Arc::new(Mutex::new(conn)))
 }
@@ -22,12 +30,31 @@ pub fn open(path: &Path) -> anyhow::Result<Db> {
 /// Open an extra connection (for background workers) to the same file.
 pub fn open_secondary(path: &Path) -> anyhow::Result<Connection> {
     let conn = Connection::open(path)?;
-    conn.execute_batch("PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;")?;
+    conn.execute_batch(CONN_PRAGMAS)?;
     Ok(conn)
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn secondary_connections_get_the_same_settings() {
+        let dir = std::env::temp_dir().join(format!("ob-db-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("t.sqlite");
+        let main = super::open(&path).unwrap();
+        let second = super::open_secondary(&path).unwrap();
+        for c in [&*main.lock(), &second] {
+            let get = |p: &str| c.query_row(&format!("PRAGMA {p}"), [], |r| r.get::<_, i64>(0)).unwrap();
+            assert_eq!(get("cache_size"), -8000);
+            assert_eq!(get("temp_store"), 2, "MEMORY");
+            assert_eq!(get("synchronous"), 1, "NORMAL");
+            assert_eq!(get("journal_size_limit"), 64 * 1024 * 1024);
+            assert_eq!(get("foreign_keys"), 1);
+        }
+        drop((main, second));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn migrates_v1_messages_fts_to_rowid_mapping() {
         let c = rusqlite::Connection::open_in_memory().unwrap();
@@ -43,6 +70,22 @@ mod tests {
         let r: i64 = c.query_row("SELECT fts_rowid FROM messages WHERE id='m1'", [], |r| r.get(0)).unwrap();
         assert_eq!(r, 77);
         super::migrate(&c).unwrap(); // idempotent
+    }
+
+    #[test]
+    fn resumes_v1_after_the_fts_rowid_column_was_added() {
+        let c = rusqlite::Connection::open_in_memory().unwrap();
+        c.execute_batch(super::SCHEMA_V1).unwrap();
+        c.execute_batch(
+            "PRAGMA user_version=1;
+             INSERT INTO conversations VALUES ('c','t','x','x',0,0);
+             INSERT INTO messages (id, conversation_id, ord, role, content, created_at) VALUES ('m','c',1,'user','old','x');
+             INSERT INTO messages_fts (rowid, content, norm, conversation_id, message_id) VALUES (19,'old','','c','m');
+             ALTER TABLE messages ADD COLUMN fts_rowid INTEGER;",
+        ).unwrap();
+        super::migrate(&c).unwrap();
+        let recovered: i64 = c.query_row("SELECT fts_rowid FROM messages WHERE id='m'", [], |r| r.get(0)).unwrap();
+        assert_eq!(recovered, 19);
     }
 
     #[test]
@@ -75,9 +118,28 @@ mod tests {
         let m: String = c.query_row("SELECT modality FROM chunks", [], |r| r.get(0)).unwrap();
         assert_eq!(m, "text", "existing chunks are text");
         let v: i64 = c.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-        assert_eq!(v, 4);
+        assert_eq!(v, super::SCHEMA_VERSION);
         super::migrate(&c).unwrap(); // idempotent
     }
+    #[test]
+    fn v4_presentation_locations_are_rebuilt_without_losing_searchable_text() {
+        let c = rusqlite::Connection::open_in_memory().unwrap();
+        super::migrate(&c).unwrap();
+        c.execute_batch(
+            "PRAGMA user_version=4;
+             INSERT INTO roots (path, added_at) VALUES ('/r', 'x');
+             INSERT INTO files (root_id, path, name, ext, size, mtime, status)
+               VALUES (1, '/r/demo.pptx', 'demo.pptx', 'pptx', 1, 1, 'embedded');
+             INSERT INTO chunks (file_id, ord, text, locator) VALUES (1, 0, 'old text', '{\"slide\":9}');"
+        ).unwrap();
+        super::migrate(&c).unwrap();
+        let data: (String, String, Option<String>) = c.query_row(
+            "SELECT f.status, c.text, c.locator FROM files f JOIN chunks c ON c.file_id=f.id",
+            [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        ).unwrap();
+        assert_eq!(data, ("pending".into(), "old text".into(), None));
+    }
+
     #[test]
     fn migration_survives_an_earlier_interrupted_run() {
         // Before migrations ran in one transaction, a crash (or a failing later step) could
@@ -148,6 +210,16 @@ fn migrate(conn: &Connection) -> anyhow::Result<()> {
         // Image search: a chunk is either text or one picture (an image file, or a picture
         // inside a docx/pptx); picture chunks have empty text and a vector from the projector.
         apply(&tx, SCHEMA_V4)?;
+    }
+    if v < 5 {
+        // Older indexes used slide part names as positions. Keep the searchable text while
+        // the worker rebuilds those locations in display order, including after reconnect.
+        tx.execute_batch(
+            "UPDATE chunks SET locator = NULL WHERE modality = 'text'
+               AND file_id IN (SELECT id FROM files WHERE ext = 'pptx');
+             UPDATE files SET status = 'pending'
+               WHERE ext = 'pptx' AND status IN ('text', 'embedded');"
+        )?;
     }
     tx.execute_batch(&format!("PRAGMA user_version={SCHEMA_VERSION}"))?;
     tx.commit()?;

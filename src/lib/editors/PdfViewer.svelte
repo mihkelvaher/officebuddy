@@ -146,7 +146,26 @@
     for (const [i, r] of rendered) if (r.scale !== s) void renderPage(i);
   });
 
+  // Hidden tab: free the page canvases (each is several MB at HiDPI) and pdf.js page caches.
+  // When the tab is shown again the IntersectionObserver re-renders the visible pages.
+  $effect(() => {
+    if (active || !doc) return;
+    for (const r of rendered.values()) r.cleanup();
+    rendered.clear();
+    void doc.cleanup().catch(() => {});
+  });
+
+  let scrollQueued = false;
   function onScroll() {
+    // at most once per frame (scroll events can fire faster than frames on some WebViews)
+    if (scrollQueued) return;
+    scrollQueued = true;
+    requestAnimationFrame(() => {
+      scrollQueued = false;
+      updateCurrentPage();
+    });
+  }
+  function updateCurrentPage() {
     if (!scroller || !sizes.length) return;
     const mid = scroller.scrollTop + scroller.clientHeight / 3;
     let y = 16;

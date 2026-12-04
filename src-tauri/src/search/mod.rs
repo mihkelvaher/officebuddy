@@ -147,19 +147,54 @@ struct FileKw {
     chunks: HashMap<i64, u32>,
 }
 
-fn collect_keyword(conn: &Connection, words: &[Word]) -> anyhow::Result<HashMap<i64, FileKw>> {
+/// Parameter positions 1–3 are shared by all candidate queries. The prefix comparison is
+/// literal so folder names containing SQL wildcard characters keep their usual meaning.
+const SCOPED_FILES: &str = "SELECT id FROM files
+    WHERE (?1 IS NULL OR path = ?1 OR substr(path, 1, length(?2)) = ?2)
+      AND (?3 IS NULL OR ext IN (SELECT value FROM json_each(?3)))";
+
+struct SearchScope<'a> {
+    folder: Option<&'a str>,
+    prefix: Option<String>,
+    exts: Option<String>,
+}
+
+impl<'a> SearchScope<'a> {
+    fn new(q: &'a SearchQuery) -> anyhow::Result<Self> {
+        let folder = q.folder.as_deref().filter(|f| !f.trim().is_empty());
+        let exts = q.exts.as_ref().filter(|exts| !exts.is_empty()).map(|exts| {
+            serde_json::to_string(&exts.iter().map(|e| e.trim_start_matches('.').to_lowercase()).collect::<Vec<_>>())
+        }).transpose()?;
+        Ok(Self { folder, prefix: folder.map(folder_prefix), exts })
+    }
+
+    fn active(&self) -> bool {
+        self.folder.is_some() || self.exts.is_some()
+    }
+
+    fn constraint(&self, file_id: &str) -> String {
+        if self.active() {
+            format!("AND {file_id} IN ({SCOPED_FILES})")
+        } else {
+            String::new()
+        }
+    }
+}
+
+fn collect_keyword(conn: &Connection, words: &[Word], scope: &SearchScope<'_>) -> anyhow::Result<HashMap<i64, FileKw>> {
     let mut files: HashMap<i64, FileKw> = HashMap::new();
     if words.is_empty() {
         return Ok(files);
     }
     // 1. bm25 order over all columns (name weighted 3×) — used for tie-breaking.
     if let Some(expr) = query::match_expr(words, None) {
-        let mut st = conn.prepare_cached(
-            "SELECT rowid FROM chunks_fts WHERE chunks_fts MATCH ?1
-             ORDER BY bm25(chunks_fts, 1.0, 1.0, 3.0) LIMIT ?2",
-        )?;
+        let ranking_scope = scope.constraint("(CASE WHEN rowid < 0 THEN -rowid ELSE (SELECT file_id FROM chunks WHERE id = chunks_fts.rowid) END)");
+        let mut st = conn.prepare_cached(&format!(
+            "SELECT rowid FROM chunks_fts WHERE chunks_fts MATCH ?4 {ranking_scope}
+             ORDER BY bm25(chunks_fts, 1.0, 1.0, 3.0) LIMIT ?5"
+        ))?;
         let rowids: Vec<i64> = st
-            .query_map(rusqlite::params![expr, RANK_ROWS as i64], |r| r.get(0))?
+            .query_map(rusqlite::params![scope.folder, scope.prefix, scope.exts, expr, RANK_ROWS as i64], |r| r.get(0))?
             .collect::<Result<_, _>>()?;
         let mut file_of = conn.prepare_cached("SELECT file_id FROM chunks WHERE id = ?1")?;
         let mut next = 0usize;
@@ -178,18 +213,20 @@ fn collect_keyword(conn: &Connection, words: &[Word]) -> anyhow::Result<HashMap<
         }
     }
     // 2. Per word: which chunks (text/norm columns) and which file names contain it.
-    let mut body_st = conn.prepare_cached(
+    let body_scope = scope.constraint("c.file_id");
+    let name_scope = scope.constraint("(-rowid)");
+    let mut body_st = conn.prepare_cached(&format!(
         "SELECT chunks_fts.rowid, c.file_id FROM chunks_fts JOIN chunks c ON c.id = chunks_fts.rowid
-         WHERE chunks_fts MATCH ?1 LIMIT ?2",
-    )?;
-    let mut name_st = conn.prepare_cached(
-        "SELECT -rowid FROM chunks_fts WHERE chunks_fts MATCH ?1 AND rowid < 0 LIMIT ?2",
-    )?;
+         WHERE chunks_fts MATCH ?4 {body_scope} LIMIT ?5"
+    ))?;
+    let mut name_st = conn.prepare_cached(&format!(
+        "SELECT -rowid FROM chunks_fts WHERE chunks_fts MATCH ?4 AND rowid < 0 {name_scope} LIMIT ?5"
+    ))?;
     for (i, w) in words.iter().enumerate() {
         let bit = 1u32 << i;
         let one = std::slice::from_ref(w);
         if let Some(expr) = query::match_expr(one, Some("{text norm}")) {
-            let mut rows = body_st.query(rusqlite::params![expr, WORD_ROWS as i64])?;
+            let mut rows = body_st.query(rusqlite::params![scope.folder, scope.prefix, scope.exts, expr, WORD_ROWS as i64])?;
             while let Some(r) = rows.next()? {
                 let (cid, fid): (i64, i64) = (r.get(0)?, r.get(1)?);
                 let f = files.entry(fid).or_insert_with(|| FileKw { rank: usize::MAX, ..Default::default() });
@@ -198,7 +235,7 @@ fn collect_keyword(conn: &Connection, words: &[Word]) -> anyhow::Result<HashMap<
             }
         }
         if let Some(expr) = query::match_expr(one, Some("name")) {
-            let mut rows = name_st.query(rusqlite::params![expr, WORD_ROWS as i64])?;
+            let mut rows = name_st.query(rusqlite::params![scope.folder, scope.prefix, scope.exts, expr, WORD_ROWS as i64])?;
             while let Some(r) = rows.next()? {
                 let fid: i64 = r.get(0)?;
                 let f = files.entry(fid).or_insert_with(|| FileKw { rank: usize::MAX, ..Default::default() });
@@ -210,6 +247,7 @@ fn collect_keyword(conn: &Connection, words: &[Word]) -> anyhow::Result<HashMap<
 }
 
 struct FileRow {
+    root: String,
     path: String,
     name: String,
     ext: String,
@@ -239,18 +277,29 @@ pub(crate) fn run_search_with(
 ) -> anyhow::Result<Vec<SearchHit>> {
     let words = query::build_words(lang, &q.text);
     let limit = q.limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT);
-    let kw = collect_keyword(conn, &words)?;
+    let scope = SearchScope::new(q)?;
+    let kw = collect_keyword(conn, &words, &scope)?;
     let lookup = query::is_lookup(&words) || query::is_lookup_text(&q.text);
 
     // Meaning: best chunk z per file.
     let mut best: HashMap<i64, (f32, i64)> = HashMap::new();
     if let Some((qv, m)) = meaning {
+        let eligible = if scope.active() {
+            Some(conn.prepare_cached(SCOPED_FILES)?
+                .query_map(rusqlite::params![scope.folder, scope.prefix, scope.exts], |r| r.get::<_, i64>(0))?
+                .collect::<Result<std::collections::HashSet<_>, _>>()?)
+        } else {
+            None
+        };
         let z = fusion::z_scores_by_modality(&m.scores(qv), &m.images);
         for (i, &zi) in z.iter().enumerate() {
             if !images && m.images.get(i).copied().unwrap_or(false) {
                 continue;
             }
             let fid = m.file_ids[i];
+            if eligible.as_ref().is_some_and(|files| !files.contains(&fid)) {
+                continue;
+            }
             let e = best.entry(fid).or_insert((f32::MIN, m.chunk_ids[i]));
             if zi > e.0 {
                 *e = (zi, m.chunk_ids[i]);
@@ -271,14 +320,7 @@ pub(crate) fn run_search_with(
         }
     }
 
-    let folder = q.folder.as_deref().filter(|f| !f.trim().is_empty()).map(|f| (f.to_string(), folder_prefix(f)));
-    let exts: Option<Vec<String>> = q
-        .exts
-        .as_ref()
-        .filter(|e| !e.is_empty())
-        .map(|e| e.iter().map(|x| x.trim_start_matches('.').to_lowercase()).collect());
-
-    let mut file_st = conn.prepare_cached("SELECT path, name, ext FROM files WHERE id = ?1")?;
+    let mut file_st = conn.prepare_cached("SELECT f.path, f.name, f.ext, r.path FROM files f JOIN roots r ON r.id = f.root_id WHERE f.id = ?1")?;
     let mut scored: Vec<(i64, Signals, f32, usize, FileRow)> = Vec::new();
     for fid in cand {
         let k = kw.get(&fid);
@@ -290,21 +332,11 @@ pub(crate) fn run_search_with(
             continue;
         }
         let Some(row) = file_st
-            .query_row([fid], |r| Ok(FileRow { path: r.get(0)?, name: r.get(1)?, ext: r.get(2)? }))
+            .query_row([fid], |r| Ok(FileRow { path: r.get(0)?, name: r.get(1)?, ext: r.get(2)?, root: r.get(3)? }))
             .optional()?
         else {
             continue;
         };
-        if let Some((f, prefix)) = &folder {
-            if row.path != *f && !row.path.starts_with(prefix.as_str()) {
-                continue;
-            }
-        }
-        if let Some(exts) = &exts {
-            if !exts.contains(&row.ext) {
-                continue;
-            }
-        }
         let rank = k.map(|k| k.rank).unwrap_or(usize::MAX);
         scored.push((fid, sig, sig.score(lookup), rank, row));
     }
@@ -316,7 +348,7 @@ pub(crate) fn run_search_with(
         if hits.len() >= limit {
             break;
         }
-        if !Path::new(&row.path).exists() {
+        if !crate::indexer::scan::within_root(Path::new(&row.root), Path::new(&row.path)).unwrap_or(false) {
             continue;
         }
         let k = kw.get(&fid);

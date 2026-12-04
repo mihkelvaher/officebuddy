@@ -99,9 +99,24 @@ fn pptx_orders_slides_and_resolves_notes_relationships() {
     ]);
     let slides = office_xml::extract(zip, "pptx").unwrap().segments;
     assert_eq!(slides.len(), 2);
-    assert_eq!(slides[0].locator, Some(json!({"slide":2})));
+    assert_eq!(slides[0].locator, Some(json!({"slide":1})));
     assert_eq!(slides[0].text, "Second\n\nSpeaker notes");
     assert_eq!(slides[1].text, "Tenth");
+}
+
+#[test]
+fn reordered_presentation_uses_visible_slide_numbers() {
+    let zip = archive(&[
+        ("ppt/presentation.xml", "<p:presentation><p:sldIdLst><p:sldId r:id='last'/><p:sldId r:id='first'/></p:sldIdLst></p:presentation>"),
+        ("ppt/_rels/presentation.xml.rels", "<Relationships><Relationship Id='first' Type='test/slide' Target='slides/slide2.xml'/><Relationship Id='last' Type='test/slide' Target='slides/custom.xml'/></Relationships>"),
+        ("ppt/slides/custom.xml", "<a:p><a:t>First visible</a:t></a:p>"),
+        ("ppt/slides/slide2.xml", "<a:p><a:t>Second visible</a:t></a:p>"),
+        ("ppt/slides/slide1.xml", "<a:p><a:t>Unused part</a:t></a:p>"),
+    ]);
+    let slides = office_xml::extract(zip, "pptx").unwrap().segments;
+    assert_eq!(slides.len(), 2);
+    assert_eq!((&*slides[0].text, &slides[0].locator), ("First visible", &Some(json!({"slide":1}))));
+    assert_eq!((&*slides[1].text, &slides[1].locator), ("Second visible", &Some(json!({"slide":2}))));
 }
 
 #[test]

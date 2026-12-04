@@ -46,8 +46,12 @@ Paigalda .zip-failist…**, käivita OfficeBuddy uuesti ja vajuta **Ehita indeks
 
 - **Üks klõps** failil = kiire eelvaade, **topeltklõps** = jääb lahti oma vahelehel.
 - Muuta saab tekstifaile, Wordi (.docx) ja Exceli/CSV tabeleid. PDF-e ja pilte saab vaadata.
-- Salvesta **Cmd+S** (Mac) või **Ctrl+S** (Windows). Wordi failidel on ka **„Salvesta koopiana“** –
-  keeruka kujundusega dokumendi puhul on see kõige kindlam valik.
+- Salvesta **Cmd+S** (Mac) või **Ctrl+S** (Windows). Wordi failide kujundus (päised, tabelid, stiilid)
+  jääb salvestamisel alles.
+- Uuemate Wordi dokumentide vaikekiri on **Aptos**. Kui see on arvutisse paigaldatud, kasutab
+  OfficeBuddy seda ja read murduvad täpselt nagu Wordis. Microsoft pakub Aptost tasuta allalaadimiseks
+  („Download Microsoft Aptos Fonts“); paigalda failid ja käivita OfficeBuddy uuesti. Ilma selleta
+  kasutatakse Calibri-laadset asenduskirja, nagu vanemas Wordis.
 
 ## 5. Küsi assistendilt
 
@@ -150,8 +154,12 @@ Install from .zip…**, restart OfficeBuddy and press **Rebuild index**.
 
 - **Single click** = quick preview, **double click** = keep it open in its own tab.
 - You can edit text files, Word (.docx) and Excel/CSV spreadsheets. PDFs and pictures can be viewed.
-- Save with **Cmd+S** (Mac) or **Ctrl+S** (Windows). Word files also have **"Save as Copy"** – the safest
-  choice for documents with complex layout.
+- Save with **Cmd+S** (Mac) or **Ctrl+S** (Windows). A Word file's layout (headers, tables, styles) is
+  kept when you save.
+- Newer Word documents use the **Aptos** font. If it is installed on your computer, OfficeBuddy uses it
+  and lines break exactly as in Word. Microsoft offers Aptos as a free download ("Download Microsoft
+  Aptos Fonts"); install the files and restart OfficeBuddy. Without it, a Calibri-like stand-in is used,
+  as in older Word.
 
 ## 5. Asking the assistant
 

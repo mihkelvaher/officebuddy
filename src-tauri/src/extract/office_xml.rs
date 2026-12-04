@@ -106,20 +106,35 @@ fn extract_parts<R: Read + Seek>(zip: &mut ZipArchive<R>, ext: &str, budget: &mu
             text::segments(&body, true)
         }
         "pptx" => {
-            let slides = numbered_parts(zip, "ppt/slides/slide");
+            let deck = "ppt/presentation.xml";
+            let slides = if zip.index_for_name(deck).is_some() {
+                let ordered = (|| {
+                    let rels = crate::office::parse_relationships(deck, budget.open(zip, "ppt/_rels/presentation.xml.rels")?)?;
+                    crate::office::parse_slide_order(budget.open(zip, deck)?, &rels, MAX_SEGMENTS)
+                })();
+                if budget.bytes_exhausted() {
+                    budget.truncated = true;
+                    Vec::new()
+                } else {
+                    ordered?
+                }
+            } else {
+                numbered_parts(zip, "ppt/slides/slide").into_iter().map(|(_, p)| p.into()).collect()
+            };
             let has_rels = zip
                 .file_names()
                 .any(|name| name.starts_with("ppt/slides/_rels/slide"));
             let mut segments = Vec::new();
-            for (n, part) in slides.into_iter().take(MAX_SEGMENTS) {
+            for (i, part) in slides.into_iter().take(MAX_SEGMENTS).enumerate() {
                 if budget.truncated {
                     break;
                 }
                 let mut text = String::new();
                 read_part(zip, &part, Format::Slide, &mut text, budget)?;
-                let rel = format!("ppt/slides/_rels/slide{n}.xml.rels");
+                let (dir, name) = part.rsplit_once('/').unwrap_or(("", &part));
+                let rel = format!("{dir}/_rels/{name}.rels");
                 let notes = if zip.index_for_name(&rel).is_some() {
-                    match notes_part(budget.open(zip, &rel)?) {
+                    match notes_part(budget.open(zip, &rel)?, &part) {
                         Ok(notes) => notes,
                         Err(_) if budget.bytes_exhausted() => {
                             budget.truncated = true;
@@ -127,7 +142,7 @@ fn extract_parts<R: Read + Seek>(zip: &mut ZipArchive<R>, ext: &str, budget: &mu
                         }
                         Err(e) => return Err(e),
                     }
-                } else if !has_rels {
+                } else if !has_rels && let Some(n) = name.strip_prefix("slide").and_then(|s| s.strip_suffix(".xml")) {
                     let conventional = format!("ppt/notesSlides/notesSlide{n}.xml");
                     zip.index_for_name(&conventional).map(|_| conventional)
                 } else {
@@ -139,7 +154,7 @@ fn extract_parts<R: Read + Seek>(zip: &mut ZipArchive<R>, ext: &str, budget: &mu
                 }
                 segments.push(Segment {
                     text: text.trim().to_owned(),
-                    locator: Some(json!({"slide": n})),
+                    locator: Some(json!({"slide": i + 1})),
                 });
             }
             segments
@@ -179,7 +194,7 @@ fn attr(element: &BytesStart<'_>, name: &[u8]) -> Result<Option<String>> {
     Ok(None)
 }
 
-fn notes_part(source: impl BufRead) -> Result<Option<String>> {
+fn notes_part(source: impl BufRead, part: &str) -> Result<Option<String>> {
     let mut reader = Reader::from_reader(source);
     let mut buf = Vec::new();
     loop {
@@ -189,13 +204,7 @@ fn notes_part(source: impl BufRead) -> Result<Option<String>> {
                     && attr(&e, b"TargetMode")?.as_deref() != Some("External")
                     && let Some(target) = attr(&e, b"Target")?
                 {
-                    if let Some(path) = target.strip_prefix('/') {
-                        return Ok(Some(path.to_owned()));
-                    }
-                    if let Some(path) = target.strip_prefix("../") {
-                        return Ok(Some(format!("ppt/{path}")));
-                    }
-                    return Ok(Some(format!("ppt/slides/{target}")));
+                    return Ok(crate::office::resolve_slide_target(part, &target));
                 }
             }
             Event::Eof => return Ok(None),

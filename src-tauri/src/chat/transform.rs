@@ -298,7 +298,7 @@ pub(super) async fn run(
     }
 
     // The editor can clip a preview mid-unit. Never replace a partial paragraph, line, or cell.
-    let prefix = doc.text.strip_suffix("\n[…truncated]");
+    let prefix = doc.truncated.then(|| doc.text.strip_suffix("\n[…truncated]").unwrap_or(&doc.text));
     let text = prefix.unwrap_or(&doc.text);
     let (sheet, units, limited) = if cells {
         let complete_rows = if prefix.is_some() {

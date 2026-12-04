@@ -42,12 +42,13 @@
 </script>
 
 {#if appSettings.loaded}
+  {#if appSettings.value.onboarded}
+    <Workbench covered={forceOnboarding} />
+  {/if}
   {#if forceOnboarding || !appSettings.value.onboarded}
     <div class="onboarding">
       <Lazy name="Onboarding" props={{ onDone: onboardingDone }} />
     </div>
-  {:else}
-    <Workbench />
   {/if}
 {/if}
 

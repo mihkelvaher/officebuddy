@@ -29,13 +29,25 @@ export function formatSpeed(bytesPerSec: number): string {
   return `${formatNumber(bytesPerSec / 1_000_000, 1)} MB/s`;
 }
 
+// one Intl.DateTimeFormat per locale + variant (formatDate runs for every row of history lists)
+const dateFormats = new Map<string, Intl.DateTimeFormat>();
 export function formatDate(iso: string): string {
   const d = new Date(iso);
   if (isNaN(d.getTime())) return "";
   const now = new Date();
   const sameDay = d.toDateString() === now.toDateString();
   try {
-    return new Intl.DateTimeFormat(i18n.locale, sameDay ? { hour: "2-digit", minute: "2-digit" } : { day: "numeric", month: "short", year: d.getFullYear() === now.getFullYear() ? undefined : "numeric" }).format(d);
+    const variant = sameDay ? "time" : d.getFullYear() === now.getFullYear() ? "day" : "year";
+    const key = `${i18n.locale}|${variant}`;
+    let f = dateFormats.get(key);
+    if (!f) {
+      f = new Intl.DateTimeFormat(
+        i18n.locale,
+        variant === "time" ? { hour: "2-digit", minute: "2-digit" } : { day: "numeric", month: "short", year: variant === "year" ? "numeric" : undefined },
+      );
+      dateFormats.set(key, f);
+    }
+    return f.format(d);
   } catch {
     return d.toLocaleString();
   }

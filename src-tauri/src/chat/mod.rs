@@ -58,36 +58,40 @@ impl ChatRuntime {
 
 type St<'a> = tauri::State<'a, Arc<AppState>>;
 
-#[tauri::command]
+// The commands below are `async`: Tauri then runs them on its worker pool instead of the UI
+// (main) thread, so waiting for the shared database lock (held during a search or a version
+// snapshot) never freezes the window.
+
+#[tauri::command(async)]
 pub fn list_conversations(state: St<'_>, include_archived: Option<bool>) -> CmdResult<Vec<Conversation>> {
     Ok(store::list_conversations(&state.db.lock(), include_archived.unwrap_or(false))?)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn create_conversation(state: St<'_>, title: Option<String>) -> CmdResult<Conversation> {
     Ok(store::create_conversation(&state.db.lock(), title.as_deref().unwrap_or("").trim())?)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn rename_conversation(state: St<'_>, id: String, title: String) -> CmdResult<()> {
     store::rename_conversation(&state.db.lock(), &id, title.trim())?;
     Ok(())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn delete_conversation(state: St<'_>, id: String) -> CmdResult<()> {
     state.chat.cancel(&id);
     store::delete_conversation(&state.db.lock(), &id)?;
     Ok(())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn set_conversation_flags(state: St<'_>, id: String, pinned: bool, archived: bool) -> CmdResult<()> {
     store::set_flags(&state.db.lock(), &id, pinned, archived)?;
     Ok(())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn get_messages(state: St<'_>, conversation_id: String) -> CmdResult<Vec<ChatMessage>> {
     Ok(store::get_messages(&state.db.lock(), &conversation_id)?)
 }
@@ -168,18 +172,17 @@ pub fn start_message(
         docs: open_docs,
     };
     Ok(tauri::async_runtime::spawn(async move {
-        agent::run(state.clone(), input, channel, cancel).await;
-        state.chat.finish(&conversation_id, &run_id);
+        agent::run(state, input, channel, cancel, run_id).await;
     }))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn cancel_chat(state: St<'_>, conversation_id: String) -> CmdResult<()> {
     state.chat.cancel(&conversation_id);
     Ok(())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn resolve_proposal(state: St<'_>, proposal_id: String, decisions: HashMap<String, String>) -> CmdResult<()> {
     if !store::resolve_proposal(&state.db.lock(), &proposal_id, &decisions)? {
         return Err(msg("Proposal not found."));
@@ -192,12 +195,12 @@ pub async fn search_history(state: St<'_>, query: String) -> CmdResult<Vec<Histo
     Ok(history::search_history(&state, &query).await?)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn list_memories(state: St<'_>) -> CmdResult<Vec<Memory>> {
     Ok(store::list_memories(&state.db.lock())?)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn add_memory(state: St<'_>, text: String) -> CmdResult<Memory> {
     let t = text.trim();
     if t.is_empty() {
@@ -206,24 +209,24 @@ pub fn add_memory(state: St<'_>, text: String) -> CmdResult<Memory> {
     Ok(store::add_memory(&state.db.lock(), t, "user")?)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn update_memory(state: St<'_>, id: i64, text: String) -> CmdResult<()> {
     store::update_memory(&state.db.lock(), id, text.trim())?;
     Ok(())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn delete_memory(state: St<'_>, id: i64) -> CmdResult<()> {
     store::delete_memory(&state.db.lock(), id)?;
     Ok(())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn list_glossary(state: St<'_>) -> CmdResult<Vec<GlossaryEntry>> {
     Ok(store::list_glossary(&state.db.lock())?)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn upsert_glossary(state: St<'_>, term: String, definition: String, aliases: Option<String>) -> CmdResult<GlossaryEntry> {
     let term = term.trim();
     if term.is_empty() {
@@ -233,7 +236,7 @@ pub fn upsert_glossary(state: St<'_>, term: String, definition: String, aliases:
     Ok(store::upsert_glossary(&state.db.lock(), term, definition.trim(), aliases.as_deref())?)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn delete_glossary(state: St<'_>, id: i64) -> CmdResult<()> {
     store::delete_glossary(&state.db.lock(), id)?;
     Ok(())

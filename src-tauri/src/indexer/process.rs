@@ -349,6 +349,7 @@ pub fn reset_embeddings(conn: &Connection, fingerprint: &str) -> rusqlite::Resul
 /// A picture waiting for its vector.
 #[derive(Debug, Clone)]
 pub struct PendingPicture {
+    pub root: String,
     pub chunk_id: i64,
     pub file_id: i64,
     pub path: String,
@@ -361,7 +362,7 @@ pub struct PendingPicture {
 /// Up to `n` pictures without a vector, of read files in reachable roots, newest file first.
 pub fn next_image_batch(conn: &Connection, n: usize) -> rusqlite::Result<Vec<PendingPicture>> {
     conn.prepare_cached(
-        "SELECT c.id, f.id, f.path, f.size, f.mtime, c.locator FROM chunks c
+        "SELECT c.id, f.id, f.path, f.size, f.mtime, c.locator, r.path FROM chunks c
            JOIN files f ON f.id = c.file_id JOIN roots r ON r.id = f.root_id
          WHERE c.modality = 'image' AND c.embed_model IS NULL AND f.status IN ('text', 'embedded')
            AND r.enabled = 1 AND r.offline = 0
@@ -372,7 +373,7 @@ pub fn next_image_batch(conn: &Connection, n: usize) -> rusqlite::Result<Vec<Pen
         let entry = loc
             .and_then(|l| serde_json::from_str::<serde_json::Value>(&l).ok())
             .and_then(|v| v.get("image").and_then(|e| e.as_str()).map(String::from));
-        Ok(PendingPicture { chunk_id: r.get(0)?, file_id: r.get(1)?, path: r.get(2)?, size: r.get(3)?, mtime: r.get(4)?, entry })
+        Ok(PendingPicture { root: r.get(6)?, chunk_id: r.get(0)?, file_id: r.get(1)?, path: r.get(2)?, size: r.get(3)?, mtime: r.get(4)?, entry })
     })?
     .collect()
 }

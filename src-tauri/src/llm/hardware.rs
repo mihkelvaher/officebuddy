@@ -116,6 +116,87 @@ pub fn core_count() -> usize {
         .max(1)
 }
 
+/// CPU threads for a `llama-server` sidecar. `cores` = physical cores, `max` = the user's
+/// "max threads" setting (0 = automatic), `background` = the embedding server, which mostly
+/// indexes in the background.
+///
+/// Physical cores, not logical (hyper-threads only add contention in llama.cpp), at most 8.
+/// Background embedding leaves one core free for the window and the indexer on 4+ cores, and
+/// uses half of that on battery (fewer busy cores = less heat and drain). The chat server runs
+/// while the user waits for an answer, so it keeps all physical cores.
+pub fn sidecar_threads(cores: usize, max: usize, background: bool, on_battery: bool) -> usize {
+    let cores = cores.max(1);
+    if max > 0 {
+        return if background { max.min(cores).clamp(1, 8) } else { max };
+    }
+    if !background {
+        return cores.min(8);
+    }
+    let n = if cores >= 4 { cores - 1 } else { cores };
+    let n = if on_battery { n.div_ceil(2) } else { n };
+    n.clamp(1, 8)
+}
+
+/// Best-effort "running on battery" (false when unknown or on a desktop). Cached for 60 s;
+/// asked only when a sidecar starts.
+pub fn on_battery() -> bool {
+    static LAST: std::sync::Mutex<Option<(Instant, bool)>> = std::sync::Mutex::new(None);
+    if let Some((t, v)) = *LAST.lock().unwrap_or_else(|e| e.into_inner()) {
+        if t.elapsed() < Duration::from_secs(60) {
+            return v;
+        }
+    }
+    let v = query_on_battery();
+    *LAST.lock().unwrap_or_else(|e| e.into_inner()) = Some((Instant::now(), v));
+    v
+}
+
+#[cfg(target_os = "macos")]
+fn query_on_battery() -> bool {
+    run_with_timeout("pmset", &["-g", "batt"], Duration::from_secs(3)).is_some_and(|o| o.contains("Battery Power"))
+}
+
+#[cfg(target_os = "windows")]
+fn query_on_battery() -> bool {
+    // SYSTEM_POWER_STATUS (winbase.h); kernel32 is always linked on Windows.
+    #[repr(C)]
+    #[derive(Default)]
+    struct SystemPowerStatus {
+        ac_line_status: u8,
+        battery_flag: u8,
+        battery_life_percent: u8,
+        system_status_flag: u8,
+        battery_life_time: u32,
+        battery_full_life_time: u32,
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetSystemPowerStatus(status: *mut SystemPowerStatus) -> i32;
+    }
+    let mut st = SystemPowerStatus::default();
+    // SAFETY: plain out-parameter struct with the documented layout.
+    let ok = unsafe { GetSystemPowerStatus(&mut st) } != 0;
+    // ACLineStatus: 0 = offline (battery), 1 = online, 255 = unknown.
+    ok && st.ac_line_status == 0
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn query_on_battery() -> bool {
+    // Linux: on battery when a battery reports "Discharging" and no mains adapter is online.
+    let Ok(dir) = std::fs::read_dir("/sys/class/power_supply") else { return false };
+    let (mut mains_online, mut discharging) = (false, false);
+    for e in dir.flatten() {
+        let p = e.path();
+        let read = |f: &str| std::fs::read_to_string(p.join(f)).map(|s| s.trim().to_string()).unwrap_or_default();
+        match read("type").as_str() {
+            "Mains" => mains_online |= read("online") == "1",
+            "Battery" => discharging |= read("status") == "Discharging",
+            _ => {}
+        }
+    }
+    discharging && !mains_online
+}
+
 // ───────────────────────────── running probe commands ─────────────────────────────
 
 fn hide_window(cmd: &mut Command) {
@@ -926,5 +1007,25 @@ mod tests {
         assert_eq!(adapter_for_variant(&gpus, WIN_VULKAN).unwrap().name, "NVIDIA GeForce RTX 3060");
         assert_eq!(adapter_for_variant(&gpus[..1], WIN_CPU).unwrap().name, "Intel(R) UHD Graphics");
         assert!(adapter_for_variant(&[], WIN_CPU).is_none());
+    }
+
+    #[test]
+    fn sidecar_thread_policy() {
+        // Chat: all physical cores, at most 8; the user's setting wins.
+        assert_eq!(sidecar_threads(4, 0, false, false), 4);
+        assert_eq!(sidecar_threads(4, 0, false, true), 4);
+        assert_eq!(sidecar_threads(16, 0, false, false), 8);
+        assert_eq!(sidecar_threads(4, 6, false, false), 6);
+        // Background embedding on a 4-core laptop: one core left for the window, half on battery.
+        assert_eq!(sidecar_threads(4, 0, true, false), 3);
+        assert_eq!(sidecar_threads(4, 0, true, true), 2);
+        assert_eq!(sidecar_threads(2, 0, true, false), 2);
+        assert_eq!(sidecar_threads(2, 0, true, true), 1);
+        assert_eq!(sidecar_threads(1, 0, true, true), 1);
+        assert_eq!(sidecar_threads(16, 0, true, false), 8);
+        assert_eq!(sidecar_threads(0, 0, true, false), 1);
+        // Explicit setting: capped by cores and 8 for embedding.
+        assert_eq!(sidecar_threads(4, 6, true, true), 4);
+        assert_eq!(sidecar_threads(12, 12, true, false), 8);
     }
 }

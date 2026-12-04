@@ -110,6 +110,54 @@ fn lookup_and_filters() {
 }
 
 #[test]
+fn scoped_keywords_keep_late_matches_after_many_excluded_rows() {
+    let f = Fixture::new();
+    let root = f.add("r");
+    f.write("r/outside.txt", "");
+    f.write("r/sub/inside.md", "");
+    f.sync(root, "r");
+    let conn = f.db.lock();
+    let tx = conn.unchecked_transaction().unwrap();
+    tx.execute_batch(
+        "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i < 20000)
+         INSERT INTO chunks (file_id, ord, text) SELECT (SELECT id FROM files WHERE name='outside.txt'), i, 'quarterly' FROM n;
+         INSERT INTO chunks (file_id, ord, text) SELECT id, 0, 'quarterly' FROM files WHERE name='inside.md';
+         INSERT INTO chunks_fts (rowid, text) SELECT id, text FROM chunks;"
+    ).unwrap();
+    tx.commit().unwrap();
+    for query in [
+        SearchQuery { folder: Some(f.dir.join("r/sub").to_string_lossy().into_owned()), ..q("quarterly") },
+        SearchQuery { exts: Some(vec![".MD".into()]), ..q("quarterly") },
+    ] {
+        let hits = run_search(&conn, &f.lang, &query, None).unwrap();
+        assert_eq!(hits.iter().map(|h| h.name.as_str()).collect::<Vec<_>>(), ["inside.md"]);
+    }
+}
+
+#[test]
+fn scoped_meaning_keeps_a_match_below_the_global_candidate_limit() {
+    let f = Fixture::new();
+    let root = f.add("r");
+    f.write("r/sub/inside.md", "visible");
+    f.sync(root, "r");
+    f.index_all();
+    let conn = f.db.lock();
+    let (cid, fid) = conn.query_row("SELECT id, file_id FROM chunks", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+    let mut rows = vec![(cid, fid, vec![0.9, 0.43589])];
+    for i in 1..=MAX_MEANING_FILES as i64 {
+        rows.push((cid + i, fid + i, vec![1.0, 0.0]));
+    }
+    for i in 1..=3000 {
+        rows.push((cid + MAX_MEANING_FILES as i64 + i, fid + 1, vec![0.0, 1.0]));
+    }
+    let m = Matrix::from_rows(2, rows);
+    let query = SearchQuery { exts: Some(vec!["md".into()]), ..q("paraphrase") };
+    let hits = run_search(&conn, &f.lang, &query, Some((&[1.0, 0.0], &m))).unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].name, "inside.md");
+}
+
+#[test]
 fn prefix_while_typing() {
     let (f, _) = corpus();
     assert_eq!(f.search("kitt").len(), 1);

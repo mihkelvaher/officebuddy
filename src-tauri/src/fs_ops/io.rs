@@ -93,13 +93,33 @@ pub(crate) fn read_text(path: &Path) -> Result<(String, TextEncoding)> {
     Ok((encoding.decode(&bytes), encoding))
 }
 
-/// Stage in the destination directory so replacement is a single filesystem operation.
-/// Keep a symbolic link intact when an editor saves through it.
-pub(crate) fn atomic_write(
-    path: &Path,
-    write: impl FnOnce(&mut File) -> Result<()>,
-) -> Result<i64> {
-    save_file(path, None, write)
+/// Revision captured before reading the source, including its absence for a new file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct FileRevision(Option<(std::time::SystemTime, u64)>);
+
+impl FileRevision {
+    pub(crate) fn observe(path: &Path, expected: Option<i64>) -> Result<Self> {
+        match fs::metadata(path) {
+            Ok(meta) => {
+                if expected.is_some_and(|expected| expected != mtime(&meta)) {
+                    bail!("CONFLICT: This file was changed by another program after it was opened.");
+                }
+                Ok(Self(Some((meta.modified()?, meta.len()))))
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound && expected.is_none() => Ok(Self(None)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                bail!("CONFLICT: This file was moved or deleted after it was opened.")
+            }
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    pub(crate) fn check(self, path: &Path) -> Result<()> {
+        if Self::observe(path, None)? != self {
+            bail!("CONFLICT: This file changed during the save.");
+        }
+        Ok(())
+    }
 }
 
 /// Save `path` with the bytes produced by `write`.
@@ -125,8 +145,10 @@ pub(crate) fn atomic_write(
 pub(crate) fn save_file(
     path: &Path,
     backup: Option<&Path>,
+    revision: FileRevision,
     write: impl FnOnce(&mut File) -> Result<()>,
 ) -> Result<i64> {
+    let original = path;
     let path = match fs::symlink_metadata(path) {
         Ok(meta) if meta.is_symlink() => fs::canonicalize(path)?,
         Ok(_) => path.to_owned(),
@@ -153,25 +175,29 @@ pub(crate) fn save_file(
         }
         write(&mut file)?;
         file.sync_all()?;
+        revision.check(original)?;
         if in_place {
             drop(file);
+            let mut src = File::open(&temp)?;
+            let mut dst = fs::OpenOptions::new().write(true).open(&path)?;
+            revision.check(original)?;
+            dst.set_len(0)?;
             let copied = (|| -> Result<i64> {
-                let mut src = File::open(&temp)?;
-                let mut dst = fs::OpenOptions::new().write(true).truncate(true).open(&path)?;
                 io::copy(&mut src, &mut dst)?;
                 dst.sync_all()?;
                 Ok(mtime(&dst.metadata()?))
             })();
-            if copied.is_err() {
-                if let Some(snapshot) = backup {
-                    if let Err(e) = fs::OpenOptions::new()
-                        .write(true)
-                        .truncate(true)
-                        .open(&path)
-                        .and_then(|mut dst| io::copy(&mut File::open(snapshot)?, &mut dst))
-                    {
-                        log::warn!("could not roll back {} from its version: {e}", path.display());
-                    }
+            if copied.is_err() && let Some(snapshot) = backup {
+                let restored = (|| -> io::Result<()> {
+                    use std::io::Seek;
+                    let mut source = File::open(snapshot)?;
+                    dst.rewind()?;
+                    dst.set_len(0)?;
+                    io::copy(&mut source, &mut dst)?;
+                    dst.sync_all()
+                })();
+                if let Err(e) = restored {
+                    log::warn!("could not roll back {} from its version: {e}", path.display());
                 }
             }
             let _ = fs::remove_file(&temp);
@@ -186,25 +212,6 @@ pub(crate) fn save_file(
         let _ = fs::remove_file(&temp);
     }
     result
-}
-
-/// Optimistic concurrency check: the caller saw the file at `expected` (ms). Errors start with
-/// "CONFLICT:" so the UI can ask the user whether to overwrite.
-pub(crate) fn check_expected_mtime(path: &Path, expected: Option<i64>) -> Result<()> {
-    let Some(expected) = expected else { return Ok(()) };
-    match fs::metadata(path) {
-        Ok(meta) => {
-            let current = mtime(&meta);
-            if (current - expected).abs() > 1000 {
-                bail!("CONFLICT: This file was changed by another program after it was opened.");
-            }
-            Ok(())
-        }
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            bail!("CONFLICT: This file was moved or deleted after it was opened.")
-        }
-        Err(e) => Err(e.into()),
-    }
 }
 
 /// Largest text file the editor opens (bigger ones: "open with default app").
@@ -265,18 +272,39 @@ mod tests {
         fs::hard_link(&p, &link).unwrap();
         let snap = d.join("snap");
         fs::copy(&p, &snap).unwrap();
-        save_file(&p, Some(&snap), |f| Ok(f.write_all(b"new")?)).unwrap();
+        save_file(&p, Some(&snap), FileRevision::observe(&p, None).unwrap(), |f| Ok(f.write_all(b"new")?)).unwrap();
         assert_eq!(fs::read_to_string(&link).unwrap(), "new", "same inode updated");
         assert_eq!(fs::metadata(&p).unwrap().permissions().mode() & 0o777, 0o640);
         // without a backup: temp + rename (link keeps the old bytes, permissions copied)
-        save_file(&p, None, |f| Ok(f.write_all(b"newer")?)).unwrap();
+        save_file(&p, None, FileRevision::observe(&p, None).unwrap(), |f| Ok(f.write_all(b"newer")?)).unwrap();
         assert_eq!(fs::read_to_string(&p).unwrap(), "newer");
         assert_eq!(fs::read_to_string(&link).unwrap(), "new");
         assert_eq!(fs::metadata(&p).unwrap().permissions().mode() & 0o777, 0o640);
         // a failing writer never touches the original, in place or not
-        assert!(save_file(&p, Some(&snap), |_| bail!("boom")).is_err());
+        assert!(save_file(&p, Some(&snap), FileRevision::observe(&p, None).unwrap(), |_| bail!("boom")).is_err());
         assert_eq!(fs::read_to_string(&p).unwrap(), "newer");
         assert_eq!(fs::read_dir(&d).unwrap().count(), 3, "no temp files left");
+        fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn external_change_during_staging_survives_both_commit_methods() {
+        let d = temp_dir();
+        let path = d.join("notes.txt");
+        let backup = d.join("snapshot");
+        for snapshot in [None, Some(backup.as_path())] {
+            fs::write(&path, "original").unwrap();
+            fs::copy(&path, &backup).unwrap();
+            let revision = FileRevision::observe(&path, None).unwrap();
+            let error = save_file(&path, snapshot, revision, |out| {
+                out.write_all(b"mine")?;
+                fs::write(&path, "external change")?;
+                Ok(())
+            }).unwrap_err();
+            assert!(error.to_string().starts_with("CONFLICT:"), "{error}");
+            assert_eq!(fs::read_to_string(&path).unwrap(), "external change");
+            assert_eq!(fs::read_dir(&d).unwrap().count(), 2);
+        }
         fs::remove_dir_all(d).unwrap();
     }
 
@@ -286,12 +314,12 @@ mod tests {
         let p = d.join("a.txt");
         fs::write(&p, "x").unwrap();
         let m = mtime(&fs::metadata(&p).unwrap());
-        assert!(check_expected_mtime(&p, None).is_ok());
-        assert!(check_expected_mtime(&p, Some(m)).is_ok());
-        assert!(check_expected_mtime(&p, Some(m - 500)).is_ok(), "within 1 s tolerance");
-        let e = check_expected_mtime(&p, Some(m - 5000)).unwrap_err().to_string();
+        assert!(FileRevision::observe(&p, None).is_ok());
+        assert!(FileRevision::observe(&p, Some(m)).is_ok());
+        assert!(FileRevision::observe(&p, Some(m - 1)).is_err());
+        let e = FileRevision::observe(&p, Some(m - 5000)).unwrap_err().to_string();
         assert!(e.starts_with("CONFLICT:"), "{e}");
-        let e = check_expected_mtime(&d.join("gone.txt"), Some(m)).unwrap_err().to_string();
+        let e = FileRevision::observe(&d.join("gone.txt"), Some(m)).unwrap_err().to_string();
         assert!(e.starts_with("CONFLICT:"), "{e}");
         assert!(check_read_size(&p, 1).is_ok());
         let e = check_read_size(&p, 0).unwrap_err().to_string();

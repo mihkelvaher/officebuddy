@@ -186,9 +186,29 @@ pub struct RawMessage {
 }
 
 pub fn raw_messages(conn: &Connection, conv: &str) -> rusqlite::Result<Vec<RawMessage>> {
-    let mut st = conn.prepare(
-        "SELECT id, role, content, payload, created_at FROM messages WHERE conversation_id = ?1 ORDER BY ord",
-    )?;
+    raw_messages_where(conn, conv, "")
+}
+
+/// [`raw_messages`] without the tool rows (full tool output, which the history prompt does not
+/// use: it quotes the results stored in the assistant's payload).
+pub fn history_messages(conn: &Connection, conv: &str) -> rusqlite::Result<Vec<RawMessage>> {
+    raw_messages_where(conn, conv, " AND role <> 'tool'")
+}
+
+/// Text of the first user message of a conversation.
+pub fn first_user_message(conn: &Connection, conv: &str) -> rusqlite::Result<Option<String>> {
+    conn.query_row(
+        "SELECT content FROM messages WHERE conversation_id = ?1 AND role = 'user' ORDER BY ord LIMIT 1",
+        [conv],
+        |r| r.get(0),
+    )
+    .optional()
+}
+
+fn raw_messages_where(conn: &Connection, conv: &str, filter: &str) -> rusqlite::Result<Vec<RawMessage>> {
+    let mut st = conn.prepare_cached(&format!(
+        "SELECT id, role, content, payload, created_at FROM messages WHERE conversation_id = ?1{filter} ORDER BY ord"
+    ))?;
     let rows = st.query_map([conv], |r| {
         Ok(RawMessage {
             id: r.get(0)?,

@@ -66,7 +66,9 @@ body {
   line-height: 1.45;
   -webkit-font-smoothing: antialiased;
   font-synthesis: none;
-  text-rendering: optimizeLegibility;
+  /* not optimizeLegibility: it forces kerning/ligature shaping on all text, which slows layout of
+     long lists and documents on low-end machines */
+  text-rendering: auto;
   user-select: none;
   -webkit-user-select: none;
   cursor: default;
@@ -195,4 +197,16 @@ button {
 
 .muted {
   color: var(--fg-2);
+}
+
+/* Respect "reduce motion": no spinners/pulses/transitions running (also spares weak GPUs). */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
 }

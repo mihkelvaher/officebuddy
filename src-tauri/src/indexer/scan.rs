@@ -95,6 +95,34 @@ pub fn excluded_under(root: &Path, path: &Path) -> bool {
     false
 }
 
+/// Watcher paths and queued files can acquire a directory link after the original walk.
+pub(crate) fn within_root(root: &Path, path: &Path) -> std::io::Result<bool> {
+    if !path.starts_with(root) || excluded_under(root, path) {
+        return Ok(false);
+    }
+    let resolved = canonical(path)?;
+    if !resolved.starts_with(root) || excluded_under(root, &resolved) {
+        return Ok(false);
+    }
+    if resolved != path {
+        // Canonicalization may also correct spelling or casing. Permit those differences,
+        // but apply the walk's no-links rule to every component below the selected root.
+        for ancestor in path.ancestors().take_while(|p| p.starts_with(root)) {
+            if std::fs::symlink_metadata(ancestor)?.file_type().is_symlink() {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
+pub(crate) fn checked_metadata(root: &Path, path: &Path) -> std::io::Result<std::fs::Metadata> {
+    if !within_root(root, path)? {
+        return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "File is outside the indexed folder."));
+    }
+    std::fs::metadata(path)
+}
+
 #[derive(Debug, Clone)]
 pub struct Found {
     pub path: String,
@@ -267,17 +295,26 @@ pub fn delete_root_files(conn: &Connection, root_id: i64) -> rusqlite::Result<()
 }
 
 pub fn insert_file(conn: &Connection, lang: &LangRegistry, root_id: i64, root: &Path, f: &Found) -> rusqlite::Result<i64> {
-    conn.execute(
+    insert_file_named(conn, root_id, f, &name_row_text(lang, root, Path::new(&f.path)))
+}
+
+/// [`insert_file`] with the name row computed beforehand (outside the write transaction).
+fn insert_file_named(conn: &Connection, root_id: i64, f: &Found, name_row: &str) -> rusqlite::Result<i64> {
+    conn.prepare_cached(
         "INSERT INTO files (root_id, path, name, ext, size, mtime, status) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-        params![root_id, f.path, f.name, f.ext, f.size, f.mtime, if f.cloud { "cloud" } else { "pending" }],
-    )?;
+    )?
+    .execute(params![root_id, f.path, f.name, f.ext, f.size, f.mtime, if f.cloud { "cloud" } else { "pending" }])?;
     let id = conn.last_insert_rowid();
-    conn.execute(
-        "INSERT INTO chunks_fts (rowid, text, norm, name) VALUES (?1, '', '', ?2)",
-        params![-id, name_row_text(lang, root, Path::new(&f.path))],
-    )?;
+    conn.prepare_cached("INSERT INTO chunks_fts (rowid, text, norm, name) VALUES (?1, '', '', ?2)")?
+        .execute(params![-id, name_row])?;
     Ok(id)
 }
+
+/// New files are inserted in write transactions of this many files after the diff itself is
+/// committed. The first sync of a 100k-file folder took the write lock for 2.2 s in one go on
+/// a fast Mac (several times that on an HDD laptop: longer than the 5 s busy timeout of the
+/// app's other writers, e.g. saving a chat message); now each lock lasts ~50 ms.
+const INSERT_BATCH: usize = 2000;
 
 /// A file was renamed or moved: point its row at the new path and keep its text and vectors
 /// (nothing is read or embedded again). The name row is rebuilt; if the file name changed,
@@ -321,6 +358,8 @@ pub struct SyncStats {
     pub moved: usize,
     /// The root folder is not reachable (unplugged drive, VPN off, deleted): nothing changed.
     pub offline: bool,
+    /// A pause interrupted the walk before it could be committed.
+    pub interrupted: bool,
 }
 
 /// Bring the DB in line with disk for everything at or below `scope` inside root `root_id`.
@@ -377,12 +416,19 @@ pub fn sync_scopes(
                 }
                 db_scopes.push(actual.clone());
             }
-            let w = walk_full(&actual, data_dir, &stop);
-            walked.found.extend(w.found);
-            walked.unreadable.extend(w.unreadable);
+            match within_root(root, &actual) {
+                Ok(true) => {
+                    let w = walk_full(&actual, data_dir, &stop);
+                    walked.found.extend(w.found);
+                    walked.unreadable.extend(w.unreadable);
+                }
+                Ok(false) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(_) => walked.unreadable.push(actual),
+            }
         }
         if stop() {
-            return Ok(SyncStats::default());
+            return Ok(SyncStats { interrupted: true, ..Default::default() });
         }
     }
     // The drive went away during the walk: missing files are not deletions.
@@ -495,6 +541,7 @@ pub(crate) fn apply_scopes(conn: &Connection, lang: &LangRegistry, root_id: i64,
     for (path, e) in &existing {
         vanished.entry((e.size, e.mtime)).or_default().push(path.clone());
     }
+    let mut to_insert: Vec<&Found> = Vec::new();
     for f in new_files {
         let other: Option<i64> = tx.query_row("SELECT id FROM files WHERE path = ?1", [&f.path], |r| r.get(0)).optional()?;
         if other.is_some() {
@@ -524,14 +571,25 @@ pub(crate) fn apply_scopes(conn: &Connection, lang: &LangRegistry, root_id: i64,
                 continue;
             }
         }
-        insert_file(&tx, lang, root_id, root, f)?;
-        stats.added += 1;
+        to_insert.push(f);
     }
     for (_, e) in existing {
         delete_file(&tx, e.id)?;
         stats.removed += 1;
     }
     tx.commit()?;
+    // New files are independent rows: inserting them in several short transactions can't
+    // leave anything inconsistent (a crash in between just leaves the rest for the next walk).
+    for batch in to_insert.chunks(INSERT_BATCH) {
+        // Language analysis of the names is CPU work: done before taking the write lock.
+        let names: Vec<String> = batch.iter().map(|f| name_row_text(lang, root, Path::new(&f.path))).collect();
+        let tx = crate::indexer::process::write_tx(conn)?;
+        for (f, name) in batch.iter().zip(&names) {
+            insert_file_named(&tx, root_id, f, name)?;
+        }
+        tx.commit()?;
+        stats.added += batch.len();
+    }
     Ok(stats)
 }
 

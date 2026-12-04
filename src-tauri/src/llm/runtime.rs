@@ -357,6 +357,40 @@ pub fn no_window(cmd: &mut tokio::process::Command) {
     let _ = cmd;
 }
 
+/// Nice value of background sidecars on macOS / Linux (0 = normal, 19 = lowest).
+pub const BACKGROUND_NICE: i32 = 10;
+
+#[cfg(unix)]
+unsafe extern "C" {
+    fn setpriority(which: i32, who: u32, prio: i32) -> i32;
+}
+
+/// Start the process below normal priority (the embedding server, which mostly indexes in the
+/// background), so the window and the chat server get the processor first when both want it.
+/// It still uses idle cores at full speed. Windows: `BELOW_NORMAL_PRIORITY_CLASS` (keeps
+/// `CREATE_NO_WINDOW`; call instead of [`no_window`]); macOS / Linux: nice 10, set in the child
+/// before `exec`, so every thread the engine starts inherits it.
+pub fn below_normal_priority(cmd: &mut tokio::process::Command) {
+    #[cfg(windows)]
+    {
+        cmd.creation_flags(0x0800_0000 | 0x0000_4000); // CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS
+    }
+    #[cfg(unix)]
+    {
+        let hook = || {
+            // PRIO_PROCESS (0) of this process (0). Only async-signal-safe calls between fork and
+            // exec: a plain syscall. A failure just leaves normal priority.
+            // SAFETY: setpriority has no memory-safety preconditions.
+            unsafe { setpriority(0, 0, BACKGROUND_NICE) };
+            Ok(())
+        };
+        // SAFETY: the hook only makes one async-signal-safe system call.
+        unsafe { cmd.pre_exec(hook) };
+    }
+    #[cfg(not(any(windows, unix)))]
+    let _ = cmd;
+}
+
 pub async fn probe_version(binary: &Path) -> Option<String> {
     let mut cmd = tokio::process::Command::new(binary);
     cmd.arg("--version").stdin(std::process::Stdio::null()).kill_on_drop(true);
@@ -365,6 +399,7 @@ pub async fn probe_version(binary: &Path) -> Option<String> {
     }
     no_window(&mut cmd);
     let out = tokio::time::timeout(Duration::from_secs(15), cmd.output()).await.ok()?.ok()?;
+    if !out.status.success() { return None; }
     let text = format!("{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
     parse_version(&text)
 }
@@ -413,46 +448,50 @@ pub async fn prepare_binary(binary: &Path, libs: &[PathBuf]) {
     let _ = (binary, libs);
 }
 
-/// Copy a user-chosen llama-server (and the shared libraries in its folder) into
-/// `runtime/custom/`, so the app runs its own copy: nothing outside the data folder gets its
-/// quarantine flag removed, and later changes to the original folder don't affect the app.
-/// Returns the copied binary and libraries.
-pub fn copy_custom_runtime(paths: &DataPaths, binary: &Path) -> anyhow::Result<(PathBuf, Vec<PathBuf>)> {
-    let dest = paths.runtime().join(VARIANT_CUSTOM);
-    let src_dir = binary.parent().ok_or_else(|| anyhow::anyhow!("Please choose the llama-server program."))?;
+/// Build the candidate in a fresh directory. It only becomes active when runtime.json
+/// points at it, so a failed copy, probe, config write, or process exit preserves the old engine.
+fn stage_custom_runtime(paths: &DataPaths, binary: &Path) -> anyhow::Result<(tempfile::TempDir, PathBuf)> {
+    let parent = paths.runtime().join(VARIANT_CUSTOM);
+    std::fs::create_dir_all(&parent)?;
+    let dir = tempfile::Builder::new().prefix("build-").tempdir_in(parent)?;
     let name = binary.file_name().ok_or_else(|| anyhow::anyhow!("Please choose the llama-server program."))?;
-    let same = matches!((std::fs::canonicalize(src_dir), std::fs::canonicalize(&dest)), (Ok(a), Ok(b)) if a == b);
-    if same {
-        // already our copy (chosen again)
-        let bin = dest.join(name);
-        let libs = sibling_libs(&bin);
-        return Ok((bin, libs));
-    }
-    let staging = paths.runtime().join(format!("{VARIANT_CUSTOM}.tmp"));
-    if staging.exists() {
-        std::fs::remove_dir_all(&staging)?;
-    }
-    std::fs::create_dir_all(&staging)?;
-    let copy_all = || -> anyhow::Result<()> {
-        std::fs::copy(binary, staging.join(name))?;
-        for lib in sibling_libs(binary) {
-            if let Some(n) = lib.file_name() {
-                std::fs::copy(&lib, staging.join(n))?; // follows symlinks: copies the real library
-            }
+    let copied = dir.path().join(name);
+    std::fs::copy(binary, &copied)?;
+    for lib in sibling_libs(binary) {
+        if let Some(name) = lib.file_name() {
+            std::fs::copy(&lib, dir.path().join(name))?;
         }
-        Ok(())
-    };
-    if let Err(e) = copy_all() {
-        let _ = std::fs::remove_dir_all(&staging);
-        return Err(e);
     }
-    if dest.exists() {
-        std::fs::remove_dir_all(&dest)?;
+    Ok((dir, copied))
+}
+
+pub async fn import_custom_runtime<F: std::future::Future>(
+    paths: &DataPaths, binary: PathBuf, pause: impl FnOnce() -> F,
+) -> anyhow::Result<()> {
+    let data = paths.clone();
+    let (dir, copied) = tokio::task::spawn_blocking(move || stage_custom_runtime(&data, &binary)).await??;
+    prepare_binary(&copied, &sibling_libs(&copied)).await;
+    let version = probe_version(&copied).await.ok_or_else(|| {
+        anyhow::anyhow!("That program did not start correctly. Is it a llama-server build for this computer?")
+    })?;
+
+    let _paused = pause().await;
+    let previous = find(paths);
+    write_config(paths, &RuntimeInfo::new(copied, VARIANT_CUSTOM, Some(version)))?;
+    let _installed_directory = dir.keep();
+
+    // Older releases stored binaries directly in custom/. Delete only the individual
+    // build directories created by this importer.
+    let parent = paths.runtime().join(VARIANT_CUSTOM);
+    if let Some(previous) = previous.filter(|r| r.variant == VARIANT_CUSTOM)
+        && let Some(old) = previous.binary.parent()
+        && old.parent() == Some(parent.as_path())
+        && old.file_name().is_some_and(|s| s.to_string_lossy().starts_with("build-"))
+        && let Err(e) = std::fs::remove_dir_all(old)
+    {
+        log::warn!("Could not remove the retired AI engine: {e}");
     }
-    std::fs::rename(&staging, &dest)?;
-    let bin = dest.join(name);
-    let libs = sibling_libs(&bin);
-    Ok((bin, libs))
+    Ok(())
 }
 
 fn extract_zip(archive: &Path, dest: &Path) -> anyhow::Result<()> {
@@ -754,16 +793,54 @@ mod tests {
             std::fs::write(user.join(f), "x").unwrap();
         }
         let paths = DataPaths { root: base.join("data") };
-        let (copied, libs) = copy_custom_runtime(&paths, &bin).unwrap();
-        assert_eq!(copied, paths.runtime().join(VARIANT_CUSTOM).join(binary_name()));
+        let (dir, copied) = stage_custom_runtime(&paths, &bin).unwrap();
+        let libs = sibling_libs(&copied);
+        assert_eq!(copied, dir.path().join(binary_name()));
         assert_eq!(std::fs::read_to_string(&copied).unwrap(), "bin");
         let names: Vec<String> = libs.iter().map(|l| l.file_name().unwrap().to_string_lossy().into_owned()).collect();
         assert_eq!(names, vec!["default.metallib", "ggml-cpu.dll", "libggml.so.1", "libllama.dylib"]);
-        assert!(!paths.runtime().join(VARIANT_CUSTOM).join("README.md").exists());
-        // choosing the copy again keeps it
-        let (again, _) = copy_custom_runtime(&paths, &copied).unwrap();
-        assert!(again.is_file());
+        assert!(!dir.path().join("README.md").exists());
+        drop(dir);
         std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn failed_custom_import_keeps_the_active_engine() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = DataPaths { root: dir.path().join("data") };
+        let src = dir.path().join(binary_name());
+        std::fs::write(&src, "#!/bin/sh\necho 'version: 123'\n").unwrap();
+        import_custom_runtime(&paths, src.clone(), || async {}).await.unwrap();
+        let first = find(&paths).unwrap();
+        assert_eq!(first.version.as_deref(), Some("b123"));
+        std::fs::write(&src, "#!/bin/sh\necho 'version: 456'\nexit 1\n").unwrap();
+        assert!(import_custom_runtime(&paths, src.clone(), || async {}).await.is_err());
+        assert_eq!(find(&paths), Some(first.clone()));
+        assert_eq!(probe_version(&first.binary).await, first.version);
+        std::fs::write(&src, "#!/bin/sh\necho 'version: 789'\n").unwrap();
+        import_custom_runtime(&paths, src, || async {}).await.unwrap();
+        assert_eq!(find(&paths).unwrap().version.as_deref(), Some("b789"));
+        assert!(!first.binary.exists());
+        assert_eq!(paths.runtime().join(VARIANT_CUSTOM).read_dir().unwrap().count(), 1);
+    }
+
+    /// The background (embedding) server runs at nice 10, inherited from before `exec`.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn below_normal_priority_sets_nice() {
+        unsafe extern "C" {
+            fn getpriority(which: i32, who: u32) -> i32;
+        }
+        let mut cmd = tokio::process::Command::new("sleep");
+        cmd.arg("5").kill_on_drop(true);
+        below_normal_priority(&mut cmd);
+        let child = cmd.spawn().unwrap();
+        let pid = child.id().unwrap();
+        // SAFETY: plain query of another process's priority.
+        let nice = unsafe { getpriority(0, pid) };
+        assert_eq!(nice, BACKGROUND_NICE);
+        drop(child);
     }
 
     #[test]

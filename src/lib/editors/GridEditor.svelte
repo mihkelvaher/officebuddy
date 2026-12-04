@@ -1,10 +1,11 @@
 <script lang="ts">
   import { onMount, tick, untrack } from "svelte";
+  import { SvelteMap } from "svelte/reactivity";
   import { readTextFile, readWorkbook, writeCells, writeTextFile, type CellChange, type CellValue, type Sheet } from "$lib/api";
   import { workspace, type EditorTab, type Locator } from "$lib/stores/workspace.svelte";
   import { ui } from "$lib/stores/ui.svelte";
   import { isEditable } from "./kinds";
-  import { colName, detectDelimiter, display, parseCsv, parseInput, parseRef, recalcSheet, ref, serializeCsv, toTsv } from "./sheet";
+  import { acknowledgeSavedCells, colName, detectDelimiter, display, editableCellRef, editValue, parseCsv, parseRef, recalcSheet, ref, serializeCsv, toTsv } from "./sheet";
   import { extOf, modKey } from "$lib/workbench/paths";
   import { fileMtime, isTooLarge, saveChecked } from "./fileSync";
   import TooLarge from "./TooLarge.svelte";
@@ -29,7 +30,9 @@
   let error = $state<string | null>(null);
   let delim = ",";
   let eol = "\n";
-  let changes = new Map<string, CellChange>();
+  let trailingNewline = true;
+  const changes = new SvelteMap<string, CellChange>();
+  let saving = false;
   /** disk mtime of the loaded / last saved file (sent as expectedMtime) */
   let mtime: number | null = null;
 
@@ -104,7 +107,8 @@
         const f = await readTextFile(tab.path);
         mtime = f.mtime;
         delim = detectDelimiter(f.text, ext);
-        eol = f.text.includes("\r\n") ? "\r\n" : "\n";
+        eol = f.text.match(/\r\n|\r|\n/)?.[0] ?? "\n";
+        trailingNewline = !f.text || /[\r\n]$/.test(f.text);
         const rows = parseCsv(f.text, delim).map((r) => r.map((v) => (v === "" ? null : (v as CellValue))));
         sheets = [{ name: tab.name.replace(/\.[^.]+$/, ""), rows, formulas: {} }];
       } else {
@@ -116,17 +120,29 @@
         // recomputing); refresh the formulas we can evaluate, keep cached values for the rest.
         for (const sh of sheets) recalcSheet(sh);
       }
-      changes = new Map();
+      changes.clear();
+      editing = null;
+      formulaDraft = null;
       si = Math.min(si, sheets.length - 1);
       version++;
-      workspace.setDirty(tab.id, false);
     } catch (e) {
       error = String(e);
     }
     loading = false;
   }
 
+  function hasDraft() {
+    return (editing !== null && editing.value !== rawInput(editing.r, editing.c)) ||
+      (formulaDraft !== null && formulaDraft !== focusInput);
+  }
+
+  $effect(() => {
+    const dirty = changes.size > 0 || hasDraft();
+    untrack(() => workspace.setDirty(tab.id, dirty));
+  });
+
   async function save(): Promise<boolean> {
+    if (saving || loading) return false;
     if (!editable) {
       ui.toast(t("editor.grid.viewOnlyKind"));
       return false;
@@ -135,30 +151,32 @@
     // a value typed in the formula bar that was not confirmed yet (Ctrl+S straight from the bar)
     if (formulaDraft !== null && formulaDraft !== focusInput) setCell(si, focus.r, focus.c, formulaDraft);
     formulaDraft = null;
-    let write: (exp: number | null) => Promise<number>;
-    // what this save writes: edits made while it runs stay unsaved (and the tab dirty)
-    const savedVersion = version;
-    const saving = new Map(changes);
-    if (isCsv) {
-      const text = serializeCsv(sheets[0].rows, delim, eol);
-      write = (exp) => writeTextFile(tab.path, text, exp);
-    } else {
-      if (!changes.size) {
-        workspace.setDirty(tab.id, false);
-        return true;
+    if (!changes.size) return true;
+    const batch = new Map(changes);
+    const path = tab.path;
+    saving = true;
+    try {
+      let write: (exp: number | null) => Promise<number>;
+      if (isCsv) {
+        const { rows, formulas } = sheets[0];
+        const text = serializeCsv(rows, delim, eol, formulas, trailingNewline);
+        write = (exp) => writeTextFile(path, text, exp);
+      } else {
+        const list = [...batch.values()];
+        write = (exp) => writeCells(path, list, exp);
       }
-      const list = [...changes.values()];
-      write = (exp) => writeCells(tab.path, list, exp);
+      const result = await saveChecked(tab.name, mtime, write);
+      if (!result.ok) {
+        if (result.reload) await load();
+        return false;
+      }
+      mtime = result.mtime;
+      const clean = acknowledgeSavedCells(changes, batch) && !hasDraft();
+      workspace.setDirty(tab.id, !clean);
+      return clean;
+    } finally {
+      saving = false;
     }
-    const r = await saveChecked(tab.name, mtime, write);
-    if (!r.ok) {
-      if (r.reload) await load();
-      return false;
-    }
-    mtime = r.mtime;
-    for (const [k, v] of saving) if (changes.get(k) === v) changes.delete(k);
-    workspace.setDirty(tab.id, isCsv ? version !== savedVersion : changes.size > 0);
-    return true;
   }
 
   // ── mutation ──
@@ -168,14 +186,7 @@
     const row = sh.rows[r];
     while (row.length <= c) row.push(null);
     const a1 = ref(r, c);
-    let value: CellValue;
-    let f: string | null = formula ?? null;
-    if (typeof input === "string" && input.startsWith("=") && input.length > 1 && formula === undefined) {
-      f = input.slice(1);
-      value = null;
-    } else {
-      value = typeof input === "string" ? parseInput(input) : input;
-    }
+    const { value, formula: f } = editValue(input, formula);
     row[c] = value;
     if (!sh.formulas) sh.formulas = {};
     if (f) sh.formulas[a1] = f;
@@ -445,8 +456,8 @@
         applyCell(ch) {
           let i = sheets.findIndex((s) => s.name === ch.sheet);
           if (i < 0 && isCsv) i = 0;
-          const p = parseRef(ch.cell);
-          if (i < 0 || !p) return false;
+          const p = editableCellRef(ch.cell);
+          if (!editable || i < 0 || !p) return false;
           setCell(i, p.r, p.c, ch.value, ch.formula ?? null);
           return true;
         },

@@ -7,8 +7,16 @@
   import EditorHost from "./EditorHost.svelte";
   import { fileIcon, iconColor } from "./kinds";
   // aliased: `t` is used for tabs in this component
-  import { t as tr, escapeHtml } from "$lib/i18n";
-  import { sanitizeHtml } from "$lib/util/sanitize";
+  import { t as tr } from "$lib/i18n";
+
+  // Welcome tips only use <b>…</b> markup: render it as text segments instead of {@html}, so the
+  // HTML sanitizer (DOMPurify) is not part of the startup bundle.
+  function boldParts(s: string): { text: string; bold: boolean }[] {
+    return s
+      .split(/(<b>.*?<\/b>)/g)
+      .filter(Boolean)
+      .map((p) => (p.startsWith("<b>") && p.endsWith("</b>") ? { text: p.slice(3, -4), bold: true } : { text: p, bold: false }));
+  }
 
   function tabMenu(e: MouseEvent, t: EditorTab) {
     e.preventDefault();
@@ -93,9 +101,11 @@
       <h2>{tr("editor.welcome.title")}</h2>
       <p>{tr("editor.welcome.text")}</p>
       <ul>
-        <li>{@html sanitizeHtml(tr("editor.welcome.tip1"))}</li>
+        <li>{#each boldParts(tr("editor.welcome.tip1")) as p}{#if p.bold}<b>{p.text}</b>{:else}{p.text}{/if}{/each}</li>
         <li>{tr("editor.welcome.tip2")}</li>
-        <li>{@html sanitizeHtml(tr("editor.welcome.tip3", { action: escapeHtml(tr("explorer.menu.index")) }))}</li>
+        <li>
+          {#each boldParts(tr("editor.welcome.tip3", { action: tr("explorer.menu.index") })) as p}{#if p.bold}<b>{p.text}</b>{:else}{p.text}{/if}{/each}
+        </li>
       </ul>
     </div>
   {/if}

@@ -566,7 +566,8 @@ fn watcher_event_on_a_symlink_does_not_follow_it_out_of_the_root() {
     std::os::unix::fs::symlink(f.dir.join("outside"), f.dir.join("r/link")).unwrap();
     std::os::unix::fs::symlink(f.dir.join("outside/secret plan.txt"), f.dir.join("r/file link.txt")).unwrap();
     assert_eq!(f.sync(id, "r").added, 0, "a full walk doesn't follow links");
-    let s = sync_scopes_of(&f, id, "r", &["r/link", "r/file link.txt"]);
+    let s = sync_scopes_of(&f, id, "r", &["r/link", "r/file link.txt", "r/link/sub", "r/link/secret plan.txt"]);
+    assert!(scan::checked_metadata(&f.dir.join("r"), &f.dir.join("r/link/sub/more.txt")).is_err());
     assert_eq!(s.added, 0, "{s:?} {:?}", paths_in_db(&f));
 }
 
@@ -609,8 +610,39 @@ fn walk_stopped_then_resumed_deletes_nothing() {
         calls.get() == 1 // stop requested once, then resumed
     };
     let s = scan::sync_scope(&f.db.lock(), &f.lang, id, &root, &root, &f.data, &stop).unwrap();
+    assert!(s.interrupted);
     assert_eq!(s.removed, 0, "{s:?}");
     assert_eq!(f.count("SELECT count(*) FROM files"), 5);
+}
+
+#[test]
+fn interrupted_watcher_walk_is_requeued_and_completed_on_resume() {
+    use super::*;
+    let f = Fixture::new();
+    let paths = DataPaths { root: f.data.clone() };
+    let db = crate::db::open(&paths.db()).unwrap();
+    let file = f.write("r/unchanged.txt", "already on disk");
+    let root = f.dir.join("r");
+    let AddOutcome::Added(id) = add_root(&db.lock(), &root, &f.data).unwrap() else { panic!("new root") };
+    let settings = Settings::default();
+    let llm = Arc::new(LlmManager::new(paths.clone(), settings.clone()));
+    let (tx, rx) = channel();
+    let inner = Arc::new(Inner {
+        tx: Mutex::new(tx.clone()), fs: Mutex::new(FsQueue::default()),
+        status: RwLock::new(IndexStatus::default()), paused: AtomicBool::new(true),
+        lang: RwLock::new(Arc::new(LangRegistry::new(&settings.languages, &paths))),
+    });
+    let mut worker = Worker::new(inner.clone(), None, paths, llm, settings, tx, rx).unwrap();
+    worker.sync_paths(vec![file]).unwrap();
+    worker.full_sync().unwrap();
+    assert_eq!(worker.reconcile, vec![id], "both paths must schedule the same root only once");
+    assert_eq!(list_roots(&db.lock()).unwrap()[0].last_synced, None);
+    inner.paused.store(false, Ordering::Relaxed);
+    let queued = worker.reconcile.pop().unwrap();
+    worker.reconcile_root(queued, false).unwrap();
+    let roots = list_roots(&db.lock()).unwrap();
+    assert_eq!(roots[0].files, 1);
+    assert!(roots[0].last_synced.is_some());
 }
 
 #[test]
@@ -641,4 +673,80 @@ fn scope_lookup_uses_the_path_index() {
     let s = sync_scopes_of(&f, id, "r", &["r/a"]);
     assert_eq!(s.removed, 2, "{s:?}");
     assert_eq!(f.count("SELECT count(*) FROM files"), 3);
+}
+
+#[test]
+fn status_counts_match_join_query() {
+    let f = Fixture::new();
+    let a = f.add("a");
+    let b = f.add("b");
+    let c = f.add("c");
+    for (dir, n) in [("a", 4), ("b", 3), ("c", 2)] {
+        for i in 0..n {
+            f.write(&format!("{dir}/f{i}.txt"), "some words here");
+        }
+    }
+    f.sync(a, "a");
+    f.sync(b, "b");
+    f.sync(c, "c");
+    {
+        let conn = f.db.lock();
+        conn.execute_batch(&format!(
+            "UPDATE files SET status = 'text' WHERE id IN (SELECT id FROM files WHERE root_id = {a} LIMIT 1);
+             UPDATE files SET status = 'embedded' WHERE id IN (SELECT id FROM files WHERE root_id = {b} LIMIT 1);
+             UPDATE files SET status = 'cloud' WHERE id IN (SELECT id FROM files WHERE root_id = {c} LIMIT 1);"
+        ))
+        .unwrap();
+    }
+    let old = |conn: &rusqlite::Connection| -> (i64, i64, i64, i64, i64) {
+        conn.query_row(
+            "SELECT count(*), coalesce(sum(f.status = 'pending' AND r.offline = 0), 0), coalesce(sum(f.status = 'text'), 0),
+                    coalesce(sum(f.status = 'embedded'), 0), coalesce(sum(f.status = 'cloud'), 0)
+             FROM files f JOIN roots r ON r.id = f.root_id WHERE r.enabled = 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )
+        .unwrap()
+    };
+    let conn = f.db.lock();
+    assert_eq!(super::status_counts(&conn).unwrap(), old(&conn));
+    assert_eq!(super::status_counts(&conn).unwrap(), (9, 6, 1, 1, 1));
+    conn.execute("UPDATE roots SET offline = 1 WHERE id = ?1", [b]).unwrap();
+    assert_eq!(super::status_counts(&conn).unwrap(), old(&conn));
+    conn.execute("UPDATE roots SET enabled = 0 WHERE id = ?1", [c]).unwrap();
+    assert_eq!(super::status_counts(&conn).unwrap(), old(&conn));
+    conn.execute("UPDATE roots SET offline = 1, enabled = 0 WHERE id = ?1", [a]).unwrap();
+    assert_eq!(super::status_counts(&conn).unwrap(), old(&conn));
+}
+
+/// First sync of a large root: how long the write lock is held.
+/// `cargo test --release --lib bench_first_sync -- --ignored --nocapture`
+#[test]
+#[ignore]
+fn bench_first_sync_100k() {
+    let f = Fixture::new();
+    let root_id = f.add("big");
+    let root = f.dir.join("big");
+    let found: Vec<scan::Found> = (0..100_000)
+        .map(|i| {
+            let path = root.join(format!("Folder {}/Sub {}/Document number {i} final version.docx", i / 5000, i / 100));
+            scan::Found {
+                name: path.file_name().unwrap().to_string_lossy().into_owned(),
+                path: path.to_string_lossy().into_owned(),
+                ext: "docx".into(),
+                size: 1000 + i,
+                mtime: 1_700_000_000_000 + i,
+                cloud: false,
+            }
+        })
+        .collect();
+    let walked = scan::Walked { found, unreadable: vec![] };
+    let scopes = vec![root.to_string_lossy().into_owned()];
+    let conn = f.db.lock();
+    let t = std::time::Instant::now();
+    let s = scan::apply_scopes(&conn, &f.lang, root_id, &root, &scopes, &walked).unwrap();
+    eprintln!("first sync of {} files: {:?}", s.added, t.elapsed());
+    let t = std::time::Instant::now();
+    let s = scan::apply_scopes(&conn, &f.lang, root_id, &root, &scopes, &walked).unwrap();
+    eprintln!("unchanged re-sync: {:?} ({s:?})", t.elapsed());
 }

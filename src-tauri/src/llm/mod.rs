@@ -359,12 +359,10 @@ impl Inner {
 
     fn threads(&self, role: ModelRole) -> usize {
         let max = self.settings.lock().max_threads as usize;
-        let cores = hardware::core_count();
-        let n = if max > 0 { max } else { cores.min(8) };
-        match role {
-            ModelRole::Chat => n.max(1),
-            ModelRole::Embed => n.min(cores).clamp(1, 8),
-        }
+        let background = role == ModelRole::Embed;
+        // Battery state is only asked for the background (embedding) server.
+        let battery = background && max == 0 && hardware::on_battery();
+        hardware::sidecar_threads(hardware::core_count(), max, background, battery).max(1)
     }
 
     async fn spawn(&self, role: ModelRole, rt: &runtime::RuntimeInfo, model: &Path, mmproj: Option<&Path>) -> Result<Proc, SpawnError> {
@@ -399,6 +397,10 @@ impl Inner {
             cmd.env(k, v);
         }
         runtime::no_window(&mut cmd);
+        if role == ModelRole::Embed {
+            // Indexing embeds in the background: keep the window and the chat server responsive.
+            runtime::below_normal_priority(&mut cmd);
+        }
         let mut child = cmd
             .spawn()
             .map_err(|e| err(format!("Could not start the AI engine ({}): {e}", rt.binary.display())))?;
@@ -511,6 +513,21 @@ impl Drop for StartingGuard<'_> {
     }
 }
 
+/// Below this much memory (an "8 GB" laptop) the search server is unloaded sooner.
+const LOW_RAM_GB: f64 = 11.5;
+const LOW_RAM_EMBED_IDLE_SECS: u64 = 300;
+
+/// Idle seconds before a role's server is unloaded (0 = never). On low-memory computers the
+/// search server (plus its image projector, if any) is freed after 5 minutes instead of the
+/// setting, so it does not stay resident long after indexing finished; the chat model keeps the
+/// setting (reloading it is the slow one).
+fn idle_unload_secs(role: ModelRole, setting: u64, ram_gb: f64) -> u64 {
+    match role {
+        ModelRole::Embed if setting > 0 && ram_gb > 0.0 && ram_gb < LOW_RAM_GB => setting.min(LOW_RAM_EMBED_IDLE_SECS),
+        _ => setting,
+    }
+}
+
 fn start_idle_watcher(inner: &Arc<Inner>) {
     if inner.idle_started.swap(true, Ordering::SeqCst) {
         return;
@@ -520,8 +537,9 @@ fn start_idle_watcher(inner: &Arc<Inner>) {
         loop {
             tokio::time::sleep(Duration::from_secs(10)).await;
             let Some(inner) = weak.upgrade() else { break };
-            let idle = inner.settings.lock().model_idle_unload_secs;
+            let setting = inner.settings.lock().model_idle_unload_secs;
             for role in [ModelRole::Chat, ModelRole::Embed] {
+                let idle = idle_unload_secs(role, setting, hardware::total_ram_gb());
                 let srv = inner.server(role);
                 // Crash detection.
                 let crashed = {
@@ -1261,6 +1279,16 @@ mod tests {
         assert!(tokio::time::timeout(Duration::from_secs(20), llm.ensure(ModelRole::Embed)).await.is_ok());
         drop(llm);
         let _ = std::fs::remove_dir_all(&paths.root);
+    }
+
+    #[test]
+    fn idle_unload_policy() {
+        assert_eq!(idle_unload_secs(ModelRole::Embed, 600, 7.8), 300, "8 GB: search model freed sooner");
+        assert_eq!(idle_unload_secs(ModelRole::Embed, 120, 7.8), 120, "a shorter setting wins");
+        assert_eq!(idle_unload_secs(ModelRole::Embed, 0, 7.8), 0, "0 = never unload stays never");
+        assert_eq!(idle_unload_secs(ModelRole::Embed, 600, 16.0), 600);
+        assert_eq!(idle_unload_secs(ModelRole::Embed, 600, 0.0), 600, "unknown memory: setting");
+        assert_eq!(idle_unload_secs(ModelRole::Chat, 600, 7.8), 600);
     }
 
     #[test]

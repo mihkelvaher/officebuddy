@@ -183,7 +183,7 @@ class Workspace {
       if (r === "cancel") return false;
       if (r === "save") {
         const ok = await this.save(path);
-        if (!ok) return false;
+        if (!ok || tab.dirty) return false;
       }
     }
     const idx = this.tabs.findIndex((t) => t.id === tab.id);
@@ -207,7 +207,11 @@ class Workspace {
   }
   /** Before the app quits: ask Save / Don't save / Cancel for every tab with unsaved changes. false = stay open. */
   async confirmQuit(): Promise<boolean> {
-    for (const t of this.tabs.filter((x) => x.dirty)) if (!(await this.closeTab(t.path))) return false;
+    // Saving can yield to editor updates in other tabs.
+    let dirty;
+    while ((dirty = this.tabs.find((tab) => tab.dirty))) {
+      if (!(await this.closeTab(dirty.path))) return false;
+    }
     return true;
   }
 
@@ -256,16 +260,25 @@ class Workspace {
     for (const t of this.tabs) {
       const inst = this.instances.get(t.id);
       let text = "";
+      let truncated = !inst;
       try {
         text = inst ? await inst.getText() : "";
       } catch (e) {
+        truncated = true;
         console.warn("getText failed", t.path, e);
       }
-      if (text.length > OPEN_DOC_MAX_CHARS) text = text.slice(0, OPEN_DOC_MAX_CHARS) + "\n[…truncated]";
+      if (text.length > OPEN_DOC_MAX_CHARS) {
+        truncated = true;
+        // Rust strings require valid Unicode even when a surrogate pair straddles the cut.
+        const last = text.charCodeAt(OPEN_DOC_MAX_CHARS - 1);
+        const end = last >= 0xd800 && last <= 0xdbff ? OPEN_DOC_MAX_CHARS - 1 : OPEN_DOC_MAX_CHARS;
+        text = text.slice(0, end) + "\n[…truncated]";
+      }
       docs.push({
         path: t.path,
         kind: t.kind,
         text,
+        truncated,
         editable: isEditable(t.path),
         active: t.path === this.activePath,
         dirty: t.dirty,
@@ -275,7 +288,7 @@ class Workspace {
   }
 
   /** Apply accepted hunks of a proposal to the open editor buffer (marks tab dirty; user saves). Returns ids that failed to apply. */
-  async applyHunks(proposal: EditProposal, hunkIds: string[]): Promise<string[]> {
+  async applyHunks(proposal: EditProposal, hunkIds: string[], stillPending: () => boolean = () => true): Promise<string[]> {
     if (!hunkIds.length) return [];
     let tab = this.tabFor(proposal.path);
     if (!tab) {
@@ -284,7 +297,7 @@ class Workspace {
     }
     if (!tab) return hunkIds;
     const inst = await this.waitInstance(tab.id);
-    if (!inst) return hunkIds;
+    if (!inst || !stillPending()) return hunkIds;
     const failed: string[] = [];
     for (const id of hunkIds) {
       const h = proposal.hunks.find((x) => x.id === id);

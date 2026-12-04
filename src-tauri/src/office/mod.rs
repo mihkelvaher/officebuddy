@@ -14,7 +14,7 @@ use crate::{
     error::CmdResult,
     fs_ops::{
         FILE_CHANGES, before_save, extension,
-        io::{check_expected_mtime, mtime, save_file},
+        io::{FileRevision, mtime, save_file},
     },
     state::AppState,
 };
@@ -77,7 +77,7 @@ fn cell_name(row: usize, col: usize) -> String {
     name
 }
 
-fn coordinates(name: &str) -> Result<(usize, usize)> {
+pub(crate) fn coordinates(name: &str) -> Result<(usize, usize)> {
     let end = name.bytes().take_while(u8::is_ascii_alphabetic).count();
     let (letters, digits) = name.split_at(end);
     ensure!(
@@ -270,13 +270,15 @@ impl CellChange {
 fn save_cells(
     path: &Path,
     changes: &[CellChange],
+    expected_mtime: Option<i64>,
     snapshot: impl FnOnce() -> Result<Option<std::path::PathBuf>>,
 ) -> Result<i64> {
+    let revision = FileRevision::observe(path, expected_mtime)?;
     if changes.is_empty() {
         return Ok(mtime(&path.metadata()?));
     }
     if extension(path) == "csv" {
-        return csv::save(path, changes, snapshot);
+        return csv::save(path, changes, revision, snapshot);
     }
     ensure!(
         matches!(extension(path).as_str(), "xlsx" | "xlsm"),
@@ -319,8 +321,9 @@ fn save_cells(
     umya_spreadsheet::writer::xlsx::write_writer(&book, &mut bytes)
         .context("Could not save this spreadsheet.")?;
     let bytes = full_calc_on_load(&bytes).context("Could not save this spreadsheet.")?;
+    revision.check(path)?;
     let backup = snapshot()?;
-    save_file(path, backup.as_deref(), |out| Ok(std::io::Write::write_all(out, &bytes)?))
+    save_file(path, backup.as_deref(), revision, |out| Ok(std::io::Write::write_all(out, &bytes)?))
 }
 
 /// Set `fullCalcOnLoad="1"` on `<calcPr>` in xl/workbook.xml (umya 2.x has no setting for
@@ -365,7 +368,7 @@ pub fn write_cells_at(state: &AppState, path: &Path, changes: &[CellChange]) -> 
 }
 
 /// [`write_cells_at`] that refuses with an error starting "CONFLICT:" when the file's mtime is
-/// no longer `expected_mtime` (±1 s), i.e. another program changed it after it was opened.
+/// no longer `expected_mtime`, i.e. another program changed it after it was opened.
 pub fn write_cells_checked(
     state: &AppState,
     path: &Path,
@@ -373,8 +376,7 @@ pub fn write_cells_checked(
     expected_mtime: Option<i64>,
 ) -> Result<i64> {
     let _guard = FILE_CHANGES.lock();
-    check_expected_mtime(path, expected_mtime)?;
-    save_cells(path, changes, || before_save(state, path))
+    save_cells(path, changes, expected_mtime, || before_save(state, path))
 }
 
 #[tauri::command(async)]
@@ -422,6 +424,7 @@ mod tests {
                 change("D4", "0004".into(), None),
                 change("E4", 99.into(), Some("=C4*2")),
             ],
+            None,
             || Ok(None),
         )
         .unwrap();

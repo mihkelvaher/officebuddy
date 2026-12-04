@@ -10,11 +10,18 @@
   import Explorer from "$lib/explorer/Explorer.svelte";
   import { tree } from "$lib/explorer/tree.svelte";
   import EditorArea from "$lib/editors/EditorArea.svelte";
-  import VersionsView from "$lib/editors/VersionsView.svelte";
+  // File history is rarely opened: load it (and its diff view) on first use, not at startup.
+  const loadVersionsView = () => import("$lib/editors/VersionsView.svelte");
   import { modKey } from "./paths";
   import { t } from "$lib/i18n";
 
   const KEY = "ob.layout";
+  let { covered = false }: { covered?: boolean } = $props();
+  // The search panel (and its chunk) is mounted the first time it is shown, then kept alive.
+  let searchMounted = $state(false);
+  $effect(() => {
+    if (!searchMounted && ui.leftView === "search" && !ui.leftCollapsed) searchMounted = true;
+  });
   let leftW = $state(260);
   let rightW = $state(360);
   let mainEl = $state<HTMLDivElement>();
@@ -40,12 +47,17 @@
       .then(({ getCurrentWindow }) => {
         const win = getCurrentWindow();
         return win.onCloseRequested(async (e) => {
+          if (asking) {
+            e.preventDefault();
+            return;
+          }
           if (!workspace.tabs.some((x) => x.dirty)) return;
           e.preventDefault();
-          if (asking) return;
           asking = true;
           try {
             if (await workspace.confirmQuit()) await win.destroy();
+          } catch (error) {
+            ui.error(t("editor.err.save"), error);
           } finally {
             asking = false;
           }
@@ -107,7 +119,7 @@
 
   function onKey(e: KeyboardEvent) {
     // not behind a modal (confirm dialog, Settings, File history): e.g. Ctrl+W would close a document out of sight
-    if (ui.dialog || ui.settingsOpen || ui.historyPath) return;
+    if (covered || ui.dialog || ui.settingsOpen || ui.historyPath) return;
     if (!modKey(e)) return;
     const code = e.code;
     if (code === "KeyB" && !e.shiftKey) {
@@ -150,7 +162,7 @@
 
 <svelte:window onkeydown={onKey} oncontextmenu={onContextMenu} bind:innerWidth={winW} />
 
-<div class="wb">
+<div class="wb" inert={covered}>
   <div class="main" bind:this={mainEl}>
     <aside class="side left" class:hidden={ui.leftCollapsed} style="width:{leftShown}px">
       <div class="side-tabs">
@@ -172,7 +184,7 @@
       </div>
       <div class="view" class:hidden={ui.leftView !== "explorer"}><Explorer /></div>
       <div class="view" class:hidden={ui.leftView !== "search"}>
-        <Lazy name="SearchPanel" />
+        {#if searchMounted}<Lazy name="SearchPanel" />{/if}
       </div>
     </aside>
     {#if !ui.leftCollapsed}
@@ -192,7 +204,9 @@
 </div>
 
 {#if ui.historyPath}
-  <VersionsView path={ui.historyPath} onClose={() => (ui.historyPath = null)} />
+  {#await loadVersionsView() then { default: VersionsView }}
+    <VersionsView path={ui.historyPath} onClose={() => (ui.historyPath = null)} />
+  {/await}
 {/if}
 
 {#if ui.settingsOpen}

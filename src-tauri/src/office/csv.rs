@@ -1,5 +1,5 @@
 use super::{CellChange, MAX_COLS, MAX_ROWS, Sheet, coordinates};
-use crate::fs_ops::io::{read_text, save_file};
+use crate::fs_ops::io::{FileRevision, read_text, save_file};
 use anyhow::{Result, bail, ensure};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -172,6 +172,7 @@ fn encode(change: &CellChange, delim: u8) -> Result<String> {
 pub(super) fn save(
     path: &Path,
     changes: &[CellChange],
+    revision: FileRevision,
     snapshot: impl FnOnce() -> Result<Option<std::path::PathBuf>>,
 ) -> Result<i64> {
     let (text, encoding) = read_text(path)?;
@@ -233,8 +234,9 @@ pub(super) fn save(
     // Untouched rows, including everything outside the editor's visible range,
     // pass through byte-for-byte in the original encoding.
     output.push_str(remaining);
+    revision.check(path)?;
     let backup = snapshot()?;
-    save_file(path, backup.as_deref(), |out| encoding.write(&output, out))
+    save_file(path, backup.as_deref(), revision, |out| encoding.write(&output, out))
 }
 
 #[cfg(test)]
@@ -263,6 +265,7 @@ mod tests {
                 change("D2", "42".into()),
                 change("A5", true.into()),
             ],
+            None,
             || Ok(None),
         )
         .unwrap();

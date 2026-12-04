@@ -130,7 +130,7 @@ fn friendly_collision(e: io::Error) -> crate::error::AppError {
 // std::fs::rename replaces an existing destination, including one created by
 // another program since the directory listing. Ask the OS for exclusive rename.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
+pub(crate) fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
     rename_excl_or_fallback(from, to, rename_excl)
 }
 
@@ -200,7 +200,7 @@ fn rename_excl(from: &Path, to: &Path) -> io::Result<()> {
 }
 
 #[cfg(windows)]
-fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
+pub(crate) fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
     #[link(name = "kernel32")]
     unsafe extern "system" {
@@ -292,7 +292,7 @@ fn same_item(path: &Path, dest: &Path, other: &fs::Metadata) -> bool {
     }
 }
 
-fn copy_name(path: &Path, dir: bool, number: usize) -> OsString {
+pub(crate) fn copy_name(path: &Path, dir: bool, number: usize) -> OsString {
     let stem = if dir {
         path.file_name()
     } else {

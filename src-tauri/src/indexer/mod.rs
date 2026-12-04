@@ -78,8 +78,8 @@ impl Default for IndexStatus {
 pub(crate) enum Ctl {
     /// Roots added/removed/enabled: re-watch and sync.
     RootsChanged,
-    /// File system change; empty = overflow (rescan everything).
-    Fs(Vec<PathBuf>),
+    /// File system changes are waiting in `Inner::fs` (sent once per batch, not per event).
+    FsQueued,
     SettingsChanged,
     /// Re-extract every file.
     Reindex,
@@ -87,8 +87,43 @@ pub(crate) enum Ctl {
     Wake,
 }
 
+/// Watcher events not yet picked up by the worker. Filled by the watcher thread, coalesced
+/// (a file saved ten times is one entry) and bounded: past [`DIRTY_MAX`] paths only the
+/// "rescan everything" flag is kept, so a huge copy/unzip during a long walk can't pile up
+/// hundreds of MB of events in the channel.
+#[derive(Default)]
+struct FsQueue {
+    paths: HashSet<PathBuf>,
+    overflow: bool,
+}
+
+impl FsQueue {
+    /// Add watcher paths (`None` = the watcher lost events: rescan). Returns true if the queue
+    /// was empty before, i.e. the worker needs a wake-up message.
+    fn push(&mut self, paths: Option<Vec<PathBuf>>) -> bool {
+        let was_empty = self.paths.is_empty() && !self.overflow;
+        match paths {
+            None => self.set_overflow(),
+            Some(_) if self.overflow => {}
+            Some(p) => {
+                self.paths.extend(p);
+                if self.paths.len() > DIRTY_MAX {
+                    self.set_overflow();
+                }
+            }
+        }
+        was_empty
+    }
+
+    fn set_overflow(&mut self) {
+        self.overflow = true;
+        self.paths = HashSet::new();
+    }
+}
+
 struct Inner {
     tx: Mutex<Sender<Ctl>>,
+    fs: Mutex<FsQueue>,
     status: RwLock<IndexStatus>,
     paused: AtomicBool,
     lang: RwLock<Arc<LangRegistry>>,
@@ -113,6 +148,7 @@ impl IndexerHandle {
         let (tx, rx) = channel();
         let inner = Arc::new(Inner {
             tx: Mutex::new(tx.clone()),
+            fs: Mutex::new(FsQueue::default()),
             status: RwLock::new(IndexStatus::default()),
             paused: AtomicBool::new(false),
             lang: RwLock::new(lang),
@@ -186,6 +222,9 @@ const WAKE_GRACE: Duration = Duration::from_secs(20);
 const RESCAN_MIN_GAP: Duration = Duration::from_secs(30);
 /// More pending watcher paths than this (huge copy/unzip): rescan instead of tracking each.
 const DIRTY_MAX: usize = 20_000;
+/// Changed paths are handled at the latest this long after the first one, even while changes
+/// keep coming (a log file written every second would otherwise postpone them forever).
+const DIRTY_MAX_WAIT: Duration = Duration::from_secs(30);
 /// How often the schedule (offline polling, locked retry, periodic reconcile) is evaluated.
 const SCHEDULE_EVERY: Duration = Duration::from_secs(15);
 
@@ -209,10 +248,22 @@ pub(crate) fn slept(wall_delta: Option<Duration>, mono_delta: Duration) -> bool 
     wall_delta.is_some_and(|w| w > mono_delta + WAKE_GAP)
 }
 
+/// Handle the watcher's changed paths now? After [`DEBOUNCE`] of quiet, or at the latest
+/// [`DIRTY_MAX_WAIT`] after the first one.
+fn dirty_due(empty: bool, since_last: Duration, since_first: Option<Duration>) -> bool {
+    !empty && (since_last >= DEBOUNCE || since_first.is_some_and(|d| d >= DIRTY_MAX_WAIT))
+}
+
 /// Pause after a piece of background work: about as long as the work took (≈50% duty cycle
 /// on this thread), at most [`GENTLE`], none for trivial work (< 1 ms).
 fn gentle_pause(work: Duration) -> Duration {
     if work < Duration::from_millis(1) { Duration::ZERO } else { work.min(GENTLE) }
+}
+
+/// [`gentle_pause`] on battery (when indexing isn't paused on battery): ≈25% duty cycle, at
+/// most 4 × [`GENTLE`], so a laptop on battery indexes more slowly but stays cool and quiet.
+fn battery_pause(work: Duration) -> Duration {
+    if work < Duration::from_millis(1) { Duration::ZERO } else { (work * 3).min(GENTLE * 4) }
 }
 
 #[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
@@ -235,6 +286,8 @@ struct Worker {
     rewatch: bool,
     dirty: HashSet<PathBuf>,
     last_fs: Instant,
+    /// When the oldest path in `dirty` came in.
+    first_dirty: Option<Instant>,
     renorm: Option<i64>,
     embed_retry_at: Option<Instant>,
     embed_error: Option<String>,
@@ -299,6 +352,7 @@ impl Worker {
             rewatch: true,
             dirty: HashSet::new(),
             last_fs: Instant::now(),
+            first_dirty: None,
             renorm: None,
             embed_retry_at: None,
             embed_error: None,
@@ -333,8 +387,10 @@ impl Worker {
                 self.rewatch = true;
                 self.last_count = None;
             }
-            Ctl::Fs(paths) => {
-                if paths.is_empty() {
+            Ctl::FsQueued => {
+                let FsQueue { paths, overflow } = std::mem::take(&mut *self.inner.fs.lock());
+                if overflow {
+                    log::info!("index: too many changes at once (or events lost), rescanning");
                     self.request_rescan();
                 }
                 for p in paths {
@@ -399,6 +455,14 @@ impl Worker {
         self.clock = (wall, mono);
     }
 
+    /// Sleep after a piece of work (longer on battery).
+    fn pace(&mut self, work: Duration) {
+        let d = if self.battery.on_battery() { battery_pause(work) } else { gentle_pause(work) };
+        if !d.is_zero() {
+            std::thread::sleep(d);
+        }
+    }
+
     fn drain(&mut self) {
         while let Ok(m) = self.rx.try_recv() {
             self.handle(m);
@@ -416,6 +480,7 @@ impl Worker {
     }
 
     fn run(mut self) {
+        power::lower_thread_priority();
         let mut watcher: Option<notify::RecommendedWatcher> = None;
         loop {
             self.drain();
@@ -452,7 +517,12 @@ impl Worker {
                 self.last_count = None;
                 continue;
             }
-            if !self.dirty.is_empty() && self.last_fs.elapsed() >= DEBOUNCE {
+            if self.dirty.is_empty() {
+                self.first_dirty = None;
+            } else if self.first_dirty.is_none() {
+                self.first_dirty = Some(Instant::now());
+            }
+            if dirty_due(self.dirty.is_empty(), self.last_fs.elapsed(), self.first_dirty.map(|t| t.elapsed())) {
                 let dirty: Vec<PathBuf> = std::mem::take(&mut self.dirty).into_iter().collect();
                 if let Err(e) = self.sync_paths(dirty) {
                     log::warn!("index update failed: {e:#}");
@@ -475,7 +545,7 @@ impl Worker {
                     let t = Instant::now();
                     self.index_text_batch(batch);
                     self.status_dirty = true;
-                    std::thread::sleep(gentle_pause(t.elapsed()));
+                    self.pace(t.elapsed());
                     continue;
                 }
                 Ok(_) => {}
@@ -485,20 +555,20 @@ impl Worker {
                 let lang = self.lang();
                 let t = Instant::now();
                 self.renorm = process::renormalize_batch(&self.conn, &lang, after, 500).unwrap_or(None);
-                std::thread::sleep(gentle_pause(t.elapsed()));
+                self.pace(t.elapsed());
                 continue;
             }
             let t = Instant::now();
             if self.embed_step() {
                 self.status_dirty = true;
-                std::thread::sleep(gentle_pause(t.elapsed()));
+                self.pace(t.elapsed());
                 continue;
             }
             // Pictures after text: text search is useful sooner, pictures are slower.
             let t = Instant::now();
             if self.image_step() {
                 self.status_dirty = true;
-                std::thread::sleep(gentle_pause(t.elapsed()));
+                self.pace(t.elapsed());
                 continue;
             }
             let state = if self.embed_retry_at.is_some() { IndexState::WaitingModel } else { IndexState::Idle };
@@ -517,21 +587,21 @@ impl Worker {
             return None;
         }
         let tx = self.tx.clone();
-        let w = notify::recommended_watcher(move |res: notify::Result<notify::Event>| match res {
-            Ok(ev) => {
-                if matches!(ev.kind, EventKind::Access(_)) {
-                    return;
+        let inner = self.inner.clone();
+        let w = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
+            let paths = match res {
+                Ok(ev) if matches!(ev.kind, EventKind::Access(_)) => return,
+                Ok(ev) if ev.need_rescan() => None,
+                Ok(ev) if ev.paths.is_empty() => return,
+                Ok(ev) => Some(ev.paths),
+                Err(e) => {
+                    // Watch broke (folder gone, share disconnected, queue overflow): reconcile.
+                    log::info!("index watcher: {e}");
+                    None
                 }
-                if ev.need_rescan() {
-                    let _ = tx.send(Ctl::Fs(vec![]));
-                } else if !ev.paths.is_empty() {
-                    let _ = tx.send(Ctl::Fs(ev.paths));
-                }
-            }
-            Err(e) => {
-                // Watch broke (folder gone, share disconnected, queue overflow): reconcile.
-                log::info!("index watcher: {e}");
-                let _ = tx.send(Ctl::Fs(vec![]));
+            };
+            if inner.fs.lock().push(paths) {
+                let _ = tx.send(Ctl::FsQueued);
             }
         });
         let mut w = match w {
@@ -627,6 +697,12 @@ impl Worker {
 
     /// Record the outcome of a complete walk of a root.
     fn after_sync(&mut self, id: i64, root: &Path, stats: scan::SyncStats) {
+        if stats.interrupted {
+            if !self.reconcile.contains(&id) {
+                self.reconcile.push(id);
+            }
+            return;
+        }
         if stats.offline {
             if process::retry_busy(|| Ok(scan::set_root_offline(&self.conn, id, true)?)).unwrap_or(false) {
                 log::info!("index: {} is not reachable; keeping its index", root.display());
@@ -662,7 +738,7 @@ impl Worker {
         for (id, root, scopes) in groups {
             let stop = || self.stop_flag();
             let stats = scan::sync_scopes(&self.conn, &lang, id, &root, &scopes, &self.data_dir, &stop)?;
-            if stats.offline {
+            if stats.offline || stats.interrupted {
                 self.after_sync(id, &root, stats);
             }
         }
@@ -687,7 +763,7 @@ impl Worker {
             }
             let path = PathBuf::from(&p.path);
             // The file may have changed since it was queued: re-check before reading.
-            match std::fs::metadata(&path) {
+            match scan::checked_metadata(Path::new(&p.root), &path) {
                 Ok(md) if md.len() as i64 == p.size && scan::mtime_ms(&md) == p.mtime => {
                     if scan::is_cloud_only(&md) {
                         // Reading would download it: keep it findable by name only.
@@ -873,7 +949,7 @@ impl Worker {
         let mut ready: Vec<(i64, Vec<u8>)> = Vec::new();
         for p in &batch {
             let path = PathBuf::from(&p.path);
-            match std::fs::metadata(&path) {
+            match scan::checked_metadata(Path::new(&p.root), &path) {
                 Ok(md) if md.len() as i64 == p.size && scan::mtime_ms(&md) == p.mtime => {
                     if scan::is_cloud_only(&md) {
                         // Made cloud-only after it was read: reading would download it. The
@@ -961,14 +1037,7 @@ impl Worker {
         }
         self.last_count = Some(Instant::now());
         let fp = self.llm.embed_fingerprint();
-        // Pending files of offline roots can't be read now: not counted as queued.
-        let counts = self.conn.query_row(
-            "SELECT count(*), coalesce(sum(f.status = 'pending' AND r.offline = 0), 0), coalesce(sum(f.status = 'text'), 0),
-                    coalesce(sum(f.status = 'embedded'), 0), coalesce(sum(f.status = 'cloud'), 0)
-             FROM files f JOIN roots r ON r.id = f.root_id WHERE r.enabled = 1",
-            [],
-            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?, r.get::<_, i64>(3)?, r.get::<_, i64>(4)?)),
-        );
+        let counts = status_counts(&self.conn);
         let roots = self.conn.query_row(
             "SELECT coalesce(sum(offline), 0), min(CASE WHEN offline = 0 THEN last_sync END) FROM roots WHERE enabled = 1",
             [],
@@ -1068,6 +1137,54 @@ pub(crate) fn group_dirty(roots: &[(i64, PathBuf)], mut dirty: Vec<PathBuf>) -> 
     out
 }
 
+/// (total, pending, text, embedded, cloud) over the files of enabled roots; pending files of
+/// offline roots can't be read now and are not counted as pending.
+///
+/// Runs about once a second while indexing, so it avoids reading the `files` table: the
+/// per-status totals come from the covering `files_status` index (≈ 2 MB at 100k files instead
+/// of a 30 MB table scan joined with `roots`, ~7× faster); the rare disabled / offline roots are
+/// then subtracted through the `files_root` index.
+pub(crate) fn status_counts(conn: &rusqlite::Connection) -> rusqlite::Result<(i64, i64, i64, i64, i64)> {
+    fn add(acc: &mut [i64; 5], status: &str, n: i64, pending: bool) {
+        acc[0] += n;
+        match status {
+            "pending" if pending => acc[1] += n,
+            "text" => acc[2] += n,
+            "embedded" => acc[3] += n,
+            "cloud" => acc[4] += n,
+            _ => {}
+        }
+    }
+    let mut acc = [0i64; 5];
+    let mut st = conn.prepare_cached("SELECT status, count(*) FROM files GROUP BY status")?;
+    let mut rows = st.query([])?;
+    while let Some(r) = rows.next()? {
+        add(&mut acc, r.get_ref(0)?.as_str()?, r.get(1)?, true);
+    }
+    let excluded: Vec<(i64, bool)> = conn
+        .prepare_cached("SELECT id, enabled = 0 FROM roots WHERE enabled = 0 OR offline != 0")?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<Result<_, _>>()?;
+    let mut per_root = conn.prepare_cached("SELECT status, count(*) FROM files WHERE root_id = ?1 GROUP BY status")?;
+    for (id, disabled) in excluded {
+        let mut minus = [0i64; 5];
+        let mut rows = per_root.query([id])?;
+        while let Some(r) = rows.next()? {
+            let status = r.get_ref(0)?.as_str()?;
+            let n: i64 = r.get(1)?;
+            if disabled {
+                add(&mut minus, status, n, true);
+            } else if status == "pending" {
+                minus[1] += n; // offline: still counted in the total, just not queued
+            }
+        }
+        for (a, m) in acc.iter_mut().zip(minus) {
+            *a -= m;
+        }
+    }
+    Ok((acc[0], acc[1], acc[2], acc[3], acc[4]))
+}
+
 pub(crate) fn enabled_roots(conn: &rusqlite::Connection) -> rusqlite::Result<Vec<(i64, String)>> {
     conn.prepare("SELECT id, path FROM roots WHERE enabled = 1")?
         .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
@@ -1085,5 +1202,36 @@ mod pause_tests {
         assert_eq!(gentle_pause(Duration::from_micros(300)), Duration::ZERO);
         assert_eq!(gentle_pause(Duration::from_millis(4)), Duration::from_millis(4));
         assert_eq!(gentle_pause(Duration::from_secs(2)), GENTLE);
+        assert_eq!(battery_pause(Duration::from_micros(300)), Duration::ZERO);
+        assert_eq!(battery_pause(Duration::from_millis(4)), Duration::from_millis(12));
+        assert_eq!(battery_pause(Duration::from_secs(2)), GENTLE * 4);
+    }
+
+    #[test]
+    fn dirty_paths_debounced_but_not_starved() {
+        let s = Duration::from_secs;
+        assert!(!dirty_due(true, s(10), Some(s(100))));
+        assert!(!dirty_due(false, Duration::from_millis(500), Some(s(5))));
+        assert!(dirty_due(false, DEBOUNCE, Some(DEBOUNCE)));
+        // Changes keep coming (never 2 s of quiet): handled after 30 s anyway.
+        assert!(dirty_due(false, Duration::from_millis(500), Some(DIRTY_MAX_WAIT)));
+    }
+
+    #[test]
+    fn fs_queue_coalesces_and_bounds() {
+        let p = |s: &str| PathBuf::from(s);
+        let mut q = FsQueue::default();
+        assert!(q.push(Some(vec![p("/a"), p("/b")])), "first change wakes the worker");
+        assert!(!q.push(Some(vec![p("/a")])), "later ones don't");
+        assert_eq!(q.paths.len(), 2);
+        let big: Vec<PathBuf> = (0..=DIRTY_MAX).map(|i| p(&format!("/f{i}"))).collect();
+        assert!(!q.push(Some(big)));
+        assert!(q.overflow && q.paths.is_empty(), "too many: rescan instead");
+        assert!(!q.push(Some(vec![p("/c")])));
+        assert!(q.paths.is_empty());
+        let mut q = FsQueue::default();
+        assert!(q.push(None));
+        assert!(q.overflow);
+        assert!(!q.push(None));
     }
 }

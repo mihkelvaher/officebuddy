@@ -2,7 +2,6 @@
 import {
   cancelChat,
   createConversation,
-  deleteConversation,
   getMessages,
   listConversations,
   renameConversation,
@@ -197,6 +196,7 @@ class ChatStore {
     s.loading = true;
     try {
       const msgs = await getMessages(id);
+      if (this.sessions[id] !== s) return;
       s.messages = msgs.filter((m) => m.role !== "tool").map((m) => this.fromStored(m));
       s.loaded = true;
       s.error = null;
@@ -238,7 +238,7 @@ class ChatStore {
   }
 
   async remove(id: string) {
-    await deleteConversation(id);
+    await proposals.deleteConversation(id);
     this.conversations = this.conversations.filter((c) => c.id !== id);
     if (this.tabs.includes(id)) this.closeTab(id);
     delete this.sessions[id];
@@ -287,6 +287,7 @@ class ChatStore {
         s = this.sessions[convId];
       } catch (e) {
         s.busy = false;
+        if (!s.draftText) s.draftText = text;
         s.error = { text: isNoModelError(e) ? t("chat.err.noModel") : friendlyError(e), noModel: isNoModelError(e) };
         return;
       }
@@ -302,19 +303,16 @@ class ChatStore {
       openDocs = [];
     }
 
-    const session = () => this.sessions[convId];
     try {
       await sendMessage(convId, text, context, openDocs, (e) => this.onEvent(convId, tempId, e));
     } catch (e) {
-      const ss = session();
-      if (ss) ss.error = { text: isNoModelError(e) ? t("chat.err.noModel") : friendlyError(e), noModel: isNoModelError(e) };
-    } finally {
-      const ss = session();
-      if (ss) {
-        ss.busy = false;
-        for (const m of ss.messages) if (m.streaming) m.streaming = false;
+      const current = this.sessions[convId];
+      if (current) {
+        current.error = { text: isNoModelError(e) ? t("chat.err.noModel") : friendlyError(e), noModel: isNoModelError(e) };
+        current.busy = false;
+        current.messages = current.messages.filter((m) => m.id !== tempId);
+        if (!current.draftText) current.draftText = text;
       }
-      this.touchConversation(convId);
     }
   }
 
@@ -408,8 +406,11 @@ class ChatStore {
         break;
       }
       case "done": {
+        s.busy = false;
+        this.touchConversation(convId);
         const m = this.findMsg(s, e.messageId);
         if (m) m.streaming = false;
+        if (!this.tabs.includes(convId)) delete this.sessions[convId];
         break;
       }
       case "error":

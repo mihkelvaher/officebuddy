@@ -175,6 +175,11 @@ pub fn required_gb(size_bytes: u64) -> f64 {
     size_bytes as f64 / GIB * 1.15 + 1.0
 }
 
+/// Above this share of RAM a model pushes the computer into swapping (the system, browser and
+/// Office need the rest; on 8 GB Macs Metal's working-set limit is about this too), so it is
+/// "too large" rather than "slow". On an 8 GB laptop Gemma 4 E4B (~6.3 GB loaded) is too large.
+const SWAP_LIMIT: f64 = 0.70;
+
 /// Pure fit classifier. `unified` = Apple Silicon (Metal, unified memory). `accelerated` = any GPU.
 pub fn fit(size_bytes: u64, ram_gb: f64, unified: bool, accelerated: bool) -> Fit {
     if ram_gb <= 0.0 {
@@ -186,7 +191,7 @@ pub fn fit(size_bytes: u64, ram_gb: f64, unified: bool, accelerated: bool) -> Fi
         Fit::Great
     } else if required <= budget {
         Fit::Ok
-    } else if required <= ram_gb * 0.85 {
+    } else if required <= ram_gb * SWAP_LIMIT {
         Fit::Slow
     } else {
         Fit::TooBig
@@ -297,7 +302,7 @@ mod tests {
     #[test]
     fn fit_mac() {
         assert_eq!(fit(E2B, 8.0, true, true), Fit::Great);
-        assert_eq!(fit(E4B, 8.0, true, true), Fit::Slow);
+        assert_eq!(fit(E4B, 8.0, true, true), Fit::TooBig, "would swap");
         assert_eq!(fit(E4B, 16.0, true, true), Fit::Great);
         assert_eq!(fit(EMB, 8.0, true, true), Fit::Great);
     }
@@ -305,7 +310,8 @@ mod tests {
     #[test]
     fn fit_windows_cpu() {
         assert_eq!(fit(E2B, 8.0, false, false), Fit::Ok);
-        assert_eq!(fit(E4B, 8.0, false, false), Fit::Slow);
+        assert_eq!(fit(E4B, 8.0, false, false), Fit::TooBig, "would swap");
+        assert_eq!(fit(E4B, 12.0, false, false), Fit::Slow);
         assert_eq!(fit(E2B, 16.0, false, false), Fit::Great);
         assert_eq!(fit(E4B, 16.0, false, false), Fit::Ok); // CPU big-model penalty
         assert_eq!(fit(E2B, 4.0, false, false), Fit::TooBig);

@@ -170,6 +170,58 @@ fn send(ch: &Channel<ChatEvent>, e: ChatEvent) {
     let _ = ch.send(e);
 }
 
+/// Streamed text is sent to the UI at most this often. Every IPC message re-renders the
+/// (markdown) answer in the webview; one per token is wasted work on a slow laptop.
+const DELTA_INTERVAL: std::time::Duration = std::time::Duration::from_millis(40);
+
+/// Coalesces content/reasoning deltas into one event per [`DELTA_INTERVAL`]. Order between the
+/// two kinds is kept (switching kind flushes the other). Call [`DeltaBatcher::flush`] when the
+/// stream ends.
+struct DeltaBatcher {
+    ch: Channel<ChatEvent>,
+    message_id: String,
+    content: String,
+    reasoning: String,
+    last_sent: Option<std::time::Instant>,
+}
+
+impl DeltaBatcher {
+    fn new(ch: Channel<ChatEvent>, message_id: String) -> Self {
+        Self { ch, message_id, content: String::new(), reasoning: String::new(), last_sent: None }
+    }
+    fn push_content(&mut self, t: &str) {
+        if !self.reasoning.is_empty() {
+            self.flush();
+        }
+        self.content.push_str(t);
+        self.maybe_flush();
+    }
+    fn push_reasoning(&mut self, t: &str) {
+        if !self.content.is_empty() {
+            self.flush();
+        }
+        self.reasoning.push_str(t);
+        self.maybe_flush();
+    }
+    fn maybe_flush(&mut self) {
+        // Deliver the first token immediately, even when the next token stalls or never arrives.
+        if self.last_sent.is_none_or(|sent| sent.elapsed() >= DELTA_INTERVAL) {
+            self.flush();
+        }
+    }
+    fn flush(&mut self) {
+        if !self.reasoning.is_empty() {
+            let text = std::mem::take(&mut self.reasoning);
+            send(&self.ch, ChatEvent::ReasoningDelta { message_id: self.message_id.clone(), text });
+        }
+        if !self.content.is_empty() {
+            let text = std::mem::take(&mut self.content);
+            send(&self.ch, ChatEvent::Delta { message_id: self.message_id.clone(), text });
+        }
+        self.last_sent = Some(std::time::Instant::now());
+    }
+}
+
 fn persist(state: &AppState, id: &str, content: &str, payload: &mut Payload) {
     let db = state.db.lock();
     if let Err(e) = store::update_assistant(&db, id, content, payload) {
@@ -177,7 +229,7 @@ fn persist(state: &AppState, id: &str, content: &str, payload: &mut Payload) {
     }
 }
 
-pub async fn run(state: Arc<AppState>, input: RunInput, channel: Channel<ChatEvent>, cancel: CancellationToken) {
+pub async fn run(state: Arc<AppState>, input: RunInput, channel: Channel<ChatEvent>, cancel: CancellationToken, run_id: String) {
     let aid = input.assistant_id.clone();
     send(&channel, ChatEvent::AssistantStart { message_id: aid.clone() });
     let settings = state.settings();
@@ -192,7 +244,7 @@ pub async fn run(state: Arc<AppState>, input: RunInput, channel: Channel<ChatEve
         (
             store::list_memories(&db).unwrap_or_default(),
             store::list_glossary(&db).unwrap_or_default(),
-            store::raw_messages(&db, &input.conversation_id).unwrap_or_default(),
+            store::history_messages(&db, &input.conversation_id).unwrap_or_default(),
         )
     };
     let mut hay = input.text.clone();
@@ -226,24 +278,24 @@ pub async fn run(state: Arc<AppState>, input: RunInput, channel: Channel<ChatEve
         if cancel.is_cancelled() {
             break;
         }
-        prompt::compact_loop(&mut messages, budget.prompt_chars, 2);
+        prompt::compact_loop(&mut messages, budget.prompt_chars, 2, &input.text);
         let tools = if turn + 1 == MAX_TURNS { vec![] } else { tools::tool_schemas(&ctx.docs) };
         let req = ChatRequest { messages: messages.clone(), tools, temperature: Some(settings.chat_temperature), max_tokens: Some(max_tokens) };
-        let ch = channel.clone();
-        let mid = aid.clone();
+        let mut batch = DeltaBatcher::new(channel.clone(), aid.clone());
         let mut need_sep = !content_all.is_empty();
-        let mut on_delta = move |d: ChatDelta| match d {
+        let mut on_delta = |d: ChatDelta| match d {
             ChatDelta::Content(t) => {
                 if t.is_empty() {
                     return;
                 }
-                let text = if need_sep { format!("\n\n{t}") } else { t };
-                need_sep = false;
-                let _ = ch.send(ChatEvent::Delta { message_id: mid.clone(), text });
+                if need_sep {
+                    batch.push_content(&format!("\n\n{t}"));
+                    need_sep = false;
+                } else {
+                    batch.push_content(&t);
+                }
             }
-            ChatDelta::Reasoning(t) => {
-                let _ = ch.send(ChatEvent::ReasoningDelta { message_id: mid.clone(), text: t });
-            }
+            ChatDelta::Reasoning(t) => batch.push_reasoning(&t),
         };
         let mut resp = state.llm.chat(req, cancel.clone(), &mut on_delta).await;
         if let Err(e) = &resp {
@@ -256,12 +308,13 @@ pub async fn run(state: Arc<AppState>, input: RunInput, channel: Channel<ChatEve
                     let user = prompt::user_content(&input.text, &input.context, &ctx.docs, attach.halved(), &boundary);
                     messages[user_idx]["content"] = json!(user);
                 }
-                prompt::compact_aggressive(&mut messages, budget.prompt_chars * 2 / 3);
+                prompt::compact_aggressive(&mut messages, budget.prompt_chars * 2 / 3, &input.text);
                 let tools = if turn + 1 == MAX_TURNS { vec![] } else { tools::tool_schemas(&ctx.docs) };
                 let req = ChatRequest { messages: messages.clone(), tools, temperature: Some(settings.chat_temperature), max_tokens: Some(max_tokens) };
                 resp = state.llm.chat(req, cancel.clone(), &mut on_delta).await;
             }
         }
+        batch.flush();
         let mut resp = match resp {
             Ok(r) => r,
             Err(e) => {
@@ -390,9 +443,9 @@ pub async fn run(state: Arc<AppState>, input: RunInput, channel: Channel<ChatEve
             let _ = store::touch(&db, &input.conversation_id);
             match store::get_conversation(&db, &input.conversation_id) {
                 Ok(Some(c)) if c.title.trim().is_empty() => {
-                    let first_user = store::raw_messages(&db, &input.conversation_id)
+                    let first_user = store::first_user_message(&db, &input.conversation_id)
                         .ok()
-                        .and_then(|r| r.into_iter().find(|m| m.role == "user").map(|m| m.content))
+                        .flatten()
                         .unwrap_or_else(|| input.text.clone());
                     let t = title_from(&first_user);
                     (!t.is_empty() && store::rename_conversation(&db, &input.conversation_id, &t).is_ok()).then_some(t)
@@ -410,6 +463,9 @@ pub async fn run(state: Arc<AppState>, input: RunInput, channel: Channel<ChatEve
     if let Some(e) = &error {
         send(&channel, ChatEvent::Error { message: e.clone() });
     }
+    // Done is the UI's signal that another turn can start. History embeddings may still
+    // be warming up the search model and only write to this turn's own message IDs.
+    state.chat.finish(&input.conversation_id, &run_id);
     send(&channel, ChatEvent::Done { message_id: aid.clone() });
 
     // ── lazy embeddings for history search (errors ignored) ──
@@ -438,7 +494,7 @@ mod tests {
             text: "Käesolev leping sõlmitakse poolte vahel. ".repeat(2000),
             editable: true,
             active: true,
-            dirty: false,
+            dirty: false, truncated: false,
         }];
         let tools_chars: usize = tools::tool_schemas(&docs).iter().map(|t| t.to_string().len()).sum();
         let b = Budget::new(4096, tools_chars);
@@ -457,7 +513,7 @@ mod tests {
         let mut messages = vec![json!({"role":"system","content":system})];
         messages.extend(prompt::trim_history(&turns, hist_budget));
         messages.push(json!({"role":"user","content":user}));
-        prompt::compact_loop(&mut messages, b.prompt_chars, 2);
+        prompt::compact_loop(&mut messages, b.prompt_chars, 2, "Tee kokkuvõte");
         assert!(fits(&messages), "turn 1: {}", prompt::messages_size(&messages));
         let read_result = tools::paged_lines(&"Rida tekstiga, milles on üsna palju sõnu ja numbreid 12345.\n".repeat(400), None, None);
         assert!(read_result.len() > 3500);
@@ -466,7 +522,7 @@ mod tests {
             messages.push(json!({"role":"assistant","content":"","tool_calls":[{"id":format!("c{i}"),"type":"function","function":{"name":"read_file","arguments":args}}]}));
             messages.push(json!({"role":"tool","tool_call_id":format!("c{i}"),"name":"read_file",
                 "content": tool_message_content("read_file", &read_result, b.tool_result_chars, &boundary)}));
-            prompt::compact_loop(&mut messages, b.prompt_chars, 2);
+            prompt::compact_loop(&mut messages, b.prompt_chars, 2, "Tee kokkuvõte");
             assert!(fits(&messages), "turn {}: {} budget {} {:?}", i + 2, prompt::messages_size(&messages), b.prompt_chars, messages.iter().map(|m| m.to_string().len()).collect::<Vec<_>>());
         }
         // the newest read result is still there (shortened, not omitted)
@@ -474,7 +530,7 @@ mod tests {
         assert!(last.contains("1| Rida tekstiga"), "{last}");
         // aggressive retry shrinks further
         let before = prompt::messages_size(&messages);
-        prompt::compact_aggressive(&mut messages, b.prompt_chars * 2 / 3);
+        prompt::compact_aggressive(&mut messages, b.prompt_chars * 2 / 3, "Tee kokkuvõte");
         assert!(prompt::messages_size(&messages) <= (b.prompt_chars * 2 / 3).max(before / 2) );
     }
 
@@ -490,7 +546,7 @@ mod tests {
                 text: "Настоящий договор заключён между сторонами.\n".repeat(600),
                 editable: true,
                 active: true,
-                dirty: false,
+                dirty: false, truncated: false,
             }];
             let tools_chars: usize = tools::tool_schemas(&docs).iter().map(|t| t.to_string().len()).sum();
             let b = Budget::new(chat_context, tools_chars);
@@ -499,7 +555,7 @@ mod tests {
             let ctx = vec![ContextItem { kind: "file".into(), path: docs[0].path.clone(), text: None, label: "договор.md".into() }];
             let question = "Сделай краткое изложение договора";
             let (mut messages, _) = first_messages(system, &[], question, &ctx, &docs, &b, boundary);
-            prompt::compact_loop(&mut messages, b.prompt_chars, 2);
+            prompt::compact_loop(&mut messages, b.prompt_chars, 2, question);
             let user = messages.last().unwrap()["content"].as_str().unwrap();
             assert!(user.ends_with(question), "{chat_context}: question lost: …{}", user.chars().rev().take(120).collect::<String>().chars().rev().collect::<String>());
             assert!(user.contains("</file:b0b0b0b0>"), "{chat_context}: wrapper not closed");

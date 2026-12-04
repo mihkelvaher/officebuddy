@@ -19,16 +19,15 @@
   import Icon from "$lib/workbench/Icon.svelte";
   import { docText, findFirst, planEdit, toParas, wordCount, type AccPoint, type Para } from "./docxText";
   import { readDocxParagraphs } from "./docxInspect";
+  import { docxFonts } from "./docxFonts";
   import { fileMtime, isTooLarge, saveChecked } from "./fileSync";
   import TooLarge from "./TooLarge.svelte";
   import { i18n, t, tn } from "$lib/i18n";
 
   let { tab, active }: { tab: EditorTab; active: boolean } = $props();
 
-  // Bundled, open-licensed substitutes with Word's character widths (Calibri → Carlito, Cambria →
-  // Caladea, Arial/Times/Courier → Liberation, …), so line and page breaks match Word. Each face
-  // loads from the app bundle the first time a document uses it; nothing is downloaded.
-  const fonts = sharedFonts();
+  // Fonts with Word's character widths, so line and page breaks match Word (see docxFonts.ts).
+  const fonts = docxFonts();
 
   let host = $state<HTMLDivElement>();
   let editor = $state.raw<DocxEditorInstance | null>(null);
@@ -277,15 +276,6 @@
 
 </script>
 
-<script lang="ts" module>
-  import { packagedFonts } from "@docx-editor.dev/fonts";
-
-  let resolver: ReturnType<typeof packagedFonts> | null = null;
-  /** One resolver for all Word tabs, so a face loaded for one document is reused. */
-  function sharedFonts() {
-    return (resolver ??= packagedFonts());
-  }
-</script>
 
 <div class="docx">
   <div class="toolbar" class:disabled={loading || !editor}>

@@ -3,7 +3,7 @@ use crate::{
     error::CmdResult,
     fs_ops::{
         FILE_CHANGES, extension,
-        io::{atomic_write, read_text},
+        io::{FileRevision, read_text, save_file},
     },
     state::AppState,
 };
@@ -177,10 +177,59 @@ pub fn prune_orphans(state: &AppState, days: i64) -> Result<usize> {
     Ok(removed)
 }
 
-fn file_hash(file: &mut File) -> Result<[u8; 32]> {
-    let mut sha = Sha256::new();
-    io::copy(file, &mut sha)?;
-    Ok(sha.finalize().into())
+/// Byte-for-byte comparison of two open files (stops at the first difference; no hashing, so
+/// an unchanged save of a large file costs two sequential reads and no CPU-heavy digest).
+pub(crate) fn same_content(a: &mut File, b: &mut File) -> Result<bool> {
+    use std::io::Read;
+    const CHUNK: usize = 64 * 1024;
+    let (mut ba, mut bb) = (vec![0u8; CHUNK], vec![0u8; CHUNK]);
+    loop {
+        let na = read_full(a, &mut ba)?;
+        let nb = read_full(b, &mut bb)?;
+        if na != nb || ba[..na] != bb[..nb] {
+            return Ok(false);
+        }
+        if na == 0 {
+            return Ok(true);
+        }
+    }
+    fn read_full(f: &mut File, buf: &mut [u8]) -> io::Result<usize> {
+        let mut n = 0;
+        while n < buf.len() {
+            match f.read(&mut buf[n..]) {
+                Ok(0) => break,
+                Ok(k) => n += k,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(n)
+    }
+}
+
+/// Disk budget for all snapshots together. Above it the oldest automatic versions are removed
+/// (never manual ones, and never the newest version of a file, which backs the in-place save).
+pub const MAX_TOTAL_BYTES: i64 = 2 * 1024 * 1024 * 1024;
+
+/// Ids and snapshot files to remove so the snapshots of all files fit in `budget` bytes.
+fn over_budget(db: &Connection, budget: i64) -> Result<Vec<(i64, String)>> {
+    let total: i64 = db.query_row("SELECT COALESCE(SUM(size), 0) FROM versions", [], |r| r.get(0))?;
+    if total <= budget {
+        return Ok(Vec::new());
+    }
+    let mut stmt = db.prepare(
+        "SELECT id, snapshot, size FROM versions v WHERE reason != 'manual'
+           AND id != (SELECT MAX(id) FROM versions w WHERE w.path = v.path) ORDER BY id",
+    )?;
+    let mut rows = stmt.query([])?;
+    let mut excess = total - budget;
+    let mut out = Vec::new();
+    while excess > 0 {
+        let Some(r) = rows.next()? else { break };
+        excess -= r.get::<_, i64>(2)?;
+        out.push((r.get(0)?, r.get(1)?));
+    }
+    Ok(out)
 }
 
 fn expired(db: &Connection, path: &str, limit: u32) -> Result<Vec<(i64, String)>> {
@@ -228,7 +277,7 @@ fn capture(
     {
         match File::open(base.join(stored)) {
             Ok(mut prior) => {
-                if file_hash(&mut source)? == file_hash(&mut prior)? {
+                if same_content(&mut source, &mut prior)? {
                     existing = Some(version);
                 }
                 source.rewind()?;
@@ -288,9 +337,19 @@ fn capture(
                 params![version.label, version.id],
             )?;
         }
-        let expired = expired(&tx, &key, limit)?;
+        let mut expired = expired(&tx, &key, limit)?;
+        ensure!(
+            reason != "restore" || !expired.iter().any(|(id, _)| *id == version.id),
+            "Could not keep the current file before restoring. Increase the file history limit and try again."
+        );
         for (id, _) in &expired {
             tx.execute("DELETE FROM versions WHERE id=?", [id])?;
+        }
+        if new_file.is_some() {
+            for (id, stored) in over_budget(&tx, MAX_TOTAL_BYTES)? {
+                tx.execute("DELETE FROM versions WHERE id=?", [id])?;
+                expired.push((id, stored));
+            }
         }
         tx.commit()?;
         Ok((version, expired))
@@ -360,11 +419,12 @@ pub fn restore(state: &AppState, id: i64) -> Result<()> {
     let (version, stored) = lookup(state, id)?;
     let path = Path::new(&version.path);
     fs::create_dir_all(path.parent().context("Could not find the original folder.")?)?;
-    atomic_write(path, |out| {
+    let revision = FileRevision::observe(path, None)?;
+    save_file(path, None, revision, |out| {
         // Stage the selected bytes first: adding the undo version may prune this snapshot.
         io::copy(&mut File::open(stored).context("Could not open the saved version.")?, out)?;
         if path.try_exists()? {
-            snapshot(state, path, "restore", None)?;
+            keep(state, path, "restore", None)?;
         }
         Ok(())
     })?;
@@ -454,5 +514,37 @@ mod tests {
         assert_eq!(ids(3), vec![1, 3]);
         assert_eq!(ids(0), vec![1, 3, 4]);
         assert!(ids(5).is_empty());
+    }
+
+    #[test]
+    fn budget_removes_oldest_automatic_versions_but_not_newest_or_manual() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE TABLE versions(id INTEGER PRIMARY KEY, path TEXT, snapshot TEXT, size INTEGER, reason TEXT);
+            INSERT INTO versions VALUES (1,'a','1',100,'manual'),(2,'a','2',100,'save'),(3,'b','3',100,'save'),
+            (4,'a','4',100,'save'),(5,'b','5',100,'ai-edit'),(6,'a','6',100,'save');").unwrap();
+        let ids = |budget| over_budget(&db, budget).unwrap().into_iter().map(|(id, _)| id).collect::<Vec<_>>();
+        assert!(ids(600).is_empty());
+        assert_eq!(ids(500), vec![2]);
+        assert_eq!(ids(350), vec![2, 3, 4]);
+        // only manual (1) and the newest of each file (5, 6) are left even at budget 0
+        assert_eq!(ids(0), vec![2, 3, 4]);
+    }
+
+    #[test]
+    fn compares_file_contents() {
+        let dir = std::env::temp_dir().join(format!("ob-cmp-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let big: Vec<u8> = (0..200_000u32).map(|i| (i % 251) as u8).collect();
+        let mut other = big.clone();
+        *other.last_mut().unwrap() ^= 1;
+        for (name, data) in [("a", &big), ("b", &big), ("c", &other)] {
+            fs::write(dir.join(name), data).unwrap();
+        }
+        fs::write(dir.join("d"), &big[..1000]).unwrap();
+        let cmp = |x: &str, y: &str| same_content(&mut File::open(dir.join(x)).unwrap(), &mut File::open(dir.join(y)).unwrap()).unwrap();
+        assert!(cmp("a", "b"));
+        assert!(!cmp("a", "c"));
+        assert!(!cmp("a", "d"));
+        let _ = fs::remove_dir_all(dir);
     }
 }

@@ -9,6 +9,7 @@ use serde::Serialize;
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Seek};
+use std::sync::Arc;
 use zip::ZipArchive;
 
 #[derive(Default, Serialize)]
@@ -57,12 +58,12 @@ fn rel_id(node: &BytesStart<'_>, decoder: Decoder) -> Result<String> {
     bail!("A slide is missing its location in the presentation.")
 }
 
-struct Relationship {
+pub(crate) struct Relationship {
     kind: String,
-    target: String,
+    target: Arc<str>,
 }
 
-fn resolve(part: &str, target: &str) -> Option<String> {
+pub(crate) fn resolve_slide_target(part: &str, target: &str) -> Option<String> {
     let mut parts: Vec<_> = if target.starts_with('/') {
         vec![]
     } else {
@@ -89,11 +90,15 @@ fn relationships<R: Read + Seek>(
 ) -> Result<HashMap<String, Relationship>> {
     let (parent, name) = part.rsplit_once('/').unwrap_or(("", part));
     let entry = format!("{parent}/_rels/{name}.rels");
-    let mut rels = HashMap::new();
     if zip.index_for_name(&entry).is_none() {
-        return Ok(rels);
+        return Ok(HashMap::new());
     }
-    events(BufReader::new(zip.by_name(&entry)?), |event, decoder| {
+    parse_relationships(part, BufReader::new(zip.by_name(&entry)?))
+}
+
+pub(crate) fn parse_relationships(part: &str, input: impl BufRead) -> Result<HashMap<String, Relationship>> {
+    let mut rels = HashMap::new();
+    events(input, |event, decoder| {
         if let Event::Start(node) = event
             && node.local_name().as_ref() == b"Relationship"
             && attr(&node, b"TargetMode", decoder)?.as_deref() != Some("External")
@@ -102,9 +107,9 @@ fn relationships<R: Read + Seek>(
                 attr(&node, b"Type", decoder)?,
                 attr(&node, b"Target", decoder)?,
             )
-            && let Some(target) = resolve(part, &target)
+            && let Some(target) = resolve_slide_target(part, &target)
         {
-            rels.insert(id, Relationship { kind, target });
+            rels.insert(id, Relationship { kind, target: target.into() });
         }
         Ok(())
     })?;
@@ -118,21 +123,30 @@ fn slide_number(path: &str) -> Option<usize> {
         .ok()
 }
 
-fn slide_order<R: Read + Seek>(zip: &mut ZipArchive<R>) -> Result<Vec<String>> {
+fn slide_order<R: Read + Seek>(zip: &mut ZipArchive<R>) -> Result<Vec<Arc<str>>> {
     let deck = "ppt/presentation.xml";
     if zip.index_for_name(deck).is_none() {
         let mut slides: Vec<_> = zip
             .file_names()
-            .filter_map(|path| slide_number(path).map(|n| (n, path.to_owned())))
+            .filter_map(|path| slide_number(path).map(|n| (n, Arc::from(path))))
             .collect();
         slides.sort_unstable();
         return Ok(slides.into_iter().map(|(_, path)| path).collect());
     }
     let rels = relationships(zip, deck)?;
+    parse_slide_order(BufReader::new(zip.by_name(deck)?), &rels, usize::MAX)
+}
+
+pub(crate) fn parse_slide_order(
+    input: impl BufRead,
+    rels: &HashMap<String, Relationship>,
+    limit: usize,
+) -> Result<Vec<Arc<str>>> {
     let mut order = Vec::new();
-    events(BufReader::new(zip.by_name(deck)?), |event, decoder| {
+    events(input, |event, decoder| {
         if let Event::Start(e) = event
             && e.local_name().as_ref() == b"sldId"
+            && order.len() < limit
         {
             let id = rel_id(&e, decoder)?;
             let rel = rels
@@ -238,7 +252,7 @@ fn slides<R: Read + Seek>(zip: &mut ZipArchive<R>) -> Result<Vec<Slide>> {
         {
             let fallback = format!("ppt/notesSlides/notesSlide{n}.xml");
             if zip.index_for_name(&fallback).is_some() {
-                notes_part = Some(fallback);
+                notes_part = Some(fallback.into());
             }
         }
         let notes = match notes_part {
@@ -275,7 +289,7 @@ mod tests {
             ("A & B!".into(), "First body.\nA & B!\nSecond".into())
         );
         assert_eq!(
-            resolve("ppt/slides/slide2.xml", "../notesSlides/notesSlide7.xml").as_deref(),
+            resolve_slide_target("ppt/slides/slide2.xml", "../notesSlides/notesSlide7.xml").as_deref(),
             Some("ppt/notesSlides/notesSlide7.xml")
         );
     }

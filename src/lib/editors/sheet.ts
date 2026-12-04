@@ -1,5 +1,13 @@
 // Spreadsheet helpers: A1 refs, CSV parse/serialize, value parsing.
-import type { CellValue } from "$lib/api";
+import type { CellChange, CellValue } from "$lib/api";
+
+/** A completed disk write acknowledges only the exact edits it captured. */
+export function acknowledgeSavedCells(pending: Map<string, CellChange>, saved: Map<string, CellChange>): boolean {
+  for (const [key, change] of saved) {
+    if (pending.get(key) === change) pending.delete(key);
+  }
+  return pending.size === 0;
+}
 
 export function colName(c: number): string {
   let s = "";
@@ -21,7 +29,8 @@ export function parseRef(a1: string): { r: number; c: number } | null {
   if (!m) return null;
   let c = 0;
   for (const ch of m[1].toUpperCase()) c = c * 26 + (ch.charCodeAt(0) - 64);
-  return { r: parseInt(m[2], 10) - 1, c: c - 1 };
+  const row = Number(m[2]);
+  return Number.isSafeInteger(row) && row >= 1 ? { r: row - 1, c: c - 1 } : null;
 }
 
 export function display(v: CellValue | undefined): string {
@@ -42,6 +51,20 @@ export function parseInput(s: string): CellValue {
   if (/^true$/i.test(t)) return true;
   if (/^false$/i.test(t)) return false;
   return s;
+}
+
+/** Manual input uses spreadsheet conventions. A proposal already carries a typed JSON value. */
+export function editValue(input: CellValue, formula?: string | null): { value: CellValue; formula: string | null } {
+  if (formula !== undefined) return { value: input, formula: formula?.replace(/^=/, "") || null };
+  if (typeof input !== "string") return { value: input, formula: null };
+  if (input.startsWith("=") && input.length > 1) return { value: null, formula: input.slice(1) };
+  return { value: parseInput(input), formula: null };
+}
+
+export function editableCellRef(address: string) {
+  const pos = parseRef(address);
+  // Same writable range as office::coordinates. Validate before expanding the grid.
+  return pos && pos.r < 20_000 && pos.c < 200 ? pos : null;
 }
 
 export function detectDelimiter(text: string, ext: string): string {
@@ -92,30 +115,29 @@ export function parseCsv(text: string, delim: string): string[][] {
       field = "";
     } else field += ch;
   }
-  if (field !== "" || row.length) {
+  if (field !== "" || row.length || text.endsWith('""')) {
     row.push(field);
     rows.push(row);
   }
   return rows;
 }
 
-export function serializeCsv(rows: CellValue[][], delim: string, eol = "\n"): string {
-  // trim trailing empty rows/cols
-  let last = rows.length - 1;
-  while (last >= 0 && rows[last].every((v) => v === null || v === "")) last--;
-  const out: string[] = [];
-  for (let r = 0; r <= last; r++) {
-    const row = rows[r];
-    let end = row.length - 1;
-    while (end >= 0 && (row[end] === null || row[end] === "")) end--;
-    const cells: string[] = [];
-    for (let c = 0; c <= end; c++) {
-      const s = display(row[c]);
-      cells.push(/["\r\n]/.test(s) || s.includes(delim) ? `"${s.replace(/"/g, '""')}"` : s);
-    }
-    out.push(cells.join(delim));
-  }
-  return out.join(eol) + (out.length ? eol : "");
+export function serializeCsv(
+  rows: CellValue[][],
+  delim: string,
+  eol = "\n",
+  formulas: Record<string, string> = {},
+  trailingNewline = true,
+): string {
+  const lines = rows.map((row, r) => row.map((value, c) => {
+    const formula = formulas[ref(r, c)];
+    const s = formula ? "=" + formula.replace(/^=/, "") :
+      typeof value === "number" ? String(value) : display(value);
+    return /["\r\n]/.test(s) || s.includes(delim) ? `"${s.replace(/"/g, '""')}"` : s;
+  }).join(delim));
+  // An empty final one-column record needs an explicit representation at EOF.
+  if (!trailingNewline && lines.at(-1) === "") lines[lines.length - 1] = '""';
+  return lines.join(eol) + (lines.length && trailingNewline ? eol : "");
 }
 
 export function toTsv(rows: CellValue[][], r0: number, c0: number, r1: number, c1: number): string {

@@ -175,6 +175,27 @@ fn versions_snapshot_restore_prune() {
 }
 
 #[test]
+fn restore_requires_space_for_the_current_file() {
+    use officebuddy_lib::versions;
+    let e = Env::new(|s| s.max_versions_per_file = 1);
+    let path = e.write("notes.txt", "pinned");
+    let pinned = versions::keep(&e.state, &path, "manual", None).unwrap();
+    std::fs::write(&path, "current").unwrap();
+
+    let error = versions::restore(&e.state, pinned.id).unwrap_err();
+    assert!(error.to_string().contains("file history limit"), "{error}");
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "current");
+    assert_eq!(versions::list(&e.state, &path).unwrap().len(), 1);
+    assert_eq!(versions::version_text(&e.state, pinned.id).unwrap(), "pinned");
+
+    e.state.settings.write().max_versions_per_file = 2;
+    versions::restore(&e.state, pinned.id).unwrap();
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "pinned");
+    let undo = &versions::list(&e.state, &path).unwrap()[0];
+    assert_eq!(versions::version_text(&e.state, undo.id).unwrap(), "current");
+}
+
+#[test]
 fn version_history_follows_renames_and_moves() {
     use officebuddy_lib::{fs_ops::{move_paths_at, rename_path_at, write_text_at}, versions};
     let e = Env::new(|_| {});
@@ -376,7 +397,7 @@ fn chat_agent_tools_proposals_and_history() {
     fake.push(sse_text(&["Muutsin ", "tähtaja."]));
 
     let conv = store::create_conversation(&e.state.db.lock(), "").unwrap();
-    let docs = vec![OpenDoc { path: md_path.clone(), kind: "markdown".into(), text: md_text.into(), editable: true, active: true, dirty: false }];
+    let docs = vec![OpenDoc { path: md_path.clone(), kind: "markdown".into(), text: md_text.into(), editable: true, active: true, dirty: false, truncated: false }];
     let ctx = vec![ContextItem { kind: "file".into(), path: md_path.clone(), text: None, label: "ylesanded.md".into() }];
     let events = send(&e, &conv.id, "Leia koosoleku protokoll ja muuda tähtaeg esmaspäevaks", docs.clone(), ctx);
 
@@ -499,7 +520,7 @@ fn chat_bad_tool_args_and_unknown_tools_are_reported_to_the_model() {
     fake.push(sse_tool_call("c3", "read_file", &json!({"path": "/etc/passwd"})));
     fake.push(sse_text(&["Ei saanud."]));
     let conv = store::create_conversation(&e.state.db.lock(), "Test").unwrap();
-    let docs = vec![OpenDoc { path: path.clone(), kind: "markdown".into(), text: "Tere maailm".into(), editable: true, active: true, dirty: false }];
+    let docs = vec![OpenDoc { path: path.clone(), kind: "markdown".into(), text: "Tere maailm".into(), editable: true, active: true, dirty: false, truncated: false }];
     let events = send(&e, &conv.id, "Muuda", docs, vec![]);
     let ev = events.lock().unwrap().clone();
     let ends: Vec<&Value> = ev.iter().filter(|e| e["type"] == "toolEnd").collect();
@@ -552,6 +573,29 @@ fn chat_tool_call_written_as_text_is_run() {
     assert!(!types(&events).iter().any(|t| t == "toolStart" || t == "contentReset"));
     let msgs = store::get_messages(&e.state.db.lock(), &conv.id).unwrap();
     assert_eq!(msgs.last().unwrap().content, r#"{"name":"delete_everything","arguments":{}}"#);
+}
+
+#[test]
+fn conversation_is_ready_when_done_is_delivered() {
+    let fake = FakeLlm::start();
+    let env = Env::new(|_| {});
+    env.state.llm.set_server_url(ModelRole::Chat, Some(&fake.url));
+    fake.push(sse_text(&["Ready."]));
+    let conv = store::create_conversation(&env.state.db.lock(), "").unwrap();
+    let state = env.state.clone();
+    let conv_id = conv.id.clone();
+    let (observed, result) = std::sync::mpsc::channel();
+    let ch = Channel::new(move |body| {
+        if let InvokeResponseBody::Json(s) = body {
+            if serde_json::from_str::<Value>(&s).unwrap()["type"] == "done" {
+                observed.send(state.chat.is_running(&conv_id)).unwrap();
+            }
+        }
+        Ok(())
+    });
+    let handle = chat::start_message(env.state.clone(), conv.id, "Hello".into(), vec![], vec![], ch).unwrap();
+    tauri::async_runtime::block_on(handle).unwrap();
+    assert!(!result.try_recv().unwrap(), "Done must release the conversation for an immediate follow-up");
 }
 
 #[test]
@@ -641,7 +685,7 @@ fn chat_context_overflow_retries_once_with_less_context() {
     fake.push(http_error("400 Bad Request", "the request exceeds the available context size, try increasing it"));
     fake.push(sse_text(&["Lühike vastus."]));
     let text = "Lepingu punkt. ".repeat(3000);
-    let docs = vec![OpenDoc { path: "/x/leping.md".into(), kind: "markdown".into(), text, editable: true, active: true, dirty: false }];
+    let docs = vec![OpenDoc { path: "/x/leping.md".into(), kind: "markdown".into(), text, editable: true, active: true, dirty: false, truncated: false }];
     let ctx = vec![ContextItem { kind: "file".into(), path: "/x/leping.md".into(), text: None, label: "leping.md".into() }];
     let conv = store::create_conversation(&e.state.db.lock(), "").unwrap();
     let events = send(&e, &conv.id, "Tee kokkuvõte", docs, ctx);
@@ -749,7 +793,7 @@ fn transform_each_rewrites_paragraphs_in_one_proposal() {
     let paragraphs = ["First paragraph.", "Täpne sõnastus.", "Two lines\nin this paragraph."];
     let doc = OpenDoc {
         path: path.clone(), kind: "markdown".into(), text: paragraphs.join("\n\n"),
-        editable: true, active: true, dirty: true,
+        editable: true, active: true, dirty: true, truncated: false,
     };
     let instruction = "Use uppercase.";
     fake.push(sse_tool_call("rewrite", "transform_each", &json!({
@@ -803,7 +847,7 @@ fn transform_each_updates_only_the_selected_cells_in_the_working_copy() {
     let doc = OpenDoc {
         path: "budget.xlsx".into(), kind: "spreadsheet".into(),
         text: "## Sheet: Budget\n\tA\tB\n1\tName\tNote\n2\tfirst\tsame\n4\tsecond\tsame\n7\tthird\tKEEP".into(),
-        editable: true, active: true, dirty: true,
+        editable: true, active: true, dirty: true, truncated: false,
     };
     fake.push(sse_tool_call("rewrite", "transform_each", &json!({
         "path": doc.path, "unit": "column", "column": "B", "instruction": "Use uppercase."
@@ -840,7 +884,7 @@ fn transform_each_flags_rewritten_cells_that_a_spreadsheet_would_run_as_web_form
     let doc = OpenDoc {
         path: "kliendid.csv".into(), kind: "spreadsheet".into(),
         text: "## Sheet: Sheet1\n\tA\tB\n1\tName\tNote\n2\tMari\tvana märkus".into(),
-        editable: true, active: true, dirty: false,
+        editable: true, active: true, dirty: false, truncated: false,
     };
     fake.push(sse_tool_call("rewrite", "transform_each", &json!({
         "path": doc.path, "unit": "column", "column": "B", "instruction": "Shorten."
@@ -862,7 +906,7 @@ fn transform_each_cancel_discards_finished_units() {
     let conv = store::create_conversation(&env.state.db.lock(), "").unwrap();
     let doc = OpenDoc {
         path: "draft.txt".into(), kind: "text".into(), text: "First\nSecond\nThird".into(),
-        editable: true, active: true, dirty: true,
+        editable: true, active: true, dirty: true, truncated: false,
     };
     fake.push(sse_tool_call("rewrite", "transform_each", &json!({
         "path": doc.path, "unit": "line", "instruction": "Use uppercase."
@@ -892,7 +936,7 @@ fn transform_each_skips_ambiguous_lines_and_reports_the_limit() {
     let conv = store::create_conversation(&env.state.db.lock(), "").unwrap();
     let doc = OpenDoc {
         path: "notes.txt".into(), kind: "text".into(), text: "repeat\n  unique  \nrepeat".into(),
-        editable: true, active: true, dirty: true,
+        editable: true, active: true, dirty: true, truncated: false,
     };
     fake.push(sse_tool_call("rewrite", "transform_each", &json!({
         "path": doc.path, "unit": "line", "instruction": "Use uppercase.", "max_units": 2
@@ -924,7 +968,7 @@ fn transform_each_drops_hunks_that_another_rewrite_would_make_ambiguous() {
     let conv = store::create_conversation(&env.state.db.lock(), "").unwrap();
     let doc = OpenDoc {
         path: "notes.txt".into(), kind: "text".into(), text: "Hello\nGood day".into(),
-        editable: true, active: true, dirty: true,
+        editable: true, active: true, dirty: true, truncated: false,
     };
     fake.push(sse_tool_call("rewrite", "transform_each", &json!({
         "path": doc.path, "unit": "line", "instruction": "Greet."
@@ -955,7 +999,7 @@ fn transform_each_skips_units_that_do_not_fit_a_small_context_and_keeps_the_rest
     let text = format!("First one\n\n{}\n\nCut off\n\nToo big\n\nLast one", long.trim());
     let doc = OpenDoc {
         path: "notes.txt".into(), kind: "text".into(), text,
-        editable: true, active: true, dirty: true,
+        editable: true, active: true, dirty: true, truncated: false,
     };
     fake.push(sse_tool_call("rewrite", "transform_each", &json!({
         "path": doc.path, "unit": "paragraph", "instruction": "Use uppercase."

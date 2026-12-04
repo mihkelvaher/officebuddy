@@ -2,7 +2,7 @@ use crate::{
     error::CmdResult,
     fs_ops::{
         FILE_CHANGES, extension,
-        io::{atomic_write, check_expected_mtime, mtime},
+        io::{FileRevision, mtime, save_file},
     },
     state::AppState,
     versions,
@@ -301,7 +301,7 @@ fn save_slides(
     expected_mtime: Option<i64>,
     snapshot: impl FnOnce() -> Result<()>,
 ) -> Result<i64> {
-    check_expected_mtime(path, expected_mtime)?;
+    let revision = FileRevision::observe(path, expected_mtime)?;
     ensure!(
         extension(path) == "pptx",
         "To edit the text, save a copy as a PowerPoint presentation (.pptx)."
@@ -325,7 +325,7 @@ fn save_slides(
         by_part.entry(part).or_default().push(edit);
     }
 
-    atomic_write(path, move |out| {
+    save_file(path, None, revision, move |out| {
         let mut writer = ZipWriter::new(out);
         writer.set_raw_comment(archive.comment().into());
         writer.set_raw_zip64_comment(archive.zip64_comment().map(Into::into));
@@ -346,10 +346,9 @@ fn save_slides(
         writer.finish()?;
         drop(archive);
         // All edits have succeeded in the temporary file. Save the original
-        // before atomic_write replaces it, checking again after the archive copy.
-        check_expected_mtime(path, expected_mtime)?;
-        snapshot()?;
-        check_expected_mtime(path, expected_mtime)
+        // before publishing the replacement.
+        revision.check(path)?;
+        snapshot()
     })
 }
 

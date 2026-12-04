@@ -298,6 +298,8 @@ export interface ContextItem {
 export interface OpenDoc {
   path: string;
   kind: "text" | "markdown" | "docx" | "spreadsheet" | "pdf" | "slides" | "image" | "other";
+  /** Only a prefix of this editor snapshot was available. */
+  truncated?: boolean;
   /** Text representation. docx: paragraphs separated by blank lines. spreadsheet: per sheet "## Sheet: name" + TSV with A1 refs header. */
   text: string;
   editable: boolean;

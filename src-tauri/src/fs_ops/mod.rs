@@ -237,11 +237,12 @@ pub struct TextFile {
 pub fn read_text_file(path: String) -> CmdResult<TextFile> {
     let path = Path::new(&path);
     io::check_read_size(path, io::MAX_TEXT_READ)?;
+    let modified = io::mtime(&path.metadata()?);
     let (text, encoding) = io::read_text(path)?;
     Ok(TextFile {
         text,
         encoding: encoding.name().into(),
-        mtime: io::mtime(&path.metadata()?),
+        mtime: modified,
     })
 }
 
@@ -269,18 +270,18 @@ pub fn write_text_at(state: &AppState, path: &Path, text: &str) -> anyhow::Resul
     write_text_checked(state, path, text, None)
 }
 
-/// [`write_text_at`] that first checks the file still has mtime `expected_mtime` (±1 s);
+/// [`write_text_at`] that first checks the file still has mtime `expected_mtime`;
 /// otherwise fails with an error starting with "CONFLICT:".
 pub fn write_text_checked(state: &AppState, path: &Path, text: &str, expected_mtime: Option<i64>) -> anyhow::Result<i64> {
     let _guard = FILE_CHANGES.lock();
-    io::check_expected_mtime(path, expected_mtime)?;
+    let revision = io::FileRevision::observe(path, expected_mtime)?;
     let encoding = if path.try_exists()? {
         io::TextEncoding::detect(&fs::read(path)?)
     } else {
         io::TextEncoding::detect(&[])
     };
     let backup = before_save(state, path)?;
-    io::save_file(path, backup.as_deref(), |out| encoding.write(text, out))
+    io::save_file(path, backup.as_deref(), revision, |out| encoding.write(text, out))
 }
 
 #[tauri::command(async)]
@@ -333,12 +334,12 @@ pub fn write_binary_file(state: State<'_, Arc<AppState>>, request: Request<'_>) 
 }
 
 /// Save bytes (version snapshot first), refusing with "CONFLICT:" when the file's mtime is no
-/// longer `expected_mtime` (±1 s).
+/// longer `expected_mtime`.
 pub fn write_bytes_checked(state: &AppState, path: &Path, bytes: &[u8], expected_mtime: Option<i64>) -> anyhow::Result<i64> {
     let _guard = FILE_CHANGES.lock();
-    io::check_expected_mtime(path, expected_mtime)?;
+    let revision = io::FileRevision::observe(path, expected_mtime)?;
     let backup = before_save(state, path)?;
-    io::save_file(path, backup.as_deref(), |file| Ok(file.write_all(bytes)?))
+    io::save_file(path, backup.as_deref(), revision, |file| Ok(file.write_all(bytes)?))
 }
 
 #[cfg(test)]
