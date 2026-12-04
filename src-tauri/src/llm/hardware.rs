@@ -539,8 +539,6 @@ pub enum ChoiceReason {
     UserCpu,
     UserVulkan,
     UserCuda,
-    NvidiaCuda,
-    NvidiaOldDriver,
     Vulkan,
     NoGpu,
 }
@@ -574,11 +572,11 @@ pub fn choose_variant(os: &str, gpus: &[GpuAdapter], pref: Backend, vulkan_ok: b
                     c(any_nv.and_then(cuda_variant_for).unwrap_or(WIN_CUDA12), ChoiceReason::UserCuda)
                 }
                 Backend::Auto => {
-                    if let Some(nv) = nvidia {
-                        return match cuda_variant_for(nv) {
-                            Some(v) => c(v, ChoiceReason::NvidiaCuda),
-                            None => c(WIN_VULKAN, ChoiceReason::NvidiaOldDriver),
-                        };
+                    // NVIDIA defaults to Vulkan (33 MB) rather than CUDA (~600 MB with cudart):
+                    // a bit slower, but a far smaller download for office users. CUDA stays
+                    // available as an explicit choice in Settings.
+                    if nvidia.is_some() {
+                        return c(WIN_VULKAN, ChoiceReason::Vulkan);
                     }
                     if gpus.iter().any(vulkan_capable) {
                         c(WIN_VULKAN, ChoiceReason::Vulkan)
@@ -745,27 +743,28 @@ mod tests {
         let vega = other("AMD Radeon(TM) Graphics", GpuVendor::Amd, Some(512));
         assert_eq!(auto(&[vega]).variant, WIN_CPU);
 
-        // NVIDIA with new driver → CUDA 12.4; very new driver + Turing+ → CUDA 13.5.
+        // NVIDIA (any driver) → Vulkan by default; CUDA only when chosen in Settings.
         let rtx3060 = nv("NVIDIA GeForce RTX 3060", 12288, Some((12, 8)), Some((8, 6)));
-        assert_eq!(auto(&[uhd.clone(), rtx3060.clone()]), VariantChoice { variant: WIN_CUDA12, reason: ChoiceReason::NvidiaCuda });
-        let rtx3060_new = nv("NVIDIA GeForce RTX 3060", 12288, Some((13, 5)), Some((8, 6)));
-        assert_eq!(auto(&[rtx3060_new]).variant, WIN_CUDA13);
-        // A CUDA 13.4 driver is not assumed to run the 13.5 build.
-        let rtx3060_134 = nv("NVIDIA GeForce RTX 3060", 12288, Some((13, 4)), Some((8, 6)));
-        assert_eq!(auto(&[rtx3060_134]).variant, WIN_CUDA12);
-        // Pascal on a CUDA 13 driver: CUDA 13 dropped it → 12.4 build.
-        let gtx1080 = nv("NVIDIA GeForce GTX 1080", 8192, Some((13, 4)), Some((6, 1)));
-        assert_eq!(auto(&[gtx1080]).variant, WIN_CUDA12);
-        // Blackwell needs the 13.x build; with a 12.x driver → Vulkan.
-        let rtx5070_old = nv("NVIDIA GeForce RTX 5070", 12227, Some((12, 8)), Some((12, 0)));
-        assert_eq!(auto(&[rtx5070_old]).variant, WIN_VULKAN);
-        let rtx5070 = nv("NVIDIA GeForce RTX 5070", 12227, Some((13, 5)), Some((12, 0)));
-        assert_eq!(auto(&[rtx5070]).variant, WIN_CUDA13);
-        // Old driver (CUDA 12.2 / 11.x) or unknown → Vulkan.
-        let old = nv("NVIDIA GeForce GTX 1660", 6144, Some((12, 2)), Some((7, 5)));
-        assert_eq!(auto(&[old]), VariantChoice { variant: WIN_VULKAN, reason: ChoiceReason::NvidiaOldDriver });
+        assert_eq!(auto(&[uhd.clone(), rtx3060.clone()]), VariantChoice { variant: WIN_VULKAN, reason: ChoiceReason::Vulkan });
         let unknown = nv("NVIDIA GeForce GTX 1660", 6144, None, None);
         assert_eq!(auto(&[unknown]).variant, WIN_VULKAN);
+        // Which CUDA build fits when the user picks CUDA: 12.4 vs 13.5 by driver + architecture.
+        assert_eq!(cuda_variant_for(&rtx3060), Some(WIN_CUDA12));
+        let rtx3060_new = nv("NVIDIA GeForce RTX 3060", 12288, Some((13, 5)), Some((8, 6)));
+        assert_eq!(cuda_variant_for(&rtx3060_new), Some(WIN_CUDA13));
+        // A CUDA 13.4 driver is not assumed to run the 13.5 build.
+        let rtx3060_134 = nv("NVIDIA GeForce RTX 3060", 12288, Some((13, 4)), Some((8, 6)));
+        assert_eq!(cuda_variant_for(&rtx3060_134), Some(WIN_CUDA12));
+        // Pascal on a CUDA 13 driver: CUDA 13 dropped it → 12.4 build.
+        let gtx1080 = nv("NVIDIA GeForce GTX 1080", 8192, Some((13, 4)), Some((6, 1)));
+        assert_eq!(cuda_variant_for(&gtx1080), Some(WIN_CUDA12));
+        // Blackwell needs the 13.x build; with a 12.x driver there is no CUDA build.
+        let rtx5070_old = nv("NVIDIA GeForce RTX 5070", 12227, Some((12, 8)), Some((12, 0)));
+        assert_eq!(cuda_variant_for(&rtx5070_old), None);
+        let rtx5070 = nv("NVIDIA GeForce RTX 5070", 12227, Some((13, 5)), Some((12, 0)));
+        assert_eq!(cuda_variant_for(&rtx5070), Some(WIN_CUDA13));
+        let old = nv("NVIDIA GeForce GTX 1660", 6144, Some((12, 2)), Some((7, 5)));
+        assert_eq!(cuda_variant_for(&old), None);
         // Tiny NVIDIA (MX 2 GB) → not worth it.
         let mx = nv("NVIDIA GeForce MX250", 2048, Some((12, 4)), Some((6, 1)));
         assert_eq!(auto(&[uhd.clone(), mx]).variant, WIN_CPU);
