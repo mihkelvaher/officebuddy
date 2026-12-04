@@ -32,10 +32,13 @@ Status: 🟡 = needs your call, 🟢 = decided (reversible), ⚪ = later.
 
 ## Documents & editing
 
-11. 🟡 **Word (.docx) editing fidelity.** Text-only changes are patched in place, so formatting is kept. Structural or formatting edits rebuild the file through mammoth→TipTap, which loses complex layout (the user is warned and offered "Save as copy"). Research (`docs/research/office-editor.md`) for "small installer, full editor on first run":
-    - **(a) Now, cheap:** replace mammoth→TipTap with **eigenpal/docx-js-editor**. It is Apache-2.0, edits the docx XML directly, supports tracked changes, adds little to the installer, and covers Word only.
-    - **(b) Optional download:** a **full Office editor pack**, the OnlyOffice editors and x2t in WebAssembly (estimated 60–100 MB), modelled on ranuts/document. Covers docx/xlsx/pptx at OnlyOffice fidelity. It needs a spike proving cross-origin isolation in WKWebView/WebView2. **It is AGPL-3.0 and the OnlyOffice logo must stay**, unless we buy an OEM licence.
-    - Decide: do (a) now? Is AGPL for (b) acceptable as a separate add-on, or buy OEM?
+11. 🟢 **Word editing (decided 2026-12-04: eigenpal).** Now on `@docx-editor.dev/core` 2.43 (eigenpal's renamed engine, Apache-2.0, no React). It edits OOXML directly and keeps headers, footers, styles, numbering and run formatting. AI proposals apply on Keep and replace only the span that differs. The old mammoth/TipTap path and the "Save as copy" warning are gone.
+    - 🟡 **Tracked changes** (showing AI edits as Word revisions) need `@docx-editor.dev/pro`, which is evaluation-only. Buy a licence or keep apply-on-Keep?
+    - 🟡 **Layout accuracy:** without bundled fonts and `'wasm-unsafe-eval'` in the CSP, line wrapping and pagination are estimated. Add the fonts (~13 MB) or read system fonts through Rust?
+    - 🟡 **Size:** the app grows by about 5.8 MB of JavaScript (one chunk, loaded only when a Word file opens). Keep it bundled or make it an on-demand download?
+    - ⚪ The version is pinned with `~2.43`, so a policy for updates is needed. Undoing back to the saved state still shows the tab as unsaved. Pages stay white in dark mode.
+    - ⚪ The full OnlyOffice pack (docx/xlsx/pptx, AGPL) is still an option later; see `docs/research/office-editor.md`.
+
 12. 🟢 **Excel**: grid editor; saves cell changes into the original file via `umya-spreadsheet` (keeps formatting). No charts/pivots editing.
 13. 🟢 **PDF**: view only (pdf.js). **PowerPoint**: slide text editable in place (formatting kept, no layout editing). Legacy `.doc/.xls/.ppt`: `.xls` readable; `.doc/.ppt` not supported.
 14. 🟡 **Versioning.** Took: automatic snapshot on every save and before applying AI edits, kept in `officebuddy_data/versions/`, max 30 per file (manual ones kept). Alternative: git-backed history (heavier, not user-friendly).
