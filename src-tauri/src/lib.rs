@@ -28,11 +28,12 @@ fn get_settings(state: tauri::State<'_, Arc<AppState>>) -> settings::Settings {
 #[tauri::command]
 fn save_settings(state: tauri::State<'_, Arc<AppState>>, settings: settings::Settings) -> error::CmdResult<()> {
     let langs_changed = state.settings.read().languages != settings.languages;
+    // Persist first: if writing settings.json fails, the engine keeps the old settings too.
+    state.save_settings(settings.clone())?;
     state.llm.update_settings(&settings);
     if langs_changed {
         *state.lang.write() = lang::LangRegistry::new(&settings.languages, &state.paths);
     }
-    state.save_settings(settings)?;
     state.indexer.notify_settings_changed();
     Ok(())
 }
@@ -84,14 +85,17 @@ fn smoke_plugin<R: tauri::Runtime>() -> tauri::plugin::TauriPlugin<R> {
 /// App menu without the default "Close Window" (Cmd+W) accelerator, so Cmd/Ctrl+W closes editor tabs.
 /// The Edit menu is required on macOS for copy/paste shortcuts inside the webview.
 fn build_menu(app: &tauri::AppHandle) -> tauri::Result<tauri::menu::Menu<tauri::Wry>> {
-    use tauri::menu::{Menu, PredefinedMenuItem as P, Submenu};
+    use tauri::menu::{Menu, MenuItem, PredefinedMenuItem as P, Submenu};
+    // Our own Quit (not the predefined one, which terminates the app directly): it asks the
+    // window to close, so the frontend can offer to save unsaved tabs first.
+    let quit = MenuItem::with_id(app, "ob-quit", "Quit OfficeBuddy", true, Some("CmdOrCtrl+Q"))?;
     let app_menu = Submenu::with_items(app, "OfficeBuddy", true, &[
         &P::about(app, None, None)?,
         &P::separator(app)?,
         &P::hide(app, None)?,
         &P::hide_others(app, None)?,
         &P::separator(app)?,
-        &P::quit(app, None)?,
+        &quit,
     ])?;
     let edit = Submenu::with_items(app, "Edit", true, &[
         &P::undo(app, None)?,
@@ -117,7 +121,19 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
             #[cfg(target_os = "macos")]
-            app.set_menu(build_menu(app.handle())?)?;
+            {
+                app.set_menu(build_menu(app.handle())?)?;
+                app.on_menu_event(|app, event| {
+                    if event.id() == "ob-quit" {
+                        match app.get_webview_window("main") {
+                            Some(w) => {
+                                let _ = w.close(); // -> CloseRequested -> unsaved-changes prompt
+                            }
+                            None => app.exit(0),
+                        }
+                    }
+                });
+            }
             let paths = paths::DataPaths::resolve()?;
             let state = Arc::new(AppState::open(paths, Some(app.handle().clone()))?);
             app.manage(state);
@@ -154,7 +170,6 @@ pub fn run() {
             office::read_slides,
             office::write_slide_text,
             office::docx::read_docx_paragraphs,
-            office::docx::write_docx_text,
             lang::list_languages,
             lang::install_language_module,
             lang::analyze_text,
