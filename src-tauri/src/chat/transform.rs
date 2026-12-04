@@ -2,7 +2,7 @@
 use super::agent::{CHARS_PER_TOKEN, TEMPLATE_OVERHEAD_TOKENS, is_context_error};
 use super::edit::{Replacement, apply_replacements};
 use super::prompt::new_boundary;
-use super::tools::{Planned, find_doc, not_editable_msg};
+use super::tools::{Planned, WEB_FORMULA_WARNING, cells_risky, find_doc, not_editable_msg};
 use super::types::{CellChange, OpenDoc};
 use crate::llm::ChatRequest;
 use crate::state::AppState;
@@ -404,6 +404,9 @@ pub(super) async fn run(
     };
     let plural = if total == 1 { "" } else { "s" };
     let mut summary = format!("Rewrote {} of {total} {noun}{plural}.", hunks.len());
+    if cells_risky(hunks.iter().filter_map(|(_, _, c)| c.as_ref())) {
+        summary.insert_str(0, WEB_FORMULA_WARNING);
+    }
     if repeated > 0 {
         summary.push_str(&format!(
             " Skipped {repeated} because the same text appears elsewhere."

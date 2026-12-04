@@ -156,17 +156,22 @@ fn locate(content: &str, norm: &NormText, old: &str) -> Found {
     if needle.is_empty() {
         return Found::None;
     }
-    let hits = find_all(&norm.text, &needle);
+    let len_c = needle.chars().count();
+    // byte offset in normalized text → char index → original span. A hit that starts or ends
+    // inside the expansion of one original character (NFKC "ﬁ" → "fi") would replace the
+    // whole character, changing text outside the match: not a match.
+    let hits: Vec<(usize, usize)> = find_all(&norm.text, &needle)
+        .into_iter()
+        .map(|b| norm.text[..b].chars().count())
+        .filter(|&ci| {
+            let last = ci + len_c - 1;
+            (ci == 0 || norm.map[ci - 1] != norm.map[ci]) && norm.map.get(last + 1).is_none_or(|next| *next != norm.map[last])
+        })
+        .map(|ci| (norm.map[ci].0, norm.map[ci + len_c - 1].1))
+        .collect();
     match hits.len() {
         0 => Found::None,
-        1 => {
-            // byte offset in normalized text → char index → original span
-            let start_ci = norm.text[..hits[0]].chars().count();
-            let len_c = needle.chars().count();
-            let s = norm.map[start_ci].0;
-            let e = norm.map[start_ci + len_c - 1].1;
-            Found::One(s, e)
-        }
+        1 => Found::One(hits[0].0, hits[0].1),
         n => Found::Many(n),
     }
 }
@@ -213,13 +218,45 @@ pub fn plan_edits(content: &str, path: &str, edits: &[EditPair]) -> Result<Vec<R
             return Err(format!("edits[{a}] and edits[{b}] overlap in {path}. Merge them into one edit or target disjoint regions."));
         }
     }
-    let reps: Vec<Replacement> = reps.into_iter().map(|(_, r)| r).collect();
-    if reps.iter().all(|r| r.old == r.new) {
+    if reps.iter().all(|(_, r)| r.old == r.new) {
         return Err(format!(
             "No changes made to {path}. The replacement produced identical content. This might indicate an issue with special characters or the text not existing as expected."
         ));
     }
-    Ok(reps.into_iter().filter(|r| r.old != r.new).collect())
+    let reps: Vec<(usize, Replacement)> = reps.into_iter().filter(|(_, r)| r.old != r.new).collect();
+    // The editor applies each accepted change on its own by finding its old text, which must
+    // then occur exactly once (overlapping occurrences count), also after the other changes.
+    for (k, (i, r)) in reps.iter().enumerate() {
+        let others: Vec<Replacement> = reps.iter().enumerate().filter(|(j, _)| *j != k).map(|(_, (_, r))| r.clone()).collect();
+        let n = count_overlapping(content, &r.old);
+        if n != 1 {
+            return Err(if many {
+                format!("Found {n} occurrences of edits[{i}] in {path}. Each old_text must be unique. Please provide more context to make it unique.")
+            } else {
+                format!("Found {n} occurrences of the text in {path}. The text must be unique. Please provide more context to make it unique.")
+            });
+        }
+        if !others.is_empty() && count_overlapping(&apply_replacements(content, &others), &r.old) != 1 {
+            return Err(format!(
+                "edits[{i}].old_text would no longer be unique in {path} after the other edits (another new_text contains it). Give edits[{i}] more context or merge the edits."
+            ));
+        }
+    }
+    Ok(reps.into_iter().map(|(_, r)| r).collect())
+}
+
+/// Occurrences of `needle` in `hay`, overlapping ones included (as the editors count them).
+pub fn count_overlapping(hay: &str, needle: &str) -> usize {
+    if needle.is_empty() {
+        return 0;
+    }
+    let mut n = 0;
+    let mut from = 0;
+    while let Some(i) = hay[from..].find(needle) {
+        n += 1;
+        from += i + needle.chars().next().map_or(1, char::len_utf8);
+    }
+    n
 }
 
 /// Apply non-overlapping replacements (any order) to `content`.
@@ -361,7 +398,7 @@ pub fn replace_hunks_counted(text: &str, re: &Regex, o: &ReplaceOpts, max_matche
         let ceil = if gi + 1 < n { groups[gi + 1].0 } else { text.len() };
         for _ in 0..8 {
             let (ws, we) = (groups[gi].0, groups[gi].1);
-            if text.matches(&text[ws..we]).count() <= 1 {
+            if count_overlapping(text, &text[ws..we]) <= 1 {
                 break;
             }
             let nws = back_chars(text, ws, CTX, floor);
@@ -449,12 +486,37 @@ mod tests {
     }
 
     #[test]
+    fn normalized_match_never_splits_an_original_character() {
+        // "irma" matches the NFKC form of "ﬁrma" from its second char: replacing the original
+        // span would silently drop the "f" too
+        assert!(plan_edits("ﬁrma", "a.txt", &[ep("irma", "IRMA")]).unwrap_err().starts_with("Could not find"));
+        assert!(plan_edits("ﬁrma", "a.txt", &[ep("f", "x")]).unwrap_err().starts_with("Could not find"));
+        assert_eq!(plan_edits("ﬁrma", "a.txt", &[ep("fir", "x")]).unwrap()[0].old, "ﬁr");
+        let r = plan_edits("uus ﬁrma", "a.txt", &[ep("firma", "ettevõte")]).unwrap();
+        assert_eq!(apply_replacements("uus ﬁrma", &r), "uus ettevõte");
+    }
+
+    #[test]
     fn overlap_detected() {
         let c = "one two three four";
         let e = plan_edits(c, "a.txt", &[ep("two three", "x"), ep("three four", "y")]).unwrap_err();
         assert_eq!(e, "edits[0] and edits[1] overlap in a.txt. Merge them into one edit or target disjoint regions.");
         let r = plan_edits(c, "a.txt", &[ep("four", "4"), ep("one", "1")]).unwrap();
         assert_eq!(apply_replacements(c, &r), "1 two three 4");
+    }
+
+    #[test]
+    fn every_hunk_stays_applicable_on_its_own() {
+        // overlapping occurrence: "aa" is found once by a left-to-right scan, twice by the editor
+        let e = plan_edits("aaa", "a.txt", &[ep("aa", "b")]).unwrap_err();
+        assert!(e.starts_with("Found 2 occurrences"), "{e}");
+        // the first new_text repeats the second old_text: after accepting edit 0, edit 1's old
+        // text is ambiguous and the editor could not apply it
+        let c = "Tähtaeg: reede. Vastutaja: Mari.";
+        let e = plan_edits(c, "a.txt", &[ep("Tähtaeg: reede", "Tähtaeg: reede, kinnitab Mari."), ep("Mari.", "Jaan.")]).unwrap_err();
+        assert!(e.contains("edits[1].old_text would no longer be unique"), "{e}");
+        let ok = plan_edits(c, "a.txt", &[ep("Tähtaeg: reede", "Tähtaeg: esmaspäev"), ep("Mari.", "Jaan.")]).unwrap();
+        assert_eq!(apply_replacements(c, &ok), "Tähtaeg: esmaspäev. Vastutaja: Jaan.");
     }
 
     #[test]
@@ -509,6 +571,16 @@ mod tests {
         // identical replacement produces no hunk
         let o = ReplaceOpts { find: "a".into(), replace: "a".into(), match_case: true, ..Default::default() };
         assert!(replace_hunks("aaa", &build_regex(&o).unwrap(), &o, MAX_MATCHES).unwrap().is_empty());
+    }
+
+    #[test]
+    fn replace_hunks_are_unique_for_the_editor() {
+        // periodic text: the 42-char window occurs once left to right, but ten times overlapping
+        let text = "ab".repeat(30);
+        let o = ReplaceOpts { find: "^ab".into(), replace: "X".into(), regex: true, match_case: true, ..Default::default() };
+        let h = replace_hunks(&text, &build_regex(&o).unwrap(), &o, MAX_MATCHES).unwrap();
+        assert_eq!(h.len(), 1);
+        assert_eq!(count_overlapping(&text, &h[0].0), 1, "{h:?}");
     }
 
     #[test]
