@@ -531,7 +531,7 @@ mod tests {
         // aggressive retry shrinks further
         let before = prompt::messages_size(&messages);
         prompt::compact_aggressive(&mut messages, b.prompt_chars * 2 / 3, "Tee kokkuvõte");
-        assert!(prompt::messages_size(&messages) <= (b.prompt_chars * 2 / 3).max(before / 2) );
+        assert!(prompt::messages_size(&messages) <= (b.prompt_chars * 2 / 3).max(before / 2));
     }
 
     /// A Cyrillic (2 bytes per char) document attached at a 4096 context: the attachment caps

@@ -8,6 +8,7 @@
   import { fileIcon, iconColor } from "$lib/editors/kinds";
   import { dirname, isMac, isWithin, modKey, stemLength } from "$lib/workbench/paths";
   import { tree, type Row } from "./tree.svelte";
+  import ModelSetupCard from "$lib/setup/ModelSetupCard.svelte";
   import { t, tn } from "$lib/i18n";
   import {
     cancelEdit,
@@ -468,6 +469,8 @@
       <button class="icon-btn small" title={t("explorer.clearFilter")} onclick={clearFilter}><Icon name="close" size={13} /></button>
     </div>
   {/if}
+
+  <ModelSetupCard role="embed" />
 
   {#if tree.roots.length === 0}
     <div class="empty">

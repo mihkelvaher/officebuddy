@@ -28,6 +28,7 @@
   import { workspace } from "$lib/stores/workspace.svelte";
   import { t, basename } from "$lib/i18n";
   import Icon from "./Icon.svelte";
+  import Markdown from "./Markdown.svelte";
 
   let { proposalId }: { proposalId: string } = $props();
   const p = $derived(proposals.get(proposalId));
@@ -61,7 +62,9 @@
       <Icon name="file" size={14} />
       <div class="titles">
         <span class="name">{basename(p.path)}</span>
-        {#if p.summary}<span class="summary">{p.summary}</span>{/if}
+        {#if p.kind === "create"}<span class="summary">{t("proposals.newFile")}</span>
+        {:else if p.hunks.some((h) => h.insert)}<span class="summary">{t("proposals.addText")}</span>
+        {:else if p.summary}<span class="summary">{p.summary}</span>{/if}
       </div>
       <span class="count">
         {#if pendingHunks.length}
@@ -87,6 +90,9 @@
                 {:else}
                   → <ins>{h.cell.formula ? "=" + h.cell.formula.replace(/^=/, "") : cellValue(h.cell.value)}</ins>
                 {/if}
+              {:else if h.insert && h.newText}
+                <!-- new text the assistant wrote: shown as it will look -->
+                <div class="written"><Markdown text={h.newText} /></div>
               {:else}
                 {#each wordDiff(h.oldText ?? "", h.newText ?? "") as part, i (i)}
                   {#if part.kind === "add"}<ins>{part.text}</ins>{:else if part.kind === "del"}<del>{part.text}</del>{:else}<span>{part.text}</span>{/if}
@@ -150,6 +156,14 @@
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+  }
+  .written {
+    max-height: 320px;
+    overflow: auto;
+    padding: 4px 8px;
+    border-left: 3px solid var(--ok, #2e7d32);
+    background: color-mix(in srgb, var(--ok, #2e7d32) 7%, transparent);
+    border-radius: 4px;
   }
   .summary {
     color: var(--fg-2);

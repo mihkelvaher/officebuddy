@@ -1,14 +1,13 @@
 <script lang="ts">
-  import { fitText, hardwareText } from "$lib/settings/ui";
+  import { hardwareText } from "$lib/settings/ui";
   import { onMount } from "svelte";
-  import { addModelFromDisk, deleteModel, type CatalogModel, type LocalModel, type ModelRole } from "$lib/api";
+  import { addModelFromDisk, deleteModel, type LocalModel, type ModelRole } from "$lib/api";
   import { models } from "$lib/setup/models.svelte";
   import { settingsStore } from "../settings.svelte";
-  import { t, formatBytes, formatNumber, modelName, modelDescription } from "$lib/i18n";
+  import { t, formatBytes, formatNumber } from "$lib/i18n";
   import { askConfirm, friendlyError, pickFile } from "../ui";
   import RuntimeCard from "$lib/setup/RuntimeCard.svelte";
-  import DownloadBar from "$lib/setup/DownloadBar.svelte";
-  import ImageSearchToggle from "$lib/setup/ImageSearchToggle.svelte";
+  import ModelStatusCard from "$lib/setup/ModelStatusCard.svelte";
 
   let error = $state<string | null>(null);
   let diskRole = $state<ModelRole>("chat");
@@ -25,10 +24,6 @@
 
   function roleName(r: ModelRole | null) {
     return r === "chat" ? t("models.role.chat") : r === "embed" ? t("models.role.embed") : t("models.role.unknown");
-  }
-
-  function fitTone(m: CatalogModel) {
-    return m.fit === "great" || m.fit === "ok" ? "ok" : m.fit === "slow" ? "warn" : "err";
   }
 
   async function run(fn: () => Promise<unknown>) {
@@ -85,82 +80,9 @@
 </div>
 
 <div class="group">
-  <h3>{t("runtime.name")}</h3>
-  <RuntimeCard advanced />
-</div>
-
-{#each roles as role (role)}
-  <div class="group">
-    <h3>{roleName(role)}</h3>
-    <p class="intro">{role === "chat" ? t("models.role.chatWhy") : t("models.role.embedWhy")}</p>
-    {#if models.catalog.filter((m) => m.role === role).length}
-      <ul class="list">
-        {#each models.catalog.filter((m) => m.role === role) as m (m.id)}
-          {@const local = models.localFor(m.id)}
-          {@const dl = models.download(m.id)}
-          {@const active = !!local && models.isActive(local, role)}
-          <li>
-            <div class="grow">
-              <div><strong>{modelName(m)}</strong>{#if m.recommended} <span class="muted small">· {t("models.recommended")}</span>{/if}{#if active} <span class="ok small">· {t("models.active")}</span>{/if}</div>
-              <div class="muted small">{modelDescription(m)}</div>
-              <div class="small"><span class="muted">{formatBytes(m.sizeBytes)}</span> · <span class={fitTone(m)}>{fitText(m)}</span></div>
-              {#if dl && dl.state !== "done"}<DownloadBar entry={dl} oncancel={() => models.cancel(m.id)} />{/if}
-            </div>
-            <div class="actions">
-              {#if local}
-                {#if !active}<button class="btn primary" onclick={() => run(() => models.activate(role, local.path))}>{t("models.use")}</button>{/if}
-                <button class="btn danger" onclick={() => remove(local)}>{t("common.delete")}</button>
-              {:else if !models.isDownloading(m.id)}
-                <button class="btn" onclick={() => run(() => models.startDownload(m))}>{t("models.download")}</button>
-              {/if}
-            </div>
-          </li>
-        {/each}
-      </ul>
-    {:else}
-      <p class="muted small">{models.catalogError ?? t("models.noCatalog")}</p>
-    {/if}
-    {#if role === "embed"}
-      <div style="margin-top: 12px"><ImageSearchToggle advanced /></div>
-    {/if}
-  </div>
-{/each}
-
-<div class="group">
-  <h3>{t("models.onDisk")}</h3>
-  {#if models.local.length}
-    <ul class="list">
-      {#each models.local as m (m.path)}
-        <li>
-          <div class="grow">
-            <div class="ellipsis" title={m.path}><strong>{m.fileName}</strong></div>
-            <div class="muted small">
-              {formatBytes(m.sizeBytes)} · {models.isMmprojFile(m) ? t("models.imageProjector") : roleName(m.role)} · {m.inDataDir ? t("models.inDataDir") : t("models.external")}
-              {#each roles as r (r)}{#if models.isActive(m, r)} · <span class="ok">{t("models.activeFor", { role: roleName(r) })}</span>{/if}{/each}
-            </div>
-          </div>
-          <div class="actions">
-            {#each roles as r (r)}
-              {#if (m.role === r || m.role === null) && !models.isActive(m, r) && !models.isMmprojFile(m)}
-                <button class="btn" onclick={() => run(() => models.activate(r, m.path))}>{r === "chat" ? t("models.useForChat") : t("models.useForSearch")}</button>
-              {/if}
-            {/each}
-            <button class="btn danger" onclick={() => remove(m)}>{t("common.delete")}</button>
-          </div>
-        </li>
-      {/each}
-    </ul>
-  {:else}
-    <p class="muted small">{t("models.noneOnDisk")}</p>
-  {/if}
-  <div class="actions" style="margin-top: 10px">
-    <select bind:value={diskRole} aria-label={t("models.roleFor")}>
-      <option value="chat">{t("models.role.chat")}</option>
-      <option value="embed">{t("models.role.embed")}</option>
-    </select>
-    <button class="btn" onclick={fromDisk} disabled={adding}>{adding ? t("models.copying") : t("models.haveFile")}</button>
-    <label class="small muted"><input type="checkbox" bind:checked={copy} /> {t("models.copyInto")}</label>
-  </div>
+  {#each ["embed", "chat"] as const as role (role)}
+    <ModelStatusCard {role} />
+  {/each}
 </div>
 
 <div class="group">
@@ -186,3 +108,60 @@
     />
   </div>
 </div>
+
+<details class="advanced">
+  <summary>{t("models.advanced")}</summary>
+  <p class="muted small">{t("models.advancedHint")}</p>
+  <div class="group">
+    <h3>{t("runtime.name")}</h3>
+    <RuntimeCard advanced />
+  </div>
+
+  <div class="group">
+    <h3>{t("models.onDisk")}</h3>
+    {#if models.local.length}
+      <ul class="list">
+        {#each models.local as m (m.path)}
+          <li>
+            <div class="grow">
+              <div class="ellipsis" title={m.path}><strong>{m.fileName}</strong></div>
+              <div class="muted small">
+                {formatBytes(m.sizeBytes)} · {models.isMmprojFile(m) ? t("models.imageProjector") : roleName(m.role)} · {m.inDataDir ? t("models.inDataDir") : t("models.external")}
+                {#each roles as r (r)}{#if models.isActive(m, r)} · <span class="ok">{t("models.activeFor", { role: roleName(r) })}</span>{/if}{/each}
+              </div>
+            </div>
+            <div class="actions">
+              {#each roles as r (r)}
+                {#if (m.role === r || m.role === null) && !models.isActive(m, r) && !models.isMmprojFile(m)}
+                  <button class="btn" onclick={() => run(() => models.activate(r, m.path))}>{r === "chat" ? t("models.useForChat") : t("models.useForSearch")}</button>
+                {/if}
+              {/each}
+              <button class="btn danger" onclick={() => remove(m)}>{t("common.delete")}</button>
+            </div>
+          </li>
+        {/each}
+      </ul>
+    {:else}
+      <p class="muted small">{t("models.noneOnDisk")}</p>
+    {/if}
+    <div class="actions" style="margin-top: 10px">
+      <select bind:value={diskRole} aria-label={t("models.roleFor")}>
+        <option value="chat">{t("models.role.chat")}</option>
+        <option value="embed">{t("models.role.embed")}</option>
+      </select>
+      <button class="btn" onclick={fromDisk} disabled={adding}>{adding ? t("models.copying") : t("models.haveFile")}</button>
+      <label class="small muted"><input type="checkbox" bind:checked={copy} /> {t("models.copyInto")}</label>
+    </div>
+  </div>
+</details>
+
+<style>
+  .advanced > summary {
+    cursor: pointer;
+    font-weight: 600;
+    padding: 6px 0;
+  }
+  .advanced[open] > summary {
+    margin-bottom: 8px;
+  }
+</style>

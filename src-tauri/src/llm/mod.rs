@@ -396,6 +396,7 @@ impl Inner {
         for (k, v) in rt.extra_env() {
             cmd.env(k, v);
         }
+        cmd.env("LLAMA_API_KEY", server_key());
         runtime::no_window(&mut cmd);
         if role == ModelRole::Embed {
             // Indexing embeds in the background: keep the window and the chat server responsive.
@@ -597,6 +598,15 @@ pub struct ServersPaused<'a> {
 
 pub struct LlmManager {
     inner: Arc<Inner>,
+}
+
+/// Random key for this run's AI servers. They listen on localhost and allow any origin, so
+/// without a key any web page open in a browser could use them. Passed in the environment
+/// (`LLAMA_API_KEY`), not on the command line, so other programs can't read it from the
+/// process list. `/health` stays open (llama-server exempts it).
+fn server_key() -> &'static str {
+    static KEY: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    KEY.get_or_init(|| uuid::Uuid::new_v4().simple().to_string())
 }
 
 impl LlmManager {
@@ -941,7 +951,7 @@ impl LlmManager {
         let mut retried = false;
         loop {
             let port = self.ensure(role).await?;
-            let mut req = self.inner.local.post(format!("http://127.0.0.1:{port}{path}")).json(body);
+            let mut req = self.inner.local.post(format!("http://127.0.0.1:{port}{path}")).bearer_auth(server_key()).json(body);
             if let Some(t) = timeout {
                 req = req.timeout(t);
             }

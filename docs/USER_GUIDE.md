@@ -16,7 +16,8 @@ Esimesel korral avaneb tervitusjuhend, mis võtab paar minutit:
 3. **Assistendi seadistamine.** Vaja on väikest „tehisaru mootorit“ ja kahte mudelit: üks vestlemiseks, teine
    tähenduse järgi otsimiseks. Soovitatud valik on märgitud. Allalaadimine algab alles siis, kui sina vajutad
    „Laadi alla“. Kui sul on mudelifail juba olemas (nt kolleegilt), vali **„Mul on see fail juba olemas…“**.
-   Selle sammu võid ka vahele jätta ja hiljem teha: **Seaded › Mudelid**.
+   Selle sammu võid ka vahele jätta ja hiljem teha: **Seaded › Mudelid**. Seni näed failide loendi kohal
+   ja assistendi paneelis kaarti, kust mudeli saab ühe nupuga alla laadida.
 4. **Vali kaustad**, kust otsida (vt allpool).
 
 Juhendi saad hiljem uuesti avada: **Seaded › Üldine › Ava tervitusjuhend**.
@@ -70,6 +71,9 @@ neid lugeda ja kokku võtta.
 - Ka **praegu avatud fail** läheb kaasa. „Lisa fail“ lisab teisi avatud faile.
 - Mitu vestlust saab pidada korraga – **+** avab uue vahelehe. Vahelehe nime muutmiseks topeltklõpsa sellel.
 - **Kella-ikoon** avab varasemad vestlused; seal saab otsida ka sisu järgi.
+- Assistent oskab ka **kirjutada**: „kirjuta pakkumiskiri ja salvesta pakkumine.docx“ teeb uue Wordi faili,
+  „lisa lõppu kokkuvõte“ lisab teksti avatud faili. Pealkirjad, loetelud ja tabelid tulevad õige
+  vorminguga. Uus fail tekib alles siis, kui vajutad **Jäta**; seejärel salvesta (Cmd/Ctrl+S).
 
 ## 6. Muudatuste ülevaatamine (Jäta / Võta tagasi)
 
@@ -131,7 +135,8 @@ A short welcome guide opens the first time:
 3. **Set up the assistant.** It needs a small "AI engine" and two models: one for chatting, one for searching
    by meaning. The recommended choice is marked. Nothing is downloaded until you click "Download". If you
    already have a model file (e.g. from a colleague), choose **"I already have this file…"**. You can skip this
-   and do it later in **Settings › Models**.
+   and do it later in **Settings › Models**. Until then a card above the file list and in the assistant
+   panel lets you download the model with one button.
 4. **Choose the folders** to search (see below).
 
 You can run the guide again: **Settings › General › Open the welcome guide**.
@@ -184,6 +189,9 @@ Type in the box on the right and press Enter. The assistant can **search your fi
 - The **file you have open** is sent along too. "Add file" adds other open files.
 - You can keep several chats – **+** opens a new tab. Double-click a tab to rename it.
 - The **clock icon** opens past chats; you can search them by content.
+- The assistant can also **write**: "write an offer letter and save it as offer.docx" makes a new Word
+  file, "add a summary at the end" adds text to the open file. Headings, lists and tables get real
+  formatting. A new file is only created when you press **Keep**; then save it (Cmd/Ctrl+S).
 
 ## 6. Reviewing changes (Keep / Undo)
 

@@ -13,6 +13,8 @@
   import SuggestionCard from "./SuggestionCard.svelte";
   import Toasts from "./Toasts.svelte";
   import Icon from "./Icon.svelte";
+  import { models } from "$lib/setup/models.svelte";
+  import ModelSetupCard from "$lib/setup/ModelSetupCard.svelte";
 
   let historyOpen = $state(false);
   /** tab being renamed inline (double-click on its title) */
@@ -185,6 +187,10 @@
     {/if}
   </header>
 
+  {#if models.needsSetup("chat")}
+  <!-- no assistant model yet: a download card instead of the conversation -->
+  <div class="messages"><ModelSetupCard role="chat" variant="panel" /></div>
+  {:else}
   <div class="messages" bind:this={scroller} onscroll={onScroll}>
     {#if session}
       {#if session.loading}
@@ -227,6 +233,7 @@
       <Composer bind:this={composer} bind:text={session.draftText} bind:attached={session.attachments} busy={session.busy} waiting={session.loading} onsend={send} onstop={() => chat.stop()} />
     {/if}
   </footer>
+  {/if}
   <Toasts />
 </section>
 

@@ -318,6 +318,8 @@ export interface EditHunk {
   newText?: string;
   /** spreadsheet edits */
   cell?: CellChange;
+  /** add newText (Markdown) at the start / end of the file instead of replacing oldText */
+  insert?: "start" | "end";
   status: "pending" | "accepted" | "rejected";
 }
 export interface EditProposal {
@@ -325,7 +327,8 @@ export interface EditProposal {
   conversationId: string;
   messageId: string;
   path: string;
-  kind: "text" | "cells";
+  /** "create": a new file; Keep creates it and adds the content */
+  kind: "text" | "cells" | "create";
   summary: string;
   hunks: EditHunk[];
 }

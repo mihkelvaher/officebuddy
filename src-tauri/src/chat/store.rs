@@ -391,7 +391,7 @@ mod tests {
             tool_calls: Some(vec![ToolCallInfo { id: "c1".into(), name: "read_file".into(), args: serde_json::json!({}), result: None, is_error: None }]),
             proposals: Some(vec![EditProposal {
                 id: "p1".into(), conversation_id: conv.id.clone(), message_id: "a1".into(), path: "x".into(), kind: "text".into(), summary: String::new(),
-                hunks: vec![EditHunk { id: "h1".into(), old_text: Some("a".into()), new_text: Some("b".into()), cell: None, status: "pending".into() }],
+                hunks: vec![EditHunk { id: "h1".into(), old_text: Some("a".into()), new_text: Some("b".into()), cell: None, insert: None, status: "pending".into() }],
             }]),
             ..Default::default()
         };

@@ -22,6 +22,7 @@
   import { docxFonts } from "./docxFonts";
   import { attachDocxSpell } from "./docxSpell";
   import { printDocx } from "./docxPrint";
+  import { markdownToHtml } from "./markdownHtml";
   import { fileMtime, isTooLarge, saveChecked } from "./fileSync";
   import TooLarge from "./TooLarge.svelte";
   import { i18n, t, tn } from "$lib/i18n";
@@ -240,6 +241,35 @@
     return r.ok;
   }
 
+  /**
+   * Add the assistant's Markdown at the start or end of the document as formatted text
+   * (headings, bold, lists, tables), through the engine's rich paste.
+   */
+  function insertText(markdown: string, at: "start" | "end"): boolean {
+    if (!editor) return false;
+    const ps = paras();
+    if (!ps.length) return false;
+    const p = at === "start" ? ps[0] : ps[ps.length - 1];
+    const pos = textPos({ blockId: p.id, offset: at === "start" ? 0 : p.accLen });
+    if (!pos) return false;
+    if (!editor.exec({ type: "setSelection", range: { anchor: pos, head: pos } }).ok) return false;
+    let html = markdownToHtml(markdown);
+    let text = markdown;
+    // The first pasted block joins the paragraph at the caret: start new paragraphs instead of
+    // gluing the text onto existing text.
+    const emptyDoc = ps.length === 1 && !p.text.trim();
+    if (!emptyDoc && at === "end") {
+      html = "<p></p>" + html;
+      text = "\n" + text;
+    } else if (!emptyDoc) {
+      html += "<p></p>";
+      text += "\n";
+    }
+    const r = editor.exec({ type: "paste", text, html });
+    if (!r.ok) console.warn("docx insert refused", r.code, r.reason);
+    return r.ok;
+  }
+
   function highlight(text: string) {
     if (!editor) return;
     const ps = paras();
@@ -283,6 +313,7 @@
       unregister = workspace.register(tab.id, {
         getText: () => (editor ? docText(paras()) : (fallback ?? []).join("\n\n")),
         applyEdit,
+        insertText,
         highlight,
         save,
         reload: load,

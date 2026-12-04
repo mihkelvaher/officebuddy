@@ -6,7 +6,6 @@
   import { indexing } from "$lib/settings/indexing.svelte";
   import { i18n, t, tn, basename, formatDuration, formatBytes } from "$lib/i18n";
   import { friendlyError, hardwareText, pickFolders } from "$lib/settings/ui";
-  import RuntimeCard from "./RuntimeCard.svelte";
   import ModelRoleCard from "./ModelRoleCard.svelte";
   import Icon from "$lib/chat/Icon.svelte";
 
@@ -169,7 +168,6 @@
         <p class="lead">{t("onb.assistant.text")}</p>
         <p class="muted small">{t("onb.assistant.background")}</p>
         <div class="cards">
-          <RuntimeCard />
           <ModelRoleCard role="chat" skipped={skippedRoles.chat} onSkip={() => (skippedRoles.chat = true)} />
           <ModelRoleCard role="embed" skipped={skippedRoles.embed} onSkip={() => (skippedRoles.embed = true)} />
         </div>

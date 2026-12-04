@@ -432,6 +432,7 @@ pub(super) async fn run(
         kind: if cells { "cells" } else { "text" },
         summary: summary.clone(),
         hunks,
+        insert: None,
     };
     Ok((Some(proposal), summary))
 }

@@ -345,6 +345,19 @@
           view.dispatch({ changes: { from: i, to: i + oldText.length, insert: newText } });
           return true;
         },
+        insertText(text, at) {
+          if (!view) return false;
+          const doc = view.state.doc.toString();
+          if (!doc.trim()) {
+            view.dispatch({ changes: { from: 0, to: doc.length, insert: text.trim() + "\n" } });
+          } else if (at === "start") {
+            view.dispatch({ changes: { from: 0, insert: text.trim() + "\n\n" } });
+          } else {
+            const end = doc.replace(/\s+$/, "").length;
+            view.dispatch({ changes: { from: end, to: doc.length, insert: "\n\n" + text.trim() + "\n" } });
+          }
+          return true;
+        },
         highlight(text) {
           if (!view) return;
           const i = view.state.doc.toString().indexOf(text);

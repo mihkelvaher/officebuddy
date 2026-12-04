@@ -32,9 +32,8 @@
     if (!chosen) return;
     error = null;
     try {
-      await models.startDownload(chosen);
-      // "Search images too": save the choice and fetch the image projector together with the search model
-      if (role === "embed") await models.setImageSearch(models.imageSearchOn, true);
+      // model + the engine if missing; for search also the image file ("Search images too")
+      await models.setUpRole(role, chosen);
     } catch (e) {
       error = friendlyError(e);
     }

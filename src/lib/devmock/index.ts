@@ -2,6 +2,7 @@
 // is not running inside Tauri, so the UI can be clicked through in a normal browser.
 // Implements every command declared in src/lib/api.ts with in-memory data.
 // URL flags: ?onboarded=1 skips the setup wizard and pre-installs the models;
+// ?models=0 skips the setup wizard but installs no models (shows the "needs a model" cards);
 // ?vabamorf=0 simulates a computer without the full Estonian grammar module (basic stemmer only).
 import { mockIPC, mockWindows } from "@tauri-apps/api/mocks";
 import { emit } from "@tauri-apps/api/event";
@@ -33,7 +34,10 @@ import { CATALOG, HARDWARE, HOME, LANGUAGES, LANGUAGE_ET_FULL, buildFs, plainTex
 type Args = Record<string, any>;
 
 const params = new URLSearchParams(location.search);
-const PRE_ONBOARDED = params.get("onboarded") === "1";
+const NO_MODELS = params.get("models") === "0";
+const PRE_ONBOARDED = params.get("onboarded") === "1" || NO_MODELS;
+/** models + engine pre-installed */
+const WITH_MODELS = PRE_ONBOARDED && !NO_MODELS;
 const DATA_DIR = "/Applications/OfficeBuddy/officebuddy_data";
 const MODELS_DIR = `${DATA_DIR}/models`;
 
@@ -47,10 +51,10 @@ let settings: Settings = {
   onboarded: PRE_ONBOARDED,
   uiLanguage: "en",
   languages: ["en", "et"],
-  embedModel: PRE_ONBOARDED ? `${MODELS_DIR}/embeddinggemma-2-Q8_0.gguf` : null,
-  embedMmproj: PRE_ONBOARDED ? `${MODELS_DIR}/mmproj-embeddinggemma-2-Q8_0.gguf` : null,
+  embedModel: WITH_MODELS ? `${MODELS_DIR}/embeddinggemma-2-Q8_0.gguf` : null,
+  embedMmproj: WITH_MODELS ? `${MODELS_DIR}/mmproj-embeddinggemma-2-Q8_0.gguf` : null,
   imageSearch: null,
-  chatModel: PRE_ONBOARDED ? `${MODELS_DIR}/gemma-4-E2B-it-qat-UD-Q4_K_XL.gguf` : null,
+  chatModel: WITH_MODELS ? `${MODELS_DIR}/gemma-4-E2B-it-qat-UD-Q4_K_XL.gguf` : null,
   chatContext: 8192,
   chatTemperature: 0.6,
   modelIdleUnloadSecs: 600,
@@ -90,9 +94,9 @@ function installModel(id: string) {
     localModels.push({ path: `${MODELS_DIR}/${m.file}`, fileName: m.file, sizeBytes: m.sizeBytes, role: m.role, catalogId: m.id, inDataDir: true });
 }
 let runtime: RuntimeStatus = {
-  installed: PRE_ONBOARDED,
-  version: PRE_ONBOARDED ? "b6123" : null,
-  variant: PRE_ONBOARDED ? "macos-arm64-metal" : null,
+  installed: WITH_MODELS,
+  version: WITH_MODELS ? "b6123" : null,
+  variant: WITH_MODELS ? "macos-arm64-metal" : null,
   chat: "stopped",
   embed: "stopped",
   chatModel: null,
@@ -102,13 +106,13 @@ let runtime: RuntimeStatus = {
   wantedVariant: "macos-arm64-metal",
   wantedDownloadBytes: 12_007_683,
   gpuName: "Apple GPU (Metal)",
-  acceleration: PRE_ONBOARDED ? "metal" : null,
+  acceleration: WITH_MODELS ? "metal" : null,
   cpuFallback: null,
   imageSearch: settings.imageSearch ?? HARDWARE.ramGb >= 12,
   mmproj: null,
   imageError: null,
 };
-if (PRE_ONBOARDED) {
+if (WITH_MODELS) {
   installModel("gemma-4-e2b-qat-q4");
   installModel("embeddinggemma-2-q8");
   installMmproj("embeddinggemma-2-q8");
@@ -634,7 +638,9 @@ const handlers: Record<string, (a: Args) => unknown> = {
   },
   create_file: (a) => {
     const p = uniqueName(parentOf(a.path), nameOf(a.path));
-    fs.set(p, { isDir: false, text: "", mtime: Date.now() });
+    // like the backend: a new .docx is a real document with one empty paragraph
+    const docx = /\.docx$/i.test(p);
+    fs.set(p, docx ? { isDir: false, bin: "docx", paras: [""], mtime: Date.now() } : { isDir: false, text: "", mtime: Date.now() });
     fsChanged(parentOf(p));
     return p;
   },
@@ -1063,4 +1069,4 @@ mockIPC(
   { shouldMockEvents: true },
 );
 void openFiles;
-console.info("[devmock] browser mock backend active", PRE_ONBOARDED ? "(onboarded)" : "");
+console.info("[devmock] browser mock backend active", WITH_MODELS ? "(onboarded)" : NO_MODELS ? "(onboarded, no models)" : "");

@@ -1,6 +1,7 @@
 //! Tools exposed to the model (no shell). Read tools: search_files, read_file, list_folder.
 //! Maths tools: calculate, date_calc (see maths.rs).
-//! Write tools produce proposals only: edit_file, replace_in_files, set_cells, transform_each.
+//! Write tools produce proposals only: edit_file, write_text, replace_in_files,
+//! set_cells, transform_each.
 //! remember / define_term suggest memory entries (UI asks the user).
 
 use super::edit::{self, ReplaceOpts};
@@ -22,24 +23,26 @@ pub fn tool_schemas(docs: &[OpenDoc]) -> Vec<Value> {
             "parameters":{"type":"object","properties":props,"required":req}}})
     };
     let mut t = vec![
-        f("search_files", "Search the user's indexed files by words or meaning (also pictures, when image search is on). Returns paths with snippets; pictures are listed as [image] path.",
+        f("search_files", "Search the user's files by words or meaning. Returns paths with snippets ([image] = a picture).",
           json!({"query":{"type":"string","description":"What to look for"},"limit":{"type":"integer","description":"Max results (default 8)"}}), &["query"]),
-        f("read_file", "Read a file's text. Lines are prefixed with 'N| ' (not part of the text). Use offset to continue.",
+        f("read_file", "Read a file. Lines start with 'N| ' (not part of the text); offset continues.",
           json!({"path":{"type":"string"},"offset":{"type":"integer","description":"First line, 1-based"},"limit":{"type":"integer","description":"Number of lines"}}), &["path"]),
         f("list_folder", "List files and folders in a folder.",
           json!({"path":{"type":"string","description":"Absolute folder path"}}), &["path"]),
         f("calculate", "Exact calculator; use for every calculation. '.' decimals, + - * / ^ ( ), 20% = 0.2, round(x;2) like Excel, sum/avg/min/max(a;b;...).",
           json!({"expression":{"type":"string"},"expressions":{"type":"array","items":{"type":"string"}}}), &[]),
-        f("date_calc", "Date calculator; use for every date question. between: days and working days (Estonian holidays) from..to. add: date + days/months/working_days. holidays: a year's public holidays.",
+        f("date_calc", "Dates. between: days and working days from..to. add: date + days/months/working_days. holidays: Estonian public holidays of a year.",
           json!({"op":{"type":"string","enum":["between","add","holidays"]},"from":{"type":"string"},"to":{"type":"string"},
                  "date":{"type":"string"},"days":{"type":"integer"},"months":{"type":"integer"},"working_days":{"type":"integer"},"year":{"type":"integer"}}), &["op"]),
     ];
+    t.push(f("write_text", "Propose Markdown text for the end/start of an open file or a new .docx/.md/.txt file.",
+        json!({"path":{"type":"string","description":"Open file or new name"},"content":{"type":"string"},"at":{"type":"string","enum":["end","start"]}}), &["path","content"]));
     if docs.iter().any(|d| d.text_editable()) {
-        t.push(f("edit_file", "Propose exact text replacements in an open, editable file. Each old_text must match the current text exactly once.",
+        t.push(f("edit_file", "Propose replacements in an open file. Each old_text must match exactly once.",
           json!({"path":{"type":"string"},"edits":{"type":"array","items":{"type":"object","properties":{
-              "old_text":{"type":"string","description":"Exact current text, unique in the file"},
+              "old_text":{"type":"string","description":"Exact current text"},
               "new_text":{"type":"string","description":"Replacement text"}},"required":["old_text","new_text"]}}}), &["path","edits"]));
-        t.push(f("replace_in_files", "Find and replace in open editable files (all of them if paths is omitted).",
+        t.push(f("replace_in_files", "Find and replace in open files (all if no paths).",
           json!({"find":{"type":"string"},"replace":{"type":"string"},"paths":{"type":"array","items":{"type":"string"}},
                  "match_case":{"type":"boolean"},"whole_word":{"type":"boolean"},"regex":{"type":"boolean"}}), &["find","replace"]));
     }
@@ -50,7 +53,7 @@ pub fn tool_schemas(docs: &[OpenDoc]) -> Vec<Value> {
           &["path","sheet","cells"]));
     }
     if docs.iter().any(|d| d.text_editable() || d.cells_editable()) {
-        t.push(f("transform_each", "Apply one instruction to every paragraph, line, or cell in a column of an open file, e.g. translate, shorten, or fix tone. The user reviews all changes.",
+        t.push(f("transform_each", "Apply one instruction (e.g. translate, shorten) to every paragraph, line or column cell of an open file.",
           json!({"path":{"type":"string"},"instruction":{"type":"string"},"unit":{"type":"string","enum":["paragraph","line","column"]},
                  "column":{"type":"string","description":"Column letter, e.g. C"},"sheet":{"type":"string"},"max_units":{"type":"integer","minimum":1,"maximum":60}}),
           &["path","instruction","unit"]));
@@ -149,6 +152,8 @@ pub struct Planned {
     pub kind: &'static str,
     pub summary: String,
     pub hunks: Vec<(Option<String>, Option<String>, Option<CellChange>)>,
+    /// Every hunk inserts its new_text at the "start" / "end" of the file.
+    pub insert: Option<&'static str>,
 }
 
 pub fn not_editable_msg(docs: &[OpenDoc], path: &str, cells: bool) -> String {
@@ -165,6 +170,11 @@ pub fn do_edit_file(docs: &mut [OpenDoc], args: &Value) -> Result<(Planned, Stri
     let a = edit::prepare_edit_args(args)?;
     let i = find_doc(docs, &a.path).filter(|&i| docs[i].text_editable()).ok_or_else(|| not_editable_msg(docs, &a.path, false))?;
     let path = docs[i].path.clone();
+    // Writing into an empty file: there is no text to replace, so add it instead.
+    if docs[i].text.trim().is_empty() && a.edits.iter().all(|e| e.old_text.trim().is_empty()) {
+        let content: String = a.edits.iter().map(|e| e.new_text.as_str()).collect::<Vec<_>>().join("\n\n");
+        return insert_planned(&mut docs[i], content, "end");
+    }
     let reps = edit::plan_edits(&docs[i].text, &path, &a.edits)?;
     docs[i].text = edit::apply_replacements(&docs[i].text, &reps);
     let n = reps.len();
@@ -173,8 +183,93 @@ pub fn do_edit_file(docs: &mut [OpenDoc], args: &Value) -> Result<(Planned, Stri
         kind: "text",
         summary: format!("{n} change(s)"),
         hunks: reps.into_iter().map(|r| (Some(r.old), Some(r.new), None)).collect(),
+        insert: None,
     };
     Ok((planned, format!("Proposed {n} change(s) to {path}. The user will review them.")))
+}
+
+/// Most characters one insert_text / create_file call may write.
+pub const MAX_WRITE_CHARS: usize = 60_000;
+
+fn content_arg(args: &Value) -> Result<String, String> {
+    let c = get_str(args, "content").or_else(|| get_str(args, "text")).unwrap_or_default();
+    let c = c.trim_matches('\n').to_string();
+    if c.trim().is_empty() {
+        return Err("content is required: the text to write (Markdown).".into());
+    }
+    if c.chars().count() > MAX_WRITE_CHARS {
+        return Err(format!("content is too long (max {MAX_WRITE_CHARS} characters). Write it in parts with write_text."));
+    }
+    Ok(c)
+}
+
+/// Add `content` at the start or end of an open document's working copy.
+fn insert_planned(doc: &mut OpenDoc, content: String, at: &'static str) -> Result<(Planned, String), String> {
+    let sep = if doc.text.trim().is_empty() { "" } else { "\n\n" };
+    doc.text = if doc.text.trim().is_empty() {
+        content.clone()
+    } else if at == "start" {
+        format!("{content}{sep}{}", doc.text.trim_start())
+    } else {
+        format!("{}{sep}{content}", doc.text.trim_end())
+    };
+    let n = content.chars().count();
+    let planned = Planned {
+        path: doc.path.clone(),
+        kind: "text",
+        summary: format!("Add text ({n} characters)"),
+        hunks: vec![(None, Some(content), None)],
+        insert: Some(at),
+    };
+    Ok((planned, format!("Proposed adding {n} characters at the {at} of {}. The user will review it.", doc.path)))
+}
+
+/// insert_text: add text at the start or end of an open editable file.
+pub fn do_insert_text(docs: &mut [OpenDoc], args: &Value) -> Result<(Planned, String), String> {
+    let path = get_str(args, "path").filter(|s| !s.trim().is_empty()).ok_or("path is required.")?;
+    let i = find_doc(docs, &path).filter(|&i| docs[i].text_editable()).ok_or_else(|| not_editable_msg(docs, &path, false))?;
+    let at = match get_str(args, "at").as_deref().map(str::trim) {
+        None | Some("") | Some("end") => "end",
+        Some("start") => "start",
+        Some(o) => return Err(format!("at must be \"start\" or \"end\" (got \"{o}\"). To add text in the middle, use edit_file.")),
+    };
+    let content = content_arg(args)?;
+    insert_planned(&mut docs[i], content, at)
+}
+
+/// File types create_file makes (the first is the default).
+const CREATE_EXTS: [&str; 3] = ["docx", "md", "txt"];
+
+/// Resolve the path for a new file: a bare name goes into `default_dir`; the extension must be
+/// one of CREATE_EXTS (none → .docx). Returns (folder, file name).
+pub fn new_file_target(path: &str, default_dir: Option<&Path>) -> Result<(PathBuf, String), String> {
+    let raw = path.trim().trim_matches(|c| c == '"' || c == '\'');
+    if raw.is_empty() {
+        return Err("path is required: the new file's name, e.g. \"Report.docx\".".into());
+    }
+    let p = PathBuf::from(raw);
+    let (dir, name) = if p.is_absolute() {
+        let dir = p.parent().ok_or("path has no folder.")?.to_path_buf();
+        (dir, p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default())
+    } else if p.components().count() == 1 {
+        let dir = default_dir.ok_or("Give an absolute path: no folder is open to put the file in.")?.to_path_buf();
+        (dir, raw.to_string())
+    } else {
+        return Err(format!("Use a file name or an absolute path (got \"{raw}\")."));
+    };
+    let name = name.trim().to_string();
+    if name.is_empty() || name.starts_with('.') || name.chars().any(|c| matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') || c.is_control()) {
+        return Err(format!("\"{name}\" is not a valid file name."));
+    }
+    let ext = Path::new(&name).extension().map(|e| e.to_string_lossy().to_lowercase());
+    let name = match ext.as_deref() {
+        Some(e) if CREATE_EXTS.contains(&e) => name,
+        Some(e) if (1..=4).contains(&e.len()) && e.chars().all(|c| c.is_ascii_alphabetic()) => {
+            return Err(format!("Can only create .docx (Word), .md or .txt files, not .{e}."));
+        }
+        _ => format!("{name}.{}", CREATE_EXTS[0]),
+    };
+    Ok((dir, name))
 }
 
 pub fn do_replace_in_files(docs: &mut [OpenDoc], args: &Value) -> Result<(Vec<Planned>, String), String> {
@@ -228,6 +323,7 @@ pub fn do_replace_in_files(docs: &mut [OpenDoc], args: &Value) -> Result<(Vec<Pl
             kind: "text",
             summary: format!("Replace \"{}\" with \"{}\" ({}×)", truncate_chars(&o.find, 40), truncate_chars(&o.replace, 40), hunks.len()),
             hunks: hunks.into_iter().map(|(o, n)| (Some(o), Some(n), None)).collect(),
+            insert: None,
         });
     }
     Ok((out, format!("Proposed {total} change(s) in {}. The user will review them.", lines.join(", "))))
@@ -317,7 +413,7 @@ pub fn do_set_cells(docs: &[OpenDoc], args: &Value) -> Result<(Planned, String),
     let risky = cells_risky(hunks.iter().filter_map(|(_, _, c)| c.as_ref()));
     let warn = if risky { WEB_FORMULA_WARNING } else { "" };
     Ok((
-        Planned { path: d.path.clone(), kind: "cells", summary: format!("{warn}{n} cell(s) in {sheet}"), hunks },
+        Planned { path: d.path.clone(), kind: "cells", summary: format!("{warn}{n} cell(s) in {sheet}"), hunks, insert: None },
         format!("Proposed {n} cell change(s) to {} ({sheet}). The user will review them.", d.path),
     ))
 }
@@ -348,6 +444,7 @@ impl ToolCtx {
     }
 
     fn propose(&mut self, p: Planned) {
+        let insert = p.insert.map(String::from);
         let prop = EditProposal {
             id: super::store::new_id(),
             conversation_id: self.conversation_id.clone(),
@@ -358,7 +455,7 @@ impl ToolCtx {
             hunks: p
                 .hunks
                 .into_iter()
-                .map(|(o, n, c)| EditHunk { id: super::store::new_id(), old_text: o, new_text: n, cell: c, status: "pending".into() })
+                .map(|(o, n, c)| EditHunk { id: super::store::new_id(), old_text: o, new_text: n, cell: c, insert: insert.clone(), status: "pending".into() })
                 .collect(),
         };
         self.proposals.push(prop.clone());
@@ -376,6 +473,16 @@ impl ToolCtx {
                 self.propose(p);
                 msg
             }),
+            // write_text: into an open file, else a new file (insert_text / create_file: names
+            // a model may guess)
+            "write_text" | "insert_text" | "create_file" | "write_file" => {
+                let path = get_str(args, "path").unwrap_or_default();
+                let r = if find_doc(&self.docs, &path).is_some() { do_insert_text(&mut self.docs, args) } else { self.create_file(args) };
+                r.map(|(p, msg)| {
+                    self.propose(p);
+                    msg
+                })
+            }
             "replace_in_files" => {
                 // Regex matching + uniqueness widening is CPU-heavy on large documents.
                 let mut docs = self.docs.clone();
@@ -447,6 +554,44 @@ impl ToolCtx {
     fn access(&self) -> Access {
         let roots = { super::store::enabled_roots(&self.state.db.lock()).unwrap_or_default() };
         Access::new(roots.into_iter().map(PathBuf::from).collect(), self.docs.iter().map(|d| PathBuf::from(&d.path)).collect())
+    }
+
+    /// create_file: a new file may go into an indexed folder, a folder shown in the file tree,
+    /// or the folder of an open file. Nothing is written until the user keeps the proposal.
+    fn create_file(&mut self, args: &Value) -> Result<(Planned, String), String> {
+        let path = get_str(args, "path").or_else(|| get_str(args, "name")).unwrap_or_default();
+        let content = content_arg(args)?;
+        let workspace: Vec<PathBuf> = self.state.settings().workspace_folders.iter().map(PathBuf::from).collect();
+        let open_dirs: Vec<PathBuf> = self.docs.iter().filter_map(|d| Path::new(&d.path).parent().map(Path::to_path_buf)).collect();
+        let active_dir = self.docs.iter().find(|d| d.active).and_then(|d| Path::new(&d.path).parent().map(Path::to_path_buf));
+        let roots: Vec<PathBuf> = { super::store::enabled_roots(&self.state.db.lock()).unwrap_or_default() }.into_iter().map(PathBuf::from).collect();
+        let default_dir = active_dir.or_else(|| open_dirs.first().cloned()).or_else(|| workspace.first().cloned()).or_else(|| roots.first().cloned());
+        let (dir, name) = new_file_target(&path, default_dir.as_deref())?;
+        let all_roots: Vec<PathBuf> = roots.into_iter().chain(workspace).chain(open_dirs).collect();
+        let dir = Access::new(all_roots, vec![])
+            .check(&dir.to_string_lossy())
+            .map_err(|e| format!("{e} New files can go into the folders shown in the file list."))?;
+        if !dir.is_dir() {
+            return Err(format!("{} is not a folder.", dir.display()));
+        }
+        let full = dir.join(&name);
+        if full.exists() || self.proposals.iter().any(|p| p.kind == "create" && Path::new(&p.path) == full) {
+            return Err(format!("{} already exists. Choose another name, or open it and use write_text or edit_file.", full.display()));
+        }
+        let shown = full.to_string_lossy().into_owned();
+        let n = content.chars().count();
+        // later tool calls in this turn may add to the new file as if it were open
+        self.docs.push(OpenDoc {
+            path: shown.clone(),
+            kind: if name.to_lowercase().ends_with(".docx") { "docx" } else if name.to_lowercase().ends_with(".md") { "markdown" } else { "text" }.into(),
+            text: content.clone(),
+            truncated: false,
+            editable: true,
+            active: false,
+            dirty: true,
+        });
+        let planned = Planned { path: shown.clone(), kind: "create", summary: format!("New file {name}"), hunks: vec![(None, Some(content), None)], insert: Some("end") };
+        Ok((planned, format!("Proposed creating {shown} ({n} characters). The user will review it; it is created when they keep it.")))
     }
 
     fn check_allowed(&self, path: &str) -> Result<PathBuf, String> {
@@ -735,6 +880,43 @@ mod tests {
 
     fn doc(path: &str, kind: &str, text: &str, editable: bool) -> OpenDoc {
         OpenDoc { path: path.into(), kind: kind.into(), text: text.into(), editable, active: false, dirty: false, truncated: false }
+    }
+
+    #[test]
+    fn insert_text_and_empty_file_edits() {
+        let mut docs = vec![doc("/w/a.docx", "docx", "", true), doc("/w/b.md", "markdown", "Intro", true), doc("/w/c.pdf", "pdf", "x", false)];
+        // edit_file with an empty old_text on an empty file becomes an insert
+        let (p, _) = do_edit_file(&mut docs, &json!({"path":"/w/a.docx","edits":[{"old_text":"","new_text":"# Title\n\nBody"}]})).unwrap();
+        assert_eq!((p.insert, p.hunks[0].1.as_deref()), (Some("end"), Some("# Title\n\nBody")));
+        assert_eq!(docs[0].text, "# Title\n\nBody");
+        // ...but not on a file with text
+        let e = do_edit_file(&mut docs, &json!({"path":"/w/b.md","edits":[{"old_text":"","new_text":"x"}]})).unwrap_err();
+        assert!(e.contains("write_text"), "{e}");
+        let (p, _) = do_insert_text(&mut docs, &json!({"path":"/w/b.md","content":"More"})).unwrap();
+        assert_eq!(p.insert, Some("end"));
+        assert_eq!(docs[1].text, "Intro\n\nMore");
+        do_insert_text(&mut docs, &json!({"path":"/w/b.md","content":"Top","at":"start"})).unwrap();
+        assert_eq!(docs[1].text, "Top\n\nIntro\n\nMore");
+        assert!(do_insert_text(&mut docs, &json!({"path":"/w/b.md","content":"x","at":"middle"})).is_err());
+        assert!(do_insert_text(&mut docs, &json!({"path":"/w/b.md","content":"  "})).is_err());
+        assert!(do_insert_text(&mut docs, &json!({"path":"/w/c.pdf","content":"x"})).is_err());
+        let offered = |docs: &[OpenDoc], n: &str| tool_schemas(docs).iter().any(|t| t["function"]["name"] == n);
+        assert!(offered(&[], "write_text") && offered(&docs, "write_text"));
+    }
+
+    #[test]
+    fn new_file_names() {
+        let d = Path::new("/w");
+        let t = |p: &str| new_file_target(p, Some(d)).map(|(dir, n)| format!("{}/{n}", dir.display()));
+        assert_eq!(t("Elulugu.docx").unwrap(), "/w/Elulugu.docx");
+        assert_eq!(t("Elulugu").unwrap(), "/w/Elulugu.docx");
+        assert_eq!(t("märkmed.md").unwrap(), "/w/märkmed.md");
+        assert_eq!(t("Leping v1.2").unwrap(), "/w/Leping v1.2.docx");
+        assert_eq!(t("/x/y/a.txt").unwrap(), "/x/y/a.txt");
+        assert!(t("a.xlsx").unwrap_err().contains(".docx"));
+        assert!(t("sub/a.docx").is_err());
+        assert!(t("a?.docx").is_err() && t(".hidden").is_err() && t("").is_err());
+        assert!(new_file_target("a.docx", None).is_err());
     }
 
     #[test]

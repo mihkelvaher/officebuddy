@@ -188,9 +188,9 @@ pub fn plan_edits(content: &str, path: &str, edits: &[EditPair]) -> Result<Vec<R
     for (i, e) in edits.iter().enumerate() {
         if e.old_text.is_empty() {
             return Err(if many {
-                format!("edits[{i}].old_text must not be empty in {path}.")
+                format!("edits[{i}].old_text must not be empty in {path}. To add text, use write_text.")
             } else {
-                format!("old_text must not be empty in {path}.")
+                format!("old_text must not be empty in {path}. To add text, use write_text.")
             });
         }
         match locate(content, &norm, &e.old_text) {
@@ -462,7 +462,7 @@ mod tests {
         let e = plan_edits("abc", "f.md", &[ep("a", "b"), ep("zzz", "x")]).unwrap_err();
         assert!(e.starts_with("Could not find edits[1] in f.md"), "{e}");
         let e = plan_edits("abc", "f.md", &[ep("", "x")]).unwrap_err();
-        assert_eq!(e, "old_text must not be empty in f.md.");
+        assert_eq!(e, "old_text must not be empty in f.md. To add text, use write_text.");
         let e = plan_edits("abc", "f.md", &[]).unwrap_err();
         assert!(e.contains("at least one replacement"));
         let e = plan_edits("abc", "f.md", &[ep("abc", "abc")]).unwrap_err();

@@ -23,6 +23,11 @@
       case "edit_file":
       case "set_cells":
         return t("tool.edit" + suffix, { name: name || t("tool.aFile") });
+      case "write_text":
+      case "insert_text":
+      case "create_file":
+      case "write_file":
+        return t("tool.write" + suffix, { name: name || t("tool.aFile") });
       case "replace_in_files":
       case "replace_all":
         return t("tool.replace" + suffix, { find: str(a.find), replace: str(a.replace) });

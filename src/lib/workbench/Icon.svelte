@@ -62,6 +62,7 @@
     info: '<circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 8h.01"/>',
     warning: '<path d="M12 3l9.5 17h-19z"/><path d="M12 10v4M12 17h.01"/>',
     dot: '<circle cx="12" cy="12" r="4" fill="currentColor"/>',
+    download: '<path d="M12 3v12M7 10l5 5 5-5M5 21h14"/>',
     table: '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 10h18M3 15h18M9 4v16"/>',
   };
   export type IconName = keyof typeof P | string;

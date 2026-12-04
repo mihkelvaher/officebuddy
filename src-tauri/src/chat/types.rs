@@ -87,6 +87,9 @@ pub struct EditHunk {
     pub new_text: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cell: Option<CellChange>,
+    /// Insert `new_text` at the "start" or "end" of the file (no old_text).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub insert: Option<String>,
     /// "pending" | "accepted" | "rejected"
     pub status: String,
 }
@@ -98,7 +101,7 @@ pub struct EditProposal {
     pub conversation_id: String,
     pub message_id: String,
     pub path: String,
-    /// "text" | "cells"
+    /// "text" | "cells" | "create" (a new file; its one hunk inserts the content)
     pub kind: String,
     pub summary: String,
     pub hunks: Vec<EditHunk>,

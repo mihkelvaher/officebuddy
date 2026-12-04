@@ -59,6 +59,8 @@ class ModelsStore {
   /** catalog id (or RUNTIME_KEY) → download id */
   byKey = $state<Record<string, string>>({});
   private listening = false;
+  private setupWatched = false;
+  private setupLoad: Promise<void> | null = null;
 
   ensureListening() {
     if (this.listening) return;
@@ -226,9 +228,106 @@ class ModelsStore {
     const id = await downloadModel(model.id);
     this.register(id, model.id, model.role, model.name, model.sizeBytes);
     // One step for the user: a model is useless without the engine, so fetch that too.
+    await this.ensureRuntime().catch((e) => console.warn("engine install", e));
+  }
+
+  /** Start the AI engine download when it is missing (it comes along with any model). */
+  async ensureRuntime(): Promise<void> {
     if (this.runtime && !this.runtime.installed && !this.isDownloading(RUNTIME_KEY)) {
-      await this.startRuntimeInstall(t("runtime.name")).catch((e) => console.warn("engine install", e));
+      await this.startRuntimeInstall(t("runtime.name"));
     }
+  }
+
+  // ── "get this role ready" (setup cards in the side panels and Settings › Models) ──
+
+  /**
+   * Does this role still need a download before it works? Unknown (no backend yet) counts as no,
+   * so nothing flashes on start. A role also needs setup while the engine is missing.
+   */
+  needsSetup(role: ModelRole): boolean {
+    if (!settingsStore.loaded) return false;
+    if (!this.activePath(role)) return true;
+    return !!this.runtime && !this.runtime.installed;
+  }
+
+  /** Side-panel cards: listen for downloads and learn whether the engine is there (cheap, once). */
+  watchSetup(): void {
+    this.ensureListening();
+    if (this.setupWatched) return;
+    this.setupWatched = true;
+    void this.refreshRuntime();
+  }
+
+  /** Side-panel cards: load the catalog etc. once, only when a role actually needs setup. */
+  loadForSetup(): Promise<void> {
+    this.setupLoad ??= this.refreshAll();
+    return this.setupLoad;
+  }
+
+  /** Download keys that belong to getting a role ready with this model. */
+  setupKeys(role: ModelRole, model: CatalogModel | null): string[] {
+    const keys = [RUNTIME_KEY];
+    if (model) keys.unshift(model.id);
+    if (model && role === "embed" && model.mmproj) keys.push(mmprojKey(model.id));
+    return keys;
+  }
+
+  /** Bytes still to download to get a role ready with this model (model, image file, engine). */
+  setupBytes(role: ModelRole, model: CatalogModel | null): number {
+    let n = 0;
+    if (model && !this.activePath(role) && !this.localFor(model.id)) n += model.sizeBytes;
+    if (model?.mmproj && role === "embed" && this.imageSearchOn && !this.mmprojInstalled && !model.mmproj.installed) n += model.mmproj.sizeBytes;
+    if (this.runtime && !this.runtime.installed) n += this.runtime.wantedDownloadBytes ?? 0;
+    return n;
+  }
+
+  /**
+   * Several downloads shown as one progress bar. Null when none of them is running or failed.
+   * Finished parts count as fully received; when all are finished it reads as "checking".
+   */
+  combined(keys: string[]): DownloadEntry | null {
+    const list = keys.map((k) => this.download(k)).filter((d): d is DownloadEntry => !!d);
+    const active = list.filter((d) => d.state === "running" || d.state === "verifying");
+    const failed = list.find((d) => d.state === "error");
+    if (!active.length) {
+      return failed ? { ...failed } : null;
+    }
+    const parts = list.filter((d) => d.state !== "cancelled" && d.state !== "error");
+    const total = parts.reduce((a, d) => a + (d.total || 0), 0);
+    const received = parts.reduce((a, d) => a + (d.state === "done" ? d.total || d.received : d.received), 0);
+    const speed = active.reduce((a, d) => a + d.speed, 0);
+    const unknownTotal = active.some((d) => !d.total);
+    const running = active.some((d) => d.state === "running");
+    return {
+      ...active[0],
+      id: active.map((d) => d.id).join("+"),
+      received,
+      total: unknownTotal ? 0 : total,
+      state: running ? "running" : "verifying",
+      error: null,
+      speed,
+      eta: speed > 0 && total > 0 && !unknownTotal ? Math.max(0, (total - received) / speed) : null,
+    };
+  }
+
+  /** Cancel every running download of these keys. */
+  async cancelAll(keys: string[]): Promise<void> {
+    await Promise.all(keys.filter((k) => this.isDownloading(k)).map((k) => this.cancel(k)));
+  }
+
+  /**
+   * One button: get a role working with this model. Downloads (or switches to) the model, the image
+   * file for the search model when image search is on, and the engine when it is missing.
+   */
+  async setUpRole(role: ModelRole, model: CatalogModel | null): Promise<void> {
+    this.ensureListening();
+    if (!this.activePath(role) && model) {
+      const local = this.localFor(model.id);
+      if (local) await this.activate(role, local.path);
+      else if (!this.isDownloading(model.id)) await this.startDownload(model);
+    }
+    if (role === "embed") await this.setImageSearch(this.imageSearchOn, true);
+    await this.ensureRuntime();
   }
 
   async startRuntimeInstall(label: string): Promise<void> {
@@ -259,6 +358,8 @@ class ModelsStore {
     await setActiveModel(role, path);
     await settingsStore.load(true);
     await this.refreshLocal();
+    // a model picked from disk needs the engine too
+    if (path) await this.ensureRuntime().catch((e) => console.warn("engine install", e));
   }
 
   private register(id: string, key: string, role: ModelRole | null, label: string, total: number) {

@@ -1,6 +1,6 @@
 // Shared workspace store — OWNER: workstream E1 (workbench). E2 (chat) consumes this interface.
 // Keep the exported names/signatures stable.
-import { setOpenFiles, type CellChange, type ContextItem, type EditProposal, type OpenDoc } from "$lib/api";
+import { createFile, setOpenFiles, type CellChange, type ContextItem, type EditProposal, type OpenDoc } from "$lib/api";
 import { kindOf, isEditable } from "$lib/editors/kinds";
 import { basename, isWithin, rebase } from "$lib/workbench/paths";
 import { ui } from "./ui.svelte";
@@ -28,6 +28,8 @@ export interface EditorInstance {
   getText(): string | Promise<string>;
   /** Replace exact oldText with newText in the buffer. false if not found. */
   applyEdit?(oldText: string, newText: string): boolean;
+  /** Add Markdown text at the start or end (Word files get real formatting). */
+  insertText?(markdown: string, at: "start" | "end"): boolean;
   applyCell?(change: CellChange): boolean;
   /** Scroll to a locator ({page}|{sheet,cell}|{line}|{slide}) */
   reveal?(loc: Locator): void;
@@ -291,6 +293,15 @@ class Workspace {
   async applyHunks(proposal: EditProposal, hunkIds: string[], stillPending: () => boolean = () => true): Promise<string[]> {
     if (!hunkIds.length) return [];
     let tab = this.tabFor(proposal.path);
+    if (!tab && proposal.kind === "create") {
+      // A new file the assistant wrote: create it now (blank), then add the text like an insert.
+      try {
+        await createFile(proposal.path);
+      } catch (e) {
+        console.warn("create file", e);
+        return hunkIds;
+      }
+    }
     if (!tab) {
       await this.openFile(proposal.path, null, false);
       tab = this.tabFor(proposal.path);
@@ -308,6 +319,7 @@ class Workspace {
       let ok = false;
       try {
         if (h.cell) ok = inst.applyCell?.(h.cell) ?? false;
+        else if (h.insert && h.newText != null) ok = inst.insertText?.(h.newText, h.insert) ?? false;
         else if (h.oldText != null && h.newText != null) ok = inst.applyEdit?.(h.oldText, h.newText) ?? false;
       } catch (e) {
         console.warn("apply hunk failed", e);
@@ -319,6 +331,7 @@ class Workspace {
 
   /** Focus the tab and highlight where a proposal would change it. */
   revealProposal(proposal: EditProposal): void {
+    if (proposal.kind === "create" && !this.tabFor(proposal.path) && proposal.hunks.every((h) => h.status === "pending")) return;
     const hunk = proposal.hunks.find((h) => h.status === "pending") ?? proposal.hunks[0];
     void (async () => {
       await this.openFile(proposal.path, null, false);
@@ -333,3 +346,5 @@ class Workspace {
 }
 
 export const workspace = new Workspace();
+// dev-only handle for automated checks (smoke runs, browser preview)
+if (import.meta.env.DEV && typeof window !== "undefined") (window as unknown as { __obWorkspace: Workspace }).__obWorkspace = workspace;
