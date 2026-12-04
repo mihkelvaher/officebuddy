@@ -33,7 +33,7 @@ Status: 🟡 = needs your call, 🟢 = decided (reversible), ⚪ = later.
 ## Documents & editing
 
 11. 🟢 **Word editing (decided 2026-12-04: eigenpal).** Now on `@docx-editor.dev/core` 2.43 (eigenpal's renamed engine, Apache-2.0, no React). It edits OOXML directly and keeps headers, footers, styles, numbering and run formatting. AI proposals apply on Keep and replace only the span that differs. The old mammoth/TipTap path and the "Save as copy" warning are gone.
-    - 🟡 **Tracked changes** (showing AI edits as Word revisions) need `@docx-editor.dev/pro`, which is evaluation-only. Buy a licence or keep apply-on-Keep?
+    - 🟢 **Tracked changes: no licence (decided 2026-12-04).** We don't buy `@docx-editor.dev/pro`. AI edits stay simple: the proposal shows in chat, Keep applies it to the open document, Undo (and file version history) takes it back. Existing tracked changes in a file are kept on save. Writing our own Word revisions (`w:ins`/`w:del`) on Keep is possible later if users ask for it.
     - 🟡 **Layout accuracy:** without bundled fonts and `'wasm-unsafe-eval'` in the CSP, line wrapping and pagination are estimated. Add the fonts (~13 MB) or read system fonts through Rust?
     - 🟡 **Size:** the app grows by about 5.8 MB of JavaScript (one chunk, loaded only when a Word file opens). Keep it bundled or make it an on-demand download?
     - ⚪ The version is pinned with `~2.43`, so a policy for updates is needed. Undoing back to the saved state still shows the tab as unsaved. Pages stay white in dark mode.
