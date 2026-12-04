@@ -65,6 +65,20 @@ pub fn tool_message_content(name: &str, text: &str, cap: usize, boundary: &str) 
     prompt::wrap_tool_result(name, &t, boundary)
 }
 
+/// Fallback for a model that writes a tool call as plain text (see
+/// `llm::client::text_tool_call`): accepted only when the whole content is one call to a tool
+/// that is offered this turn, with every required argument and no unknown ones.
+pub fn text_tool_call(content: &str, schemas: &[serde_json::Value], turn: usize) -> Option<crate::llm::ToolCall> {
+    let (name, args) = crate::llm::client::text_tool_call(content)?;
+    let f = schemas.iter().map(|t| &t["function"]).find(|f| f["name"].as_str() == Some(name.as_str()))?;
+    let props = f["parameters"]["properties"].as_object()?;
+    let required_ok = f["parameters"]["required"].as_array().into_iter().flatten().filter_map(|r| r.as_str()).all(|r| args.contains_key(r));
+    if !required_ok || args.keys().any(|k| !props.contains_key(k)) {
+        return None;
+    }
+    Some(crate::llm::ToolCall { id: format!("call_{turn}_text"), name, arguments: serde_json::Value::Object(args).to_string() })
+}
+
 pub struct RunInput {
     pub conversation_id: String,
     pub user_message_id: String,
@@ -248,7 +262,7 @@ pub async fn run(state: Arc<AppState>, input: RunInput, channel: Channel<ChatEve
                 resp = state.llm.chat(req, cancel.clone(), &mut on_delta).await;
             }
         }
-        let resp = match resp {
+        let mut resp = match resp {
             Ok(r) => r,
             Err(e) => {
                 if !cancel.is_cancelled() {
@@ -257,6 +271,16 @@ pub async fn run(state: Arc<AppState>, input: RunInput, channel: Channel<ChatEve
                 break;
             }
         };
+        if resp.tool_calls.is_empty() && resp.finish_reason != "length" && turn + 1 < MAX_TURNS && !cancel.is_cancelled() {
+            if let Some(call) = text_tool_call(&resp.content, &tools::tool_schemas(&ctx.docs), turn) {
+                // The model wrote its tool call as text: run it, and take the JSON back out of
+                // the message the user sees.
+                log::info!("chat: tool call \"{}\" written as text; running it", call.name);
+                resp.content.clear();
+                resp.tool_calls.push(call);
+                send(&channel, ChatEvent::ContentReset { message_id: aid.clone(), text: content_all.clone() });
+            }
+        }
         if !resp.content.trim().is_empty() {
             if !content_all.is_empty() {
                 content_all.push_str("\n\n");
@@ -479,6 +503,26 @@ mod tests {
             let user = messages.last().unwrap()["content"].as_str().unwrap();
             assert!(user.ends_with(question), "{chat_context}: question lost: …{}", user.chars().rev().take(120).collect::<String>().chars().rev().collect::<String>());
             assert!(user.contains("</file:b0b0b0b0>"), "{chat_context}: wrapper not closed");
+        }
+    }
+
+    #[test]
+    fn tool_call_written_as_text() {
+        let schemas = tools::tool_schemas(&[]);
+        let c = text_tool_call("```json\n{\"name\":\"search_files\",\"arguments\":{\"query\":\"arve\"}}\n```", &schemas, 2).unwrap();
+        assert_eq!((c.name.as_str(), c.id.as_str()), ("search_files", "call_2_text"));
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&c.arguments).unwrap(), json!({"query":"arve"}));
+        assert!(text_tool_call("<tool_call>{\"name\":\"read_file\",\"arguments\":{\"path\":\"/a.md\",\"offset\":5}}</tool_call>", &schemas, 0).is_some());
+        // unknown tool, tool not offered (no open editable file), missing or unknown argument, extra text
+        for not in [
+            r#"{"name":"delete_everything","arguments":{}}"#,
+            r#"{"name":"edit_file","arguments":{"path":"/a.md","edits":[]}}"#,
+            r#"{"name":"search_files","arguments":{}}"#,
+            r#"{"name":"search_files","arguments":{"query":"x","shell":"rm"}}"#,
+            r#"Otsin: {"name":"search_files","arguments":{"query":"x"}}"#,
+            r#"{"name":"Mari","arguments":{"query":"x"}}"#,
+        ] {
+            assert!(text_tool_call(not, &schemas, 0).is_none(), "{not}");
         }
     }
 

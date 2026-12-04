@@ -112,6 +112,9 @@
         const wb = await readWorkbook(tab.path);
         mtime = mt;
         sheets = wb.sheets.length ? wb.sheets : [{ name: "Sheet1", rows: [], formulas: {} }];
+        // Saved workbooks may carry stale cached results (we set fullCalcOnLoad instead of
+        // recomputing); refresh the formulas we can evaluate, keep cached values for the rest.
+        for (const sh of sheets) recalcSheet(sh);
       }
       changes = new Map();
       si = Math.min(si, sheets.length - 1);

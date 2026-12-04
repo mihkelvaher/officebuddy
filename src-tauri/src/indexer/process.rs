@@ -423,19 +423,38 @@ pub fn renormalize_batch(conn: &Connection, lang: &LangRegistry, after: i64, n: 
     Ok(Some(last))
 }
 
-/// Rebuild file-name rows (language settings changed).
+/// Rows per write transaction in [`renormalize_names`]: one transaction over every file held
+/// the write lock for seconds at 100k files (other writers hit `busy_timeout`).
+pub const NAME_BATCH: usize = 2000;
+
+/// Rebuild file-name rows (language settings changed), in transactions of [`NAME_BATCH`] files.
 pub fn renormalize_names(conn: &Connection, lang: &LangRegistry) -> rusqlite::Result<()> {
-    let rows: Vec<(i64, String, String)> = conn
-        .prepare("SELECT f.id, f.path, r.path FROM files f JOIN roots r ON r.id = f.root_id")?
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
-        .collect::<Result<_, _>>()?;
-    let tx = write_tx(conn)?;
-    for (id, path, root) in rows {
-        tx.execute("DELETE FROM chunks_fts WHERE rowid = ?1", [-id])?;
-        tx.execute(
-            "INSERT INTO chunks_fts (rowid, text, norm, name) VALUES (?1, '', '', ?2)",
-            params![-id, crate::indexer::scan::name_row_text(lang, Path::new(&root), Path::new(&path))],
-        )?;
+    renormalize_names_in(conn, lang, NAME_BATCH).map(|_| ())
+}
+
+/// [`renormalize_names`] with `batch` files per transaction. Returns the number of transactions.
+pub fn renormalize_names_in(conn: &Connection, lang: &LangRegistry, batch: usize) -> rusqlite::Result<usize> {
+    let mut after = i64::MIN;
+    let mut txs = 0;
+    loop {
+        let rows: Vec<(i64, String, String)> = conn
+            .prepare_cached(
+                "SELECT f.id, f.path, r.path FROM files f JOIN roots r ON r.id = f.root_id WHERE f.id > ?1 ORDER BY f.id LIMIT ?2",
+            )?
+            .query_map(params![after, batch.max(1) as i64], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<Result<_, _>>()?;
+        let Some(last) = rows.last().map(|r| r.0) else { return Ok(txs) };
+        after = last;
+        let prepared: Vec<(i64, String)> = rows
+            .into_iter()
+            .map(|(id, path, root)| (id, crate::indexer::scan::name_row_text(lang, Path::new(&root), Path::new(&path))))
+            .collect();
+        let tx = write_tx(conn)?;
+        for (id, name) in &prepared {
+            tx.execute("DELETE FROM chunks_fts WHERE rowid = ?1", [-id])?;
+            tx.execute("INSERT INTO chunks_fts (rowid, text, norm, name) VALUES (?1, '', '', ?2)", params![-id, name])?;
+        }
+        tx.commit()?;
+        txs += 1;
     }
-    tx.commit()
 }

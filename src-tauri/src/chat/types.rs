@@ -152,6 +152,10 @@ pub enum ChatEvent {
     AssistantStart { message_id: String },
     #[serde(rename_all = "camelCase")]
     Delta { message_id: String, text: String },
+    /// Replace the streamed answer text of the message (a tool call the model wrote as text
+    /// was taken out of it).
+    #[serde(rename_all = "camelCase")]
+    ContentReset { message_id: String, text: String },
     #[serde(rename_all = "camelCase")]
     ReasoningDelta { message_id: String, text: String },
     #[serde(rename_all = "camelCase")]

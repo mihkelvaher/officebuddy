@@ -373,7 +373,12 @@ class ChatStore {
         m.content += e.text;
         break;
       }
-      case "reasoningDelta": {
+      case "contentReset": {
+        // a tool call the model wrote as text was taken out of the answer
+        this.ensureAssistant(s, convId, e.messageId).content = e.text;
+        break;
+      }
+            case "reasoningDelta": {
         const m = this.ensureAssistant(s, convId, e.messageId);
         m.reasoning = (m.reasoning ?? "") + e.text;
         break;

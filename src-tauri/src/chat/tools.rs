@@ -467,6 +467,9 @@ impl ToolCtx {
         if !crate::extract::supported(&ext) {
             return Err(format!("Cannot read .{ext} files."));
         }
+        if !self.extract_cache.contains_key(&p) {
+            cloud_only_check(&p)?;
+        }
         let text = match self.extract_cache.get(&p) {
             Some(t) => t.clone(),
             None => {
@@ -526,6 +529,23 @@ impl ToolCtx {
             out.push_str("[Empty folder]");
         }
         Ok(out.trim_end().to_string())
+    }
+}
+
+pub const CLOUD_ONLY_MSG: &str = "This file is only in the cloud (OneDrive/iCloud); open it in OfficeBuddy first to download it.";
+
+/// Refuse to read a cloud-only placeholder (OneDrive Files On-Demand, iCloud/File Provider):
+/// reading its content would download it. Files open in the editor are served from the editor
+/// text and never get here. Metadata only; a stat does not trigger a download.
+pub fn cloud_only_check(p: &Path) -> Result<(), String> {
+    cloud_only_result(p, std::fs::metadata(p).map(|md| crate::indexer::scan::is_cloud_only(&md)).unwrap_or(false))
+}
+
+fn cloud_only_result(p: &Path, cloud: bool) -> Result<(), String> {
+    if cloud {
+        Err(format!("{}: {CLOUD_ONLY_MSG}", p.display()))
+    } else {
+        Ok(())
     }
 }
 
@@ -865,6 +885,19 @@ mod tests {
         let net_acc = Access::new(vec![PathBuf::from("//nas/docs")], vec![]);
         assert!(!net_acc.check("//evil/share/a.txt").unwrap_err().contains("network"));
         std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn cloud_only_files_are_not_read() {
+        let p = Path::new("/OneDrive/Aruanne.docx");
+        let e = cloud_only_result(p, true).unwrap_err();
+        assert!(e.contains("only in the cloud") && e.contains("Aruanne.docx"), "{e}");
+        assert!(cloud_only_result(p, false).is_ok());
+        // an ordinary local file passes the real metadata check
+        let f = std::env::temp_dir().join(format!("ob-cloud-{}.txt", uuid::Uuid::new_v4()));
+        std::fs::write(&f, "x").unwrap();
+        assert!(cloud_only_check(&f).is_ok());
+        std::fs::remove_file(f).unwrap();
     }
 
     #[test]

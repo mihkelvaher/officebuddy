@@ -1,5 +1,6 @@
 use super::{FILE_CHANGES, display_path, extension};
 use crate::error::{CmdResult, msg};
+use crate::state::AppState;
 use anyhow::{Context, Result, bail, ensure};
 use std::ffi::OsString;
 use std::fs;
@@ -130,6 +131,41 @@ fn friendly_collision(e: io::Error) -> crate::error::AppError {
 // another program since the directory listing. Ask the OS for exclusive rename.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
+    rename_excl_or_fallback(from, to, rename_excl)
+}
+
+/// Exclusive rename, or a check-then-rename where the volume can't do one: exFAT/FAT/SMB (and
+/// some other network file systems) answer RENAME_EXCL / RENAME_NOREPLACE with ENOTSUP or
+/// EINVAL (old Linux kernels: ENOSYS). The fallback is NOT atomic: another program could
+/// create `to` between the check and the rename, and `fs::rename` would then replace it.
+#[cfg_attr(windows, allow(dead_code))]
+fn rename_excl_or_fallback(
+    from: &Path,
+    to: &Path,
+    excl: impl FnOnce(&Path, &Path) -> io::Result<()>,
+) -> io::Result<()> {
+    match excl(from, to) {
+        Err(e) if excl_unsupported(&e) => {
+            if fs::symlink_metadata(to).is_ok() {
+                return Err(io::Error::from(io::ErrorKind::AlreadyExists));
+            }
+            fs::rename(from, to)
+        }
+        r => r,
+    }
+}
+
+/// ENOTSUP / EOPNOTSUPP / ENOSYS (std maps the last two, and Linux ENOTSUP, to `Unsupported`;
+/// macOS ENOTSUP is 45 and stays uncategorized) or EINVAL (`InvalidInput`).
+#[cfg_attr(windows, allow(dead_code))]
+fn excl_unsupported(e: &io::Error) -> bool {
+    const MACOS_ENOTSUP: i32 = 45;
+    matches!(e.kind(), io::ErrorKind::Unsupported | io::ErrorKind::InvalidInput)
+        || (cfg!(target_os = "macos") && e.raw_os_error() == Some(MACOS_ENOTSUP))
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn rename_excl(from: &Path, to: &Path) -> io::Result<()> {
     use std::{
         ffi::CString,
         os::raw::{c_char, c_int, c_uint},
@@ -188,7 +224,16 @@ fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
 }
 
 #[tauri::command(async)]
-pub fn rename_path(from: String, new_name: String) -> CmdResult<String> {
+pub fn rename_path(
+    state: tauri::State<'_, std::sync::Arc<AppState>>,
+    from: String,
+    new_name: String,
+) -> CmdResult<String> {
+    rename_path_at(&state, from, new_name)
+}
+
+/// Rename a file or folder in place; its version history follows it.
+pub fn rename_path_at(state: &AppState, from: String, new_name: String) -> CmdResult<String> {
     validate_name(&new_name)?;
     let _guard = FILE_CHANGES.lock();
     let from = std::path::absolute(from)?;
@@ -196,33 +241,54 @@ pub fn rename_path(from: String, new_name: String) -> CmdResult<String> {
         .parent()
         .context("Please choose an item inside a folder.")?
         .join(&new_name);
+    let keys = crate::versions::history_keys(&from);
     if let Ok(existing) = fs::symlink_metadata(&dest) {
         // On a case-insensitive volume "report.txt" → "Report.txt" finds the item itself.
         let same_name = from
             .file_name()
             .is_some_and(|n| n.to_string_lossy().to_lowercase() == new_name.to_lowercase());
-        if !(same_name && same_item(&from, &existing)) {
+        if !(same_name && same_item(&from, &dest, &existing)) {
             return Err(msg("An item with that name already exists."));
         }
         fs::rename(&from, &dest)?;
-        return Ok(display_path(&dest));
+    } else {
+        rename_new(&from, &dest).map_err(friendly_collision)?;
     }
-    rename_new(&from, &dest).map_err(friendly_collision)?;
+    follow_history(state, &keys, &dest);
     Ok(display_path(&dest))
 }
 
-/// Is `other` (metadata of another spelling of the path) the same file system item as `path`?
-fn same_item(path: &Path, other: &fs::Metadata) -> bool {
+/// Move version history after a rename/move. The file operation already happened, so a
+/// failure here is logged, not reported as a failed rename.
+fn follow_history(state: &AppState, old_keys: &[String], new_path: &Path) {
+    if let Err(e) = crate::versions::move_history(state, old_keys, new_path) {
+        log::warn!("Could not move the version history of {}: {e:#}", new_path.display());
+    }
+}
+
+/// Is `dest` (another spelling of the path, with metadata `other`) the same file system item
+/// as `path`? Used to allow a case-only rename. When unsure, the answer is no (the rename is
+/// refused rather than overwriting a different file).
+fn same_item(path: &Path, dest: &Path, other: &fs::Metadata) -> bool {
     let Ok(meta) = fs::symlink_metadata(path) else { return false };
     #[cfg(unix)]
     {
+        let _ = dest;
         use std::os::unix::fs::MetadataExt;
         (meta.dev(), meta.ino()) == (other.dev(), other.ino())
     }
     #[cfg(windows)]
     {
-        // Case-insensitive names that both resolve: same item on NTFS.
-        meta.is_dir() == other.is_dir() && meta.len() == other.len()
+        // The file index (`MetadataExt::file_index`) is unstable in std. Canonical paths carry
+        // the on-disk spelling: in a case-sensitive folder "a.txt" and "A.txt" are two items
+        // with two different canonical paths, so compare them exactly (not ignoring case).
+        if meta.is_dir() != other.is_dir() {
+            return false;
+        }
+        match (fs::canonicalize(path), fs::canonicalize(dest)) {
+            (Ok(a), Ok(b)) => a == b,
+            _ => false,
+        }
     }
 }
 
@@ -366,7 +432,17 @@ fn transfer(from: &Path, dest: &Path, copy: bool) -> Result<PathBuf> {
 }
 
 #[tauri::command(async)]
-pub fn move_paths(sources: Vec<String>, dest_dir: String, copy: bool) -> CmdResult<Vec<String>> {
+pub fn move_paths(
+    state: tauri::State<'_, std::sync::Arc<AppState>>,
+    sources: Vec<String>,
+    dest_dir: String,
+    copy: bool,
+) -> CmdResult<Vec<String>> {
+    move_paths_at(&state, sources, dest_dir, copy)
+}
+
+/// Move (or copy) items into `dest_dir`. Moved items take their version history along.
+pub fn move_paths_at(state: &AppState, sources: Vec<String>, dest_dir: String, copy: bool) -> CmdResult<Vec<String>> {
     let _guard = FILE_CHANGES.lock();
     let dest = fs::canonicalize(dest_dir)?;
     if !dest.is_dir() {
@@ -374,7 +450,9 @@ pub fn move_paths(sources: Vec<String>, dest_dir: String, copy: bool) -> CmdResu
     }
     let mut moved = Vec::new();
     for source in sources {
-        let path = transfer(&std::path::absolute(&source)?, &dest, copy).map_err(|e| {
+        let from = std::path::absolute(&source)?;
+        let keys = if copy { Vec::new() } else { crate::versions::history_keys(&from) };
+        let path = transfer(&from, &dest, copy).map_err(|e| {
             let action = if copy { "copy" } else { "move" };
             let progress = if moved.is_empty() {
                 String::new()
@@ -383,6 +461,9 @@ pub fn move_paths(sources: Vec<String>, dest_dir: String, copy: bool) -> CmdResu
             };
             msg(format!("Could not {action} {source}. {e:#}.{progress}"))
         })?;
+        if !copy {
+            follow_history(state, &keys, &path);
+        }
         moved.push(display_path(&path));
     }
     Ok(moved)
@@ -456,6 +537,38 @@ mod tests {
             let path = create_file(display_path(&root.join(name))).unwrap();
             assert_eq!(fs::metadata(path).unwrap().len(), 0);
         }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn exclusive_rename_falls_back_where_unsupported() {
+        let root = std::env::temp_dir().join(Uuid::new_v4().to_string());
+        fs::create_dir(&root).unwrap();
+        let (a, b, c) = (root.join("a.txt"), root.join("b.txt"), root.join("c.txt"));
+        fs::write(&a, "a").unwrap();
+        fs::write(&b, "b").unwrap();
+        for errno in [io::ErrorKind::Unsupported, io::ErrorKind::InvalidInput] {
+            let unsupported = |_: &Path, _: &Path| Err(io::Error::from(errno));
+            // existing destination: refused, nothing overwritten
+            let e = rename_excl_or_fallback(&a, &b, unsupported).unwrap_err();
+            assert_eq!(e.kind(), io::ErrorKind::AlreadyExists);
+            assert_eq!(fs::read_to_string(&b).unwrap(), "b");
+        }
+        #[cfg(target_os = "macos")]
+        assert!(excl_unsupported(&io::Error::from_raw_os_error(45)), "macOS ENOTSUP");
+        #[cfg(unix)]
+        assert!(excl_unsupported(&io::Error::from_raw_os_error(22)), "EINVAL");
+        rename_excl_or_fallback(&a, &c, |_: &Path, _: &Path| Err(io::Error::from(io::ErrorKind::Unsupported))).unwrap();
+        assert_eq!(fs::read_to_string(&c).unwrap(), "a");
+        assert!(!a.exists());
+        // other errors are passed through, no fallback
+        let e = rename_excl_or_fallback(&c, &a, |_: &Path, _: &Path| Err(io::Error::from(io::ErrorKind::PermissionDenied))).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::PermissionDenied);
+        assert!(c.exists() && !a.exists());
+        // a different item with the same size is not "the same item"
+        fs::write(&a, "x").unwrap();
+        assert!(!same_item(&a, &b, &fs::symlink_metadata(&b).unwrap()));
+        assert!(same_item(&a, &a, &fs::symlink_metadata(&a).unwrap()));
         fs::remove_dir_all(root).unwrap();
     }
 

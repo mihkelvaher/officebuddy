@@ -303,20 +303,60 @@ fn save_cells(
             cell.set_formula(formula);
         }
     }
-    // umya 2.x cannot set fullCalcOnLoad. An edit can invalidate a formula
-    // on any sheet, including formulas that depend on other formulas.
-    for sheet in book.get_sheet_collection_mut() {
-        for cell in sheet.get_collection_to_hashmap_mut().values_mut() {
-            if cell.is_formula() {
-                cell.set_formula_result_default("");
-            }
+    // Cached results: an edit can invalidate a formula on any sheet, including formulas that
+    // depend on other formulas, and we can't recalculate. umya keeps the cached value of every
+    // formula it read, so untouched formulas keep theirs (a reader that does not recalculate,
+    // e.g. a previewer, may show a stale result for a cell that depends on an edited one), and
+    // the workbook is marked fullCalcOnLoad so Excel and LibreOffice recalculate everything when
+    // they open it. Only formulas written by this edit start without a cached result.
+    for change in changes.iter().filter(|c| c.formula().is_some()) {
+        let (row, col) = coordinates(&change.cell)?;
+        if let Some(sheet) = book.get_sheet_by_name_mut(&change.sheet) {
+            sheet.get_cell_mut((col as u32 + 1, row as u32 + 1)).set_formula_result_default("");
         }
     }
+    let mut bytes = Vec::new();
+    umya_spreadsheet::writer::xlsx::write_writer(&book, &mut bytes)
+        .context("Could not save this spreadsheet.")?;
+    let bytes = full_calc_on_load(&bytes).context("Could not save this spreadsheet.")?;
     let backup = snapshot()?;
-    save_file(path, backup.as_deref(), |out| {
-        umya_spreadsheet::writer::xlsx::write_writer(&book, out)
-            .context("Could not save this spreadsheet.")
-    })
+    save_file(path, backup.as_deref(), |out| Ok(std::io::Write::write_all(out, &bytes)?))
+}
+
+/// Set `fullCalcOnLoad="1"` on `<calcPr>` in xl/workbook.xml (umya 2.x has no setting for
+/// it); every other zip entry is copied as is.
+fn full_calc_on_load(xlsx: &[u8]) -> Result<Vec<u8>> {
+    use std::io::{Cursor, Read, Write};
+    let mut zin = zip::ZipArchive::new(Cursor::new(xlsx))?;
+    let mut zout = zip::ZipWriter::new(Cursor::new(Vec::with_capacity(xlsx.len())));
+    for i in 0..zin.len() {
+        let entry = zin.by_index(i)?;
+        if entry.name() != "xl/workbook.xml" {
+            zout.raw_copy_file(entry)?;
+            continue;
+        }
+        let name = entry.name().to_owned();
+        let options = zip::write::SimpleFileOptions::default().compression_method(entry.compression());
+        let mut xml = String::new();
+        { entry }.read_to_string(&mut xml)?;
+        let xml = set_full_calc(&xml);
+        zout.start_file(name, options)?;
+        zout.write_all(xml.as_bytes())?;
+    }
+    Ok(zout.finish()?.into_inner())
+}
+
+fn set_full_calc(xml: &str) -> String {
+    let Some(start) = xml.find("<calcPr") else {
+        log::warn!("xlsx: no calcPr in workbook.xml; formulas are not marked for recalculation");
+        return xml.to_owned();
+    };
+    let end = xml[start..].find('>').map_or(xml.len(), |e| start + e);
+    let tag = &xml[start..end];
+    if tag.contains("fullCalcOnLoad") {
+        return xml.to_owned();
+    }
+    format!("{}<calcPr fullCalcOnLoad=\"1\"{}", &xml[..start], &xml[start + "<calcPr".len()..])
 }
 
 /// Write cell changes (a version snapshot is taken first when versioning is on). Returns the new mtime.
@@ -392,17 +432,19 @@ mod tests {
         assert_eq!(book.sheets[1].formulas["B2"], "Sheet1!C4*2");
         assert_eq!(book.sheets[1].rows[11][6], Value::from("keep"));
         let saved = umya_spreadsheet::reader::xlsx::read(&path).unwrap();
-        for (sheet, cell) in [(0, "E4"), (1, "B2")] {
-            assert_eq!(
-                saved
-                    .get_sheet(&sheet)
-                    .unwrap()
-                    .get_cell(cell)
-                    .unwrap()
-                    .get_value(),
-                ""
-            );
-        }
+        let cached = |sheet: usize, cell: &str| saved.get_sheet(&sheet).unwrap().get_cell(cell).unwrap().get_value().into_owned();
+        // the new formula has no cached result; the untouched one keeps its cached value
+        assert_eq!(cached(0, "E4"), "");
+        assert_eq!(cached(1, "B2"), "4");
+        let b2 = &book.sheets[1].rows[1][1];
+        assert!(b2.as_f64() == Some(4.0) || b2 == &Value::from("4"), "calamine still sees the cached value: {b2:?}");
+        // ... and Excel / LibreOffice recalculate everything on open
+        let mut zip = zip::ZipArchive::new(std::fs::File::open(&path).unwrap()).unwrap();
+        let mut xml = String::new();
+        std::io::Read::read_to_string(&mut zip.by_name("xl/workbook.xml").unwrap(), &mut xml).unwrap();
+        assert!(xml.contains("<calcPr fullCalcOnLoad=\"1\""), "{xml}");
+        assert_eq!(set_full_calc(&xml), xml, "set once");
+        assert_eq!(set_full_calc("<workbook><calcPr calcId=\"1\"/></workbook>"), "<workbook><calcPr fullCalcOnLoad=\"1\" calcId=\"1\"/></workbook>");
         assert_eq!(
             saved
                 .get_sheet(&0)

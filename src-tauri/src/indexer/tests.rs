@@ -194,6 +194,9 @@ fn renormalize_keeps_search_working() {
     let f = Fixture::new();
     let root = f.add("n");
     f.write("n/a.txt", "walking happily");
+    for i in 0..4 {
+        f.write(&format!("n/aruanne{i}.txt"), "x");
+    }
     f.sync(root, "n");
     f.index_all();
     let conn = f.db.lock();
@@ -201,10 +204,15 @@ fn renormalize_keeps_search_working() {
     while let Some(after) = cur {
         cur = process::renormalize_batch(&conn, &f.lang, after, 1).unwrap();
     }
+    // file-name rows are rebuilt in small transactions (not one long write lock)
+    assert_eq!(process::renormalize_names_in(&conn, &f.lang, 2).unwrap(), 3);
+    let names: i64 = conn.query_row("SELECT count(*) FROM chunks_fts WHERE rowid < 0", [], |r| r.get(0)).unwrap();
+    assert_eq!(names, 5);
     process::renormalize_names(&conn, &f.lang).unwrap();
     drop(conn);
     assert_eq!(f.search("walked").len(), 1);
     assert_eq!(f.search("a.txt").len(), 1);
+    assert_eq!(f.search("aruanne3").len(), 1);
 }
 
 #[test]

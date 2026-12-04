@@ -5,45 +5,128 @@ use quick_xml::{
     events::{BytesStart, Event},
 };
 use serde_json::json;
+use std::cell::Cell;
 use std::io::{BufRead, BufReader, Read, Seek};
+use std::rc::Rc;
 use zip::ZipArchive;
 
+/// Caps for one document, against zip bombs: a crafted file under the 50 MB size limit can
+/// inflate to many GB. Past either cap, reading stops and the text found so far is kept.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Limits {
+    /// Decompressed bytes read across all parts.
+    pub bytes: u64,
+    /// Extracted text (bytes of UTF-8) across all parts.
+    pub text: usize,
+}
+
+impl Limits {
+    pub const DEFAULT: Limits = Limits { bytes: 200 * super::MIB, text: 20 * super::MIB as usize };
+}
+
+/// Shared state of the caps while one document is read.
+struct Budget {
+    limits: Limits,
+    read: Rc<Cell<u64>>,
+    text: usize,
+    truncated: bool,
+}
+
+impl Budget {
+    fn new(limits: Limits) -> Self {
+        Self { limits, read: Rc::new(Cell::new(0)), text: 0, truncated: false }
+    }
+    fn bytes_exhausted(&self) -> bool {
+        self.read.get() >= self.limits.bytes
+    }
+    /// A part, reading at most the remaining decompressed bytes (then it looks like EOF).
+    fn open<'a, R: Read + Seek>(&self, zip: &'a mut ZipArchive<R>, name: &str) -> Result<BufReader<Capped<zip::read::ZipFile<'a, R>>>> {
+        Ok(BufReader::new(Capped { inner: zip.by_name(name)?, read: self.read.clone(), limit: self.limits.bytes }))
+    }
+}
+
+struct Capped<R> {
+    inner: R,
+    read: Rc<Cell<u64>>,
+    limit: u64,
+}
+
+impl<R: Read> Read for Capped<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let left = self.limit.saturating_sub(self.read.get());
+        if left == 0 || buf.is_empty() {
+            return Ok(0);
+        }
+        let max = buf.len().min(usize::try_from(left).unwrap_or(usize::MAX));
+        let n = self.inner.read(&mut buf[..max])?;
+        self.read.set(self.read.get() + n as u64);
+        Ok(n)
+    }
+}
+
 pub(super) fn extract<R: Read + Seek>(source: R, ext: &str) -> Result<Extracted> {
+    extract_with(source, ext, Limits::DEFAULT)
+}
+
+pub(super) fn extract_with<R: Read + Seek>(source: R, ext: &str, limits: Limits) -> Result<Extracted> {
     let mut zip = ZipArchive::new(source)?;
+    let budget = &mut Budget::new(limits);
+    let doc = extract_parts(&mut zip, ext, budget)?;
+    if budget.truncated {
+        log::warn!(
+            "extract: {ext} document stopped early (read {} bytes, {} bytes of text); keeping what was read",
+            budget.read.get(),
+            budget.text
+        );
+    }
+    Ok(doc)
+}
+
+fn extract_parts<R: Read + Seek>(zip: &mut ZipArchive<R>, ext: &str, budget: &mut Budget) -> Result<Extracted> {
     let mut title = None;
     let segments = match ext {
         "docx" => {
             if zip.index_for_name("docProps/core.xml").is_some() {
                 let mut value = String::new();
-                read_part(&mut zip, "docProps/core.xml", Format::Title, &mut value)?;
+                read_part(zip, "docProps/core.xml", Format::Title, &mut value, budget)?;
                 if !value.trim().is_empty() {
                     title = Some(value.trim().to_owned());
                 }
             }
             let mut body = String::new();
-            for (_, part) in numbered_parts(&zip, "word/header") {
-                read_part(&mut zip, &part, Format::Word, &mut body)?;
+            for (_, part) in numbered_parts(zip, "word/header") {
+                read_part(zip, &part, Format::Word, &mut body, budget)?;
                 body.push('\n');
             }
-            read_part(&mut zip, "word/document.xml", Format::Word, &mut body)?;
-            for (_, part) in numbered_parts(&zip, "word/footer") {
+            read_part(zip, "word/document.xml", Format::Word, &mut body, budget)?;
+            for (_, part) in numbered_parts(zip, "word/footer") {
                 body.push('\n');
-                read_part(&mut zip, &part, Format::Word, &mut body)?;
+                read_part(zip, &part, Format::Word, &mut body, budget)?;
             }
             text::segments(&body, true)
         }
         "pptx" => {
-            let slides = numbered_parts(&zip, "ppt/slides/slide");
+            let slides = numbered_parts(zip, "ppt/slides/slide");
             let has_rels = zip
                 .file_names()
                 .any(|name| name.starts_with("ppt/slides/_rels/slide"));
             let mut segments = Vec::new();
             for (n, part) in slides.into_iter().take(MAX_SEGMENTS) {
+                if budget.truncated {
+                    break;
+                }
                 let mut text = String::new();
-                read_part(&mut zip, &part, Format::Slide, &mut text)?;
+                read_part(zip, &part, Format::Slide, &mut text, budget)?;
                 let rel = format!("ppt/slides/_rels/slide{n}.xml.rels");
                 let notes = if zip.index_for_name(&rel).is_some() {
-                    notes_part(BufReader::new(zip.by_name(&rel)?))?
+                    match notes_part(budget.open(zip, &rel)?) {
+                        Ok(notes) => notes,
+                        Err(_) if budget.bytes_exhausted() => {
+                            budget.truncated = true;
+                            None
+                        }
+                        Err(e) => return Err(e),
+                    }
                 } else if !has_rels {
                     let conventional = format!("ppt/notesSlides/notesSlide{n}.xml");
                     zip.index_for_name(&conventional).map(|_| conventional)
@@ -52,7 +135,7 @@ pub(super) fn extract<R: Read + Seek>(source: R, ext: &str) -> Result<Extracted>
                 };
                 if let Some(notes) = notes {
                     text.push('\n');
-                    read_part(&mut zip, &notes, Format::Slide, &mut text)?;
+                    read_part(zip, &notes, Format::Slide, &mut text, budget)?;
                 }
                 segments.push(Segment {
                     text: text.trim().to_owned(),
@@ -63,10 +146,10 @@ pub(super) fn extract<R: Read + Seek>(source: R, ext: &str) -> Result<Extracted>
         }
         "odt" => {
             let mut body = String::new();
-            read_part(&mut zip, "content.xml", Format::Odt, &mut body)?;
+            read_part(zip, "content.xml", Format::Odt, &mut body, budget)?;
             text::segments(&body, true)
         }
-        "odp" => read_part(&mut zip, "content.xml", Format::Odp, &mut String::new())?,
+        "odp" => read_part(zip, "content.xml", Format::Odp, &mut String::new(), budget)?,
         _ => unreachable!(),
     };
     Ok(Extracted { title, segments })
@@ -131,13 +214,21 @@ enum Format {
     Title,
 }
 
+/// Text of one part, appended to `out` (Odp: one segment per page). Stops quietly, keeping the
+/// text so far, once the document's byte or text budget is used up; later parts are skipped.
 fn read_part<R: Read + Seek>(
     zip: &mut ZipArchive<R>,
     name: &str,
     format: Format,
     out: &mut String,
+    budget: &mut Budget,
 ) -> Result<Vec<Segment>> {
-    let mut reader = Reader::from_reader(BufReader::new(zip.by_name(name)?));
+    if budget.truncated {
+        return Ok(Vec::new());
+    }
+    let start_len = out.len();
+    let mut slides_text = 0usize;
+    let mut reader = Reader::from_reader(budget.open(zip, name)?);
     reader.config_mut().expand_empty_elements = true;
     let odf = matches!(format, Format::Odt | Format::Odp);
     let mut buffer = Vec::new();
@@ -148,7 +239,19 @@ fn read_part<R: Read + Seek>(
     // Each (possibly nested) table row tracks whether it has seen a cell.
     let mut rows = Vec::new();
     loop {
-        let event = reader.read_event_into(&mut buffer)?;
+        let event = match reader.read_event_into(&mut buffer) {
+            Ok(e) => e,
+            // the byte budget cut the part off in the middle of a tag
+            Err(_) if budget.bytes_exhausted() => {
+                budget.truncated = true;
+                break;
+            }
+            Err(e) => return Err(e.into()),
+        };
+        if matches!(event, Event::Eof) && budget.bytes_exhausted() {
+            budget.truncated = true;
+            break;
+        }
         match &event {
             Event::Start(e) => match e.local_name().as_ref() {
                 b"page" if format == Format::Odp => {
@@ -207,6 +310,7 @@ fn read_part<R: Read + Seek>(
                     out.push('\n');
                 }
                 b"page" if format == Format::Odp => {
+                    slides_text += out.len();
                     slides.push(Segment {
                         text: out.trim().to_owned(),
                         locator: Some(json!({"slide": slides.len() + 1})),
@@ -228,6 +332,25 @@ fn read_part<R: Read + Seek>(
             _ => {}
         }
         buffer.clear();
+        let produced = slides_text + out.len().saturating_sub(start_len);
+        if budget.text + produced > budget.limits.text {
+            let keep = start_len + budget.limits.text.saturating_sub(budget.text + slides_text);
+            let mut cut = keep.min(out.len());
+            while !out.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            out.truncate(cut.max(start_len.min(out.len())));
+            budget.truncated = true;
+            break;
+        }
+    }
+    budget.text += slides_text + out.len().saturating_sub(start_len);
+    if budget.truncated {
+        // the rest of the part was not read: keep the open page's text
+        if format == Format::Odp && in_page && !out.trim().is_empty() {
+            slides.push(Segment { text: out.trim().to_owned(), locator: Some(json!({"slide": slides.len() + 1})) });
+        }
+        return Ok(slides);
     }
     ensure!(
         text_depth == 0 && !in_page,

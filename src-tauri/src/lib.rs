@@ -136,6 +136,15 @@ pub fn run() {
             }
             let paths = paths::DataPaths::resolve()?;
             let state = Arc::new(AppState::open(paths, Some(app.handle().clone()))?);
+            {
+                // History of files deleted long ago (see versions::prune_orphans).
+                let state = state.clone();
+                std::thread::spawn(move || match versions::prune_orphans(&state, versions::ORPHAN_DAYS) {
+                    Ok(0) => {}
+                    Ok(n) => log::info!("versions: removed {n} orphaned version(s)"),
+                    Err(e) => log::warn!("versions: pruning orphans failed: {e:#}"),
+                });
+            }
             app.manage(state);
             Ok(())
         })

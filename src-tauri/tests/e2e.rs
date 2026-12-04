@@ -175,8 +175,65 @@ fn versions_snapshot_restore_prune() {
 }
 
 #[test]
+fn version_history_follows_renames_and_moves() {
+    use officebuddy_lib::{fs_ops::{move_paths_at, rename_path_at, write_text_at}, versions};
+    let e = Env::new(|_| {});
+    let s = |p: &Path| p.to_string_lossy().into_owned();
+    let p = e.write("Kaust/leping.txt", "v1");
+    write_text_at(&e.state, &p, "v2").unwrap();
+    assert_eq!(versions::list(&e.state, &p).unwrap().len(), 1);
+
+    // Another spelling of the same file (".." here; case on case-insensitive volumes) finds it.
+    let other = e.docs.join("Kaust/../Kaust/leping.txt");
+    assert_eq!(versions::list(&e.state, &other).unwrap().len(), 1);
+    #[cfg(any(target_os = "macos", windows))]
+    assert_eq!(versions::list(&e.state, &e.docs.join("kaust/LEPING.txt")).unwrap().len(), 1);
+
+    // rename: the history follows
+    let renamed = rename_path_at(&e.state, s(&p), "Leping 2026.txt".into()).unwrap();
+    assert!(versions::list(&e.state, &p).unwrap().is_empty());
+    let list = versions::list(&e.state, Path::new(&renamed)).unwrap();
+    assert_eq!(list.len(), 1);
+    assert_eq!(versions::version_text(&e.state, list[0].id).unwrap(), "v1");
+
+    // move into another folder
+    let dest = e.docs.join("Arhiiv");
+    std::fs::create_dir(&dest).unwrap();
+    let moved = move_paths_at(&e.state, vec![renamed.clone()], s(&dest), false).unwrap();
+    assert_eq!(versions::list(&e.state, Path::new(&moved[0])).unwrap().len(), 1);
+    // copying does not take the history along
+    let copied = move_paths_at(&e.state, vec![moved[0].clone()], s(&e.docs), true).unwrap();
+    assert!(versions::list(&e.state, Path::new(&copied[0])).unwrap().is_empty());
+
+    // renaming the folder moves the history of the files inside it
+    let folder = rename_path_at(&e.state, s(&dest), "Arhiiv 2026".into()).unwrap();
+    let inside = Path::new(&folder).join("Leping 2026.txt");
+    let list = versions::list(&e.state, &inside).unwrap();
+    assert_eq!(list.len(), 1);
+    // restore writes to the new place
+    versions::restore(&e.state, list[0].id).unwrap();
+    assert_eq!(std::fs::read_to_string(&inside).unwrap(), "v1");
+    assert!(!Path::new(&moved[0]).exists());
+
+    // Orphans: only history whose file is gone (folder still there) and that is old enough.
+    let gone = e.write("kustuta.txt", "a");
+    write_text_at(&e.state, &gone, "b").unwrap();
+    std::fs::remove_file(&gone).unwrap();
+    assert_eq!(versions::prune_orphans(&e.state, versions::ORPHAN_DAYS).unwrap(), 0, "too recent");
+    assert_eq!(versions::prune_orphans(&e.state, -1).unwrap(), 1, "the deleted file's version");
+    assert_eq!(versions::list(&e.state, &inside).unwrap().len(), 2, "existing files keep their history");
+    // a file in a folder that is not there (unplugged drive) is never pruned
+    {
+        let db = e.state.db.lock();
+        db.execute("INSERT INTO versions(path,snapshot,size,created_at,reason) VALUES(?1,'x/y',1,'2000-01-01T00:00:00Z','save')",
+            [s(&e.docs.join("Puudub/a.txt"))]).unwrap();
+    }
+    assert_eq!(versions::prune_orphans(&e.state, -1).unwrap(), 0);
+}
+
+#[test]
 fn fs_ops_rename_move_collisions_trash() {
-    use officebuddy_lib::fs_ops::{create_dir, create_file, duplicate_path, move_paths, rename_path, trash_paths};
+    use officebuddy_lib::fs_ops::{create_dir, create_file, duplicate_path, move_paths_at, rename_path_at, trash_paths};
     let e = Env::new(|_| {});
     let s = |p: &Path| p.to_string_lossy().into_owned();
     let a = create_file(s(&e.docs.join("a.txt"))).unwrap();
@@ -186,12 +243,12 @@ fn fs_ops_rename_move_collisions_trash() {
 
     // rename + collision
     e.write("b.txt", "B");
-    assert!(rename_path(a.clone(), "b.txt".into()).unwrap_err().to_string().contains("already exists"));
-    assert!(rename_path(a.clone(), "bad/name".into()).is_err());
-    let renamed = rename_path(a.clone(), "Arve märts.txt".into()).unwrap();
+    assert!(rename_path_at(&e.state, a.clone(), "b.txt".into()).unwrap_err().to_string().contains("already exists"));
+    assert!(rename_path_at(&e.state, a.clone(), "bad/name".into()).is_err());
+    let renamed = rename_path_at(&e.state, a.clone(), "Arve märts.txt".into()).unwrap();
     assert_eq!(renamed, s(&e.docs.join("Arve märts.txt")));
     // Case-only rename works on case-insensitive volumes too.
-    let cased = rename_path(renamed.clone(), "arve Märts.txt".into()).unwrap();
+    let cased = rename_path_at(&e.state, renamed.clone(), "arve Märts.txt".into()).unwrap();
     let listed: Vec<String> = std::fs::read_dir(&e.docs).unwrap().map(|d| d.unwrap().file_name().to_string_lossy().into_owned()).collect();
     assert!(listed.contains(&"arve Märts.txt".to_string()), "{listed:?}");
     assert_eq!(std::fs::read_to_string(&cased).unwrap(), "A");
@@ -203,17 +260,17 @@ fn fs_ops_rename_move_collisions_trash() {
 
     // move into folder with a name collision → numbered name, original removed
     e.write("Kaust/b.txt", "old B");
-    let moved = move_paths(vec![s(&e.docs.join("b.txt"))], dir.clone(), false).unwrap();
+    let moved = move_paths_at(&e.state, vec![s(&e.docs.join("b.txt"))], dir.clone(), false).unwrap();
     assert_eq!(moved, vec![s(&e.docs.join("Kaust/b copy.txt"))]);
     assert!(!e.docs.join("b.txt").exists());
     assert_eq!(std::fs::read_to_string(e.docs.join("Kaust/b.txt")).unwrap(), "old B");
     // copy keeps the source
-    let copied = move_paths(vec![d1.clone()], dir.clone(), true).unwrap();
+    let copied = move_paths_at(&e.state, vec![d1.clone()], dir.clone(), true).unwrap();
     assert!(Path::new(&d1).exists() && Path::new(&copied[0]).exists());
     // a folder can't go inside itself
-    assert!(move_paths(vec![dir.clone()], dir.clone(), false).is_err());
+    assert!(move_paths_at(&e.state, vec![dir.clone()], dir.clone(), false).is_err());
     // moving to the same folder is a no-op
-    assert_eq!(move_paths(vec![d2.clone()], s(&e.docs), false).unwrap(), vec![d2.clone()]);
+    assert_eq!(move_paths_at(&e.state, vec![d2.clone()], s(&e.docs), false).unwrap(), vec![d2.clone()]);
 
     // Trash touches the real OS trash: opt in with OFFICEBUDDY_TEST_TRASH=1 (may be unavailable in CI).
     if std::env::var_os("OFFICEBUDDY_TEST_TRASH").is_none() {
@@ -454,6 +511,47 @@ fn chat_bad_tool_args_and_unknown_tools_are_reported_to_the_model() {
     assert!(!ev.iter().any(|e| e["type"] == "proposal"));
     // Title was set by the user, so it is not replaced.
     assert!(!ev.iter().any(|e| e["type"] == "titleChanged"));
+}
+
+/// A small model writes its tool call as text (Gemma): it is run like a structured call and
+/// the JSON is taken back out of the answer. Ordinary text with JSON in it stays text.
+#[test]
+fn chat_tool_call_written_as_text_is_run() {
+    let fake = FakeLlm::start();
+    let e = Env::new(|_| {});
+    e.state.llm.set_server_url(ModelRole::Chat, Some(&fake.url));
+    let md = e.write("a.md", "Tere maailm");
+    let path = md.to_string_lossy().into_owned();
+    e.index_docs();
+    e.wait_indexed(1);
+    let call = format!("```json\n{}\n```", json!({"name": "read_file", "arguments": {"path": path}}));
+    fake.push(sse_text(&[&call[..10], &call[10..]]));
+    fake.push(sse_text(&["Failis on: Tere maailm."]));
+    let conv = store::create_conversation(&e.state.db.lock(), "Test").unwrap();
+    let events = send(&e, &conv.id, "Mis failis on?", vec![], vec![]);
+    let ev = events.lock().unwrap().clone();
+    let reset = ev.iter().find(|e| e["type"] == "contentReset").expect("contentReset");
+    assert_eq!(reset["text"], "");
+    let end = ev.iter().find(|e| e["type"] == "toolEnd").expect("tool ran");
+    assert_eq!(end["call"]["name"], "read_file");
+    assert!(end["call"]["result"].as_str().unwrap().contains("Tere maailm"));
+    let msgs = store::get_messages(&e.state.db.lock(), &conv.id).unwrap();
+    let answer = &msgs.iter().rev().find(|m| m.role == "assistant").unwrap().content;
+    assert_eq!(answer, "Failis on: Tere maailm.");
+    let req = &fake.chat_requests()[1]["messages"];
+    let asst = req.as_array().unwrap().iter().find(|m| m["role"] == "assistant").unwrap();
+    assert_eq!((asst["content"].as_str(), asst["tool_calls"][0]["function"]["name"].as_str()), (Some(""), Some("read_file")));
+
+    // JSON with other text, or an unknown tool, is an ordinary answer
+    let text = format!("Näide: {}", json!({"name": "read_file", "arguments": {"path": path}}));
+    fake.push(sse_text(&[&text]));
+    let events = send(&e, &conv.id, "Näita näidet", vec![], vec![]);
+    assert!(!types(&events).iter().any(|t| t == "toolStart" || t == "contentReset"));
+    fake.push(sse_text(&[r#"{"name":"delete_everything","arguments":{}}"#]));
+    let events = send(&e, &conv.id, "Veel", vec![], vec![]);
+    assert!(!types(&events).iter().any(|t| t == "toolStart" || t == "contentReset"));
+    let msgs = store::get_messages(&e.state.db.lock(), &conv.id).unwrap();
+    assert_eq!(msgs.last().unwrap().content, r#"{"name":"delete_everything","arguments":{}}"#);
 }
 
 #[test]

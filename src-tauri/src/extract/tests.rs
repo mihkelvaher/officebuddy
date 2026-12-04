@@ -231,3 +231,71 @@ fn public_extractor_rejects_files_over_each_size_limit() {
         );
     }
 }
+
+fn deflated(parts: &[(&str, String)]) -> Cursor<Vec<u8>> {
+    let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
+    let opts = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+    for (path, body) in parts {
+        zip.start_file(*path, opts).unwrap();
+        zip.write_all(body.as_bytes()).unwrap();
+    }
+    let mut bytes = zip.finish().unwrap();
+    bytes.set_position(0);
+    bytes
+}
+
+/// Zip bomb: highly compressible parts. Reading stops at the decompressed-byte budget and the
+/// text read so far is kept (no error, no unbounded memory).
+#[test]
+fn zip_bomb_stops_at_the_byte_budget_and_keeps_text() {
+    const MB: usize = 1 << 20;
+    let para = "<w:p><w:r><w:t>Tere maailm</w:t></w:r></w:p>";
+    let doc = format!("<w:document><w:body>{}</w:body></w:document>", para.repeat(4 * MB / para.len()));
+    let footer = "<w:ftr><w:p><w:r><w:t>FOOTER</w:t></w:r></w:p></w:ftr>".to_string();
+    let bytes = deflated(&[("word/document.xml", doc), ("word/footer1.xml", footer)]);
+    assert!(bytes.get_ref().len() < 100_000, "compressed {}", bytes.get_ref().len());
+    let limits = office_xml::Limits { bytes: MB as u64, text: 50 * MB };
+    let ex = office_xml::extract_with(bytes, "docx", limits).unwrap();
+    let text: String = ex.segments.iter().map(|s| s.text.as_str()).collect();
+    assert!(text.starts_with("Tere maailm") && text.len() < MB, "{}", text.len());
+    assert!(!text.contains("FOOTER"), "later parts are skipped");
+
+    // one huge text node: the event buffer is bounded by the budget too
+    let doc = format!("<w:document><w:body><w:p><w:r><w:t>{}</w:t></w:r></w:p></w:body></w:document>", "a".repeat(8 * MB));
+    let ex = office_xml::extract_with(deflated(&[("word/document.xml", doc)]), "docx", limits).unwrap();
+    assert!(ex.segments.iter().map(|s| s.text.len()).sum::<usize>() <= MB);
+
+    // pptx: the budget runs out on slide 2; slide 1 is whole, slide 3 is not read
+    let slide = |w: &str, n: usize| format!("<p:sld><a:p><a:r><a:t>{}</a:t></a:r></a:p></p:sld>", format!("{w} ").repeat(n));
+    let p = deflated(&[
+        ("ppt/slides/slide1.xml", slide("üks", 10)),
+        ("ppt/slides/slide2.xml", slide("kaks", 2 * MB / 5)),
+        ("ppt/slides/slide3.xml", slide("kolm", 10)),
+    ]);
+    let slides = office_xml::extract_with(p, "pptx", limits).unwrap().segments;
+    assert_eq!(slides.len(), 2);
+    assert_eq!(slides[0].text, "üks ".repeat(10).trim());
+    assert!(slides[1].text.starts_with("kaks"));
+}
+
+#[test]
+fn extracted_text_is_capped() {
+    let para = "<text:p>Lause number üks.</text:p>";
+    let body = format!("<office:document-content><office:body><office:text>{}</office:text></office:body></office:document-content>", para.repeat(20_000));
+    let limits = office_xml::Limits { bytes: 1 << 30, text: 10_000 };
+    let ex = office_xml::extract_with(deflated(&[("content.xml", body.clone())]), "odt", limits).unwrap();
+    let total: usize = ex.segments.iter().map(|s| s.text.len()).sum();
+    // segments are 1800-char chunks overlapping by 200
+    assert!(total > 9_000 && total <= 12_000, "{total}");
+    // odp: pages up to the cap are kept
+    let page = "<draw:page><text:p>Slaid</text:p></draw:page>";
+    let odp = format!("<office:document-content><office:body><office:presentation>{}</office:presentation></office:body></office:document-content>", page.repeat(5000));
+    let slides = office_xml::extract_with(deflated(&[("content.xml", odp)]), "odp", office_xml::Limits { bytes: 1 << 30, text: 100 }).unwrap().segments;
+    assert!(!slides.is_empty() && slides.len() <= 20, "{}", slides.len());
+    // defaults
+    assert_eq!(office_xml::Limits::DEFAULT.bytes, 200 << 20);
+    assert_eq!(office_xml::Limits::DEFAULT.text, 20 << 20);
+    // under the caps nothing changes
+    let full: usize = office_xml::extract(deflated(&[("content.xml", body)]), "odt").unwrap().segments.iter().map(|s| s.text.len()).sum();
+    assert!(full > "Lause number üks.".len() * 20_000, "{full}");
+}

@@ -116,6 +116,57 @@ impl<V: Clone> LruCache<V> {
     }
 }
 
+/// A tool call that a small model wrote as plain text instead of a structured `tool_calls`
+/// entry (Gemma does this now and then). Only recognized when the whole content (trimmed) is
+/// exactly one call in one of these shapes:
+/// - `{"name":"search_files","arguments":{...}}` (`parameters` is accepted for `arguments`)
+/// - the same inside a ```json / ``` fence
+/// - the same inside `<tool_call>…</tool_call>`
+///
+/// Returns the name and the arguments object. Anything else (text around it, several calls,
+/// extra keys) returns None so ordinary answers are never swallowed. The caller still checks
+/// the name and the arguments against the offered tools.
+pub fn text_tool_call(content: &str) -> Option<(String, serde_json::Map<String, Value>)> {
+    let mut s = content.trim();
+    if let Some(inner) = s.strip_prefix("<tool_call>").and_then(|r| r.strip_suffix("</tool_call>")) {
+        s = inner.trim();
+    }
+    if let Some(rest) = s.strip_prefix("```") {
+        let rest = rest.strip_prefix("json").unwrap_or(rest);
+        let inner = rest.strip_suffix("```")?;
+        // the fence must hold the JSON only (no other ``` inside)
+        if inner.contains("```") {
+            return None;
+        }
+        s = inner.trim();
+    }
+    if !s.starts_with('{') || !s.ends_with('}') {
+        return None;
+    }
+    let Value::Object(obj) = serde_json::from_str::<Value>(s).ok()? else { return None };
+    if obj.keys().any(|k| !matches!(k.as_str(), "name" | "arguments" | "parameters")) {
+        return None;
+    }
+    let name = obj.get("name")?.as_str()?.trim().to_string();
+    if name.is_empty() {
+        return None;
+    }
+    let args = match (obj.get("arguments"), obj.get("parameters")) {
+        (Some(a), None) | (None, Some(a)) => a,
+        (None, None) => return Some((name, serde_json::Map::new())),
+        _ => return None,
+    };
+    match args {
+        Value::Object(m) => Some((name, m.clone())),
+        // arguments as a JSON-encoded string, like the structured form
+        Value::String(t) => match serde_json::from_str::<Value>(t).ok()? {
+            Value::Object(m) => Some((name, m)),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 #[derive(Default, Debug)]
 struct PartialCall {
     id: String,
@@ -359,6 +410,31 @@ mod tests {
         assert_eq!(r.tool_calls[0].arguments, r#"{"query":"arve"}"#);
         assert_eq!(r.tool_calls[1].name, "read_file");
         assert_eq!(r.tool_calls[1].arguments, r#"{"path":"a"}"#);
+    }
+
+    #[test]
+    fn plain_text_tool_calls() {
+        let (n, a) = text_tool_call(r#"{"name":"search_files","arguments":{"query":"arve"}}"#).unwrap();
+        assert_eq!((n.as_str(), a["query"].as_str()), ("search_files", Some("arve")));
+        let fenced = "  ```json\n{\"name\": \"read_file\", \"parameters\": {\"path\": \"/a.md\"}}\n```\n";
+        assert_eq!(text_tool_call(fenced).unwrap().1["path"], "/a.md");
+        let tagged = "<tool_call>\n{\"name\":\"list_folder\",\"arguments\":\"{\\\"path\\\":\\\"/d\\\"}\"}\n</tool_call>";
+        assert_eq!(text_tool_call(tagged).unwrap().1["path"], "/d");
+        assert_eq!(text_tool_call("```\n{\"name\":\"open_files\"}\n```").unwrap().0, "open_files");
+        // anything that is not exactly one call stays text
+        for not in [
+            "Here you go: {\"name\":\"search_files\",\"arguments\":{\"query\":\"x\"}}",
+            "{\"name\":\"search_files\",\"arguments\":{\"query\":\"x\"}} and more",
+            "{\"name\":\"Mari\",\"age\":30}",
+            "{\"name\":\"search_files\",\"arguments\":[1]}",
+            "{\"name\":\"search_files\",\"arguments\":{},\"parameters\":{}}",
+            "```json\n{\"a\":1}\n```\ntext\n```json\n{\"b\":2}\n```",
+            "{\"name\": 5}",
+            "{not json}",
+            "Tere!",
+        ] {
+            assert!(text_tool_call(not).is_none(), "{not}");
+        }
     }
 
     #[test]

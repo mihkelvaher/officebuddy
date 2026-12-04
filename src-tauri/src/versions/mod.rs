@@ -63,11 +63,118 @@ fn lookup(state: &AppState, id: i64) -> Result<(Version, PathBuf)> {
     Ok((version, state.paths.versions().join(stored)))
 }
 
+fn path_string(path: PathBuf) -> Result<String> {
+    path.into_os_string().into_string().map_err(|_| anyhow::anyhow!("Could not read the file name."))
+}
+
+/// History key of a file: its canonical path when it exists (one key for every spelling: case,
+/// `/var` → `/private/var`, `..`), else the absolute path. Older rows were keyed by the absolute
+/// path; [`adopt_spellings`] moves them over.
 fn path_key(path: &Path) -> Result<String> {
-    std::path::absolute(path)?
-        .into_os_string()
-        .into_string()
-        .map_err(|_| anyhow::anyhow!("Could not read the file name."))
+    match crate::indexer::scan::canonical(path) {
+        Ok(c) => path_string(c),
+        Err(_) => path_string(std::path::absolute(path)?),
+    }
+}
+
+/// Re-key history stored under another spelling of the same existing file (the absolute path
+/// used before keys were canonical, or a different case on a case-insensitive volume). A row is
+/// only adopted when its own path resolves to the same file now.
+fn adopt_spellings(db: &Connection, path: &Path, key: &str) -> Result<()> {
+    let mut candidates: Vec<String> = Vec::new();
+    if let Ok(abs) = std::path::absolute(path).map_err(anyhow::Error::from).and_then(path_string)
+        && abs != key
+    {
+        candidates.push(abs);
+    }
+    let lower = key.to_lowercase();
+    let mut stmt = db.prepare_cached("SELECT DISTINCT path FROM versions WHERE path != ?1 AND lower(path) = lower(?1)")?;
+    for p in stmt.query_map([key], |r| r.get::<_, String>(0))? {
+        let p = p?;
+        if p.to_lowercase() == lower && !candidates.contains(&p) {
+            candidates.push(p);
+        }
+    }
+    for c in candidates {
+        let same = crate::indexer::scan::canonical(Path::new(&c)).ok().and_then(|p| path_string(p).ok()).as_deref() == Some(key);
+        if same {
+            db.execute("UPDATE versions SET path=?1 WHERE path=?2", params![key, c])?;
+        }
+    }
+    Ok(())
+}
+
+/// The keys under which history of `path` (a file or folder that exists now) may be stored:
+/// its canonical path and the absolute spelling. Take these *before* renaming or moving it.
+pub fn history_keys(path: &Path) -> Vec<String> {
+    let mut keys = Vec::new();
+    for k in [path_key(path).ok(), std::path::absolute(path).ok().and_then(|p| path_string(p).ok())].into_iter().flatten() {
+        if !keys.contains(&k) {
+            keys.push(k);
+        }
+    }
+    keys
+}
+
+/// A file or folder was renamed or moved from the item whose [`history_keys`] are `old_keys` to
+/// `new_path`: its versions (for a folder, the versions of every file inside) follow it.
+pub fn move_history(state: &AppState, old_keys: &[String], new_path: &Path) -> Result<usize> {
+    let new_key = path_key(new_path)?;
+    let db = state.db.lock();
+    let mut moved = 0;
+    for old in old_keys.iter().filter(|k| **k != new_key) {
+        moved += db.execute("UPDATE versions SET path=?2 WHERE path=?1", params![old, new_key])?;
+        let sep = std::path::MAIN_SEPARATOR;
+        let prefix = format!("{}{sep}", old.trim_end_matches(sep));
+        let new_prefix = format!("{}{sep}", new_key.trim_end_matches(sep));
+        moved += db.execute(
+            "UPDATE versions SET path = ?2 || substr(path, length(?1) + 1) WHERE substr(path, 1, length(?1)) = ?1",
+            params![prefix, new_prefix],
+        )?;
+    }
+    Ok(moved)
+}
+
+/// Orphaned history older than this is removed at start (see [`prune_orphans`]).
+pub const ORPHAN_DAYS: i64 = 180;
+
+/// Remove the history of files that no longer exist, conservatively: only when the file's
+/// folder still exists (so an unplugged drive, a disconnected share or a renamed parent folder
+/// never loses history), the newest version is older than `days`, and the user did not keep a
+/// version by hand (manual versions are never pruned). Returns the number of versions removed.
+pub fn prune_orphans(state: &AppState, days: i64) -> Result<usize> {
+    let cutoff = (Utc::now() - chrono::Duration::days(days)).to_rfc3339_opts(SecondsFormat::Nanos, true);
+    let _guard = FILE_CHANGES.lock();
+    let paths: Vec<String> = {
+        let db = state.db.lock();
+        let mut stmt = db.prepare(
+            "SELECT path FROM versions GROUP BY path HAVING MAX(created_at) < ?1 AND SUM(reason='manual') = 0",
+        )?;
+        stmt.query_map([&cutoff], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?
+    };
+    let mut removed = 0;
+    for path in paths {
+        let p = Path::new(&path);
+        let orphan = !p.try_exists().unwrap_or(true) && p.parent().is_some_and(|d| d.is_dir());
+        if !orphan {
+            continue;
+        }
+        let snaps: Vec<String> = {
+            let db = state.db.lock();
+            let mut stmt = db.prepare("SELECT snapshot FROM versions WHERE path=?1")?;
+            let snaps = stmt.query_map([&path], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+            removed += db.execute("DELETE FROM versions WHERE path=?1", [&path])?;
+            snaps
+        };
+        for s in snaps {
+            if let Err(e) = fs::remove_file(state.paths.versions().join(s))
+                && e.kind() != io::ErrorKind::NotFound
+            {
+                log::warn!("Could not remove an orphaned file version: {e}");
+            }
+        }
+    }
+    Ok(removed)
 }
 
 fn file_hash(file: &mut File) -> Result<[u8; 32]> {
@@ -110,7 +217,11 @@ fn capture(
     let mut source = File::open(path).context("Could not open the file to save a version.")?;
     let meta = source.metadata()?;
     ensure!(meta.is_file(), "Please choose a file.");
-    let previous = latest(&state.db.lock(), &key)?;
+    let previous = {
+        let db = state.db.lock();
+        adopt_spellings(&db, path, &key)?;
+        latest(&db, &key)?
+    };
     let mut existing = None;
     if let Some((version, stored)) = previous
         && version.size == i64::try_from(meta.len())?
@@ -231,6 +342,7 @@ pub fn backup(state: &AppState, path: &Path, reason: &str) -> Result<Option<Path
 pub fn list(state: &AppState, path: &Path) -> Result<Vec<Version>> {
     let key = path_key(path)?;
     let db = state.db.lock();
+    adopt_spellings(&db, path, &key)?;
     let mut stmt = db.prepare("SELECT * FROM versions WHERE path=? ORDER BY id DESC")?;
     Ok(stmt.query_map([key], row)?.collect::<rusqlite::Result<Vec<_>>>()?)
 }

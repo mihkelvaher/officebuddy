@@ -54,7 +54,7 @@ runtime status reports it as ready.
 | `search` | hybrid search: FTS5 BM25 (raw + normalized) + vector cosine (text and pictures), DigUp z-score fusion, snippets |
 | `llm` | hardware detection, model catalog/recommendations, downloads, `llama-server` sidecar lifecycle (lazy start, idle unload), embeddings + chat API |
 | `chat` | conversations store, agent loop with small tool set, edit proposals, memory + glossary injection, semantic history search |
-| `versions` | snapshot on save / before AI edits, list, restore, prune |
+| `versions` | snapshot on save / before AI edits, list, restore, prune. Keyed by canonical path (older absolute-path keys and other spellings are adopted); history follows renames/moves done in the app (`fs_ops`); history of a deleted file is pruned at start after 180 days if its folder still exists and nothing was kept by hand |
 | `office` | office document models for the editors: xlsx cells, pptx slide text, csv, and `docx::read_docx_paragraphs` (plain body text for the Word editor's read-only fallback) |
 
 ## Documents: Word (.docx) editing

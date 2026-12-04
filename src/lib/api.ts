@@ -345,6 +345,7 @@ export type ChatEvent =
   | { type: "userMessage"; message: ChatMessage }
   | { type: "assistantStart"; messageId: string }
   | { type: "delta"; messageId: string; text: string }
+  | { type: "contentReset"; messageId: string; text: string }
   | { type: "reasoningDelta"; messageId: string; text: string }
   | { type: "toolStart"; messageId: string; call: ToolCallInfo }
   | { type: "toolEnd"; messageId: string; call: ToolCallInfo }
