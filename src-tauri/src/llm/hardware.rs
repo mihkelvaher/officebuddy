@@ -539,6 +539,8 @@ pub enum ChoiceReason {
     UserCpu,
     UserVulkan,
     UserCuda,
+    /// Auto: NVIDIA card with a driver new enough for a CUDA build.
+    NvidiaCuda,
     Vulkan,
     NoGpu,
 }
@@ -572,9 +574,12 @@ pub fn choose_variant(os: &str, gpus: &[GpuAdapter], pref: Backend, vulkan_ok: b
                     c(any_nv.and_then(cuda_variant_for).unwrap_or(WIN_CUDA12), ChoiceReason::UserCuda)
                 }
                 Backend::Auto => {
-                    // NVIDIA defaults to Vulkan (33 MB) rather than CUDA (~600 MB with cudart):
-                    // a bit slower, but a far smaller download for office users. CUDA stays
-                    // available as an explicit choice in Settings.
+                    // NVIDIA with a new enough driver → CUDA (fastest; ~600 MB with cudart, part
+                    // of first-time setup alongside the model downloads). Old/unknown driver or
+                    // an architecture the builds lack → Vulkan, which runs on any NVIDIA card.
+                    if let Some(v) = nvidia.and_then(cuda_variant_for) {
+                        return c(v, ChoiceReason::NvidiaCuda);
+                    }
                     if nvidia.is_some() {
                         return c(WIN_VULKAN, ChoiceReason::Vulkan);
                     }
@@ -743,11 +748,20 @@ mod tests {
         let vega = other("AMD Radeon(TM) Graphics", GpuVendor::Amd, Some(512));
         assert_eq!(auto(&[vega]).variant, WIN_CPU);
 
-        // NVIDIA (any driver) → Vulkan by default; CUDA only when chosen in Settings.
+        // NVIDIA with a CUDA-capable driver → CUDA; unknown/old driver → Vulkan.
         let rtx3060 = nv("NVIDIA GeForce RTX 3060", 12288, Some((12, 8)), Some((8, 6)));
-        assert_eq!(auto(&[uhd.clone(), rtx3060.clone()]), VariantChoice { variant: WIN_VULKAN, reason: ChoiceReason::Vulkan });
+        assert_eq!(auto(&[uhd.clone(), rtx3060.clone()]), VariantChoice { variant: WIN_CUDA12, reason: ChoiceReason::NvidiaCuda });
         let unknown = nv("NVIDIA GeForce GTX 1660", 6144, None, None);
         assert_eq!(auto(&[unknown]).variant, WIN_VULKAN);
+        let old_driver = nv("NVIDIA GeForce GTX 1660", 6144, Some((11, 4)), Some((7, 5)));
+        assert_eq!(auto(&[old_driver]), VariantChoice { variant: WIN_VULKAN, reason: ChoiceReason::Vulkan });
+        let rtx5070_old_driver = nv("NVIDIA GeForce RTX 5070", 12227, Some((12, 8)), Some((12, 0)));
+        assert_eq!(auto(&[rtx5070_old_driver]).variant, WIN_VULKAN);
+        let rtx5070_new = nv("NVIDIA GeForce RTX 5070", 12227, Some((13, 5)), Some((12, 0)));
+        assert_eq!(auto(&[rtx5070_new]).variant, WIN_CUDA13);
+        // A 2 GB NVIDIA card is below the memory floor: not CUDA.
+        let tiny = nv("NVIDIA GeForce MX150", 2048, Some((12, 8)), Some((6, 1)));
+        assert_ne!(auto(&[tiny]).reason, ChoiceReason::NvidiaCuda);
         // Which CUDA build fits when the user picks CUDA: 12.4 vs 13.5 by driver + architecture.
         assert_eq!(cuda_variant_for(&rtx3060), Some(WIN_CUDA12));
         let rtx3060_new = nv("NVIDIA GeForce RTX 3060", 12288, Some((13, 5)), Some((8, 6)));

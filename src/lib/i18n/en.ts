@@ -216,7 +216,7 @@ export const en: Record<string, string> = {
   "runtime.backend.cpu": "Processor only",
   "runtime.backend.vulkan": "Graphics card (Vulkan)",
   "runtime.backend.cuda": "NVIDIA graphics card (CUDA, faster, ~600 MB download)",
-  "runtime.backend.help": "Automatic uses the graphics card when it can (Vulkan, a small download). Change it only if the assistant has problems.",
+  "runtime.backend.help": "Automatic uses the graphics card when it can: CUDA on NVIDIA cards with a recent driver (~600 MB, downloaded during setup), otherwise Vulkan (a small download). Change it only if the assistant has problems.",
   "runtime.kind.cuda": "NVIDIA CUDA",
   "runtime.kind.vulkan": "Vulkan",
   "runtime.kind.metal": "Metal",

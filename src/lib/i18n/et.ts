@@ -216,7 +216,7 @@ export const et: Record<string, string> = {
   "runtime.backend.cpu": "Ainult protsessor",
   "runtime.backend.vulkan": "Graafikakaart (Vulkan)",
   "runtime.backend.cuda": "NVIDIA graafikakaart (CUDA, kiirem, ~600 MB allalaadimist)",
-  "runtime.backend.help": "Automaatne valik kasutab võimalusel graafikakaarti (Vulkan, väike allalaadimine). Muuda seda ainult siis, kui assistendiga on probleeme.",
+  "runtime.backend.help": "Automaatne valik kasutab võimalusel graafikakaarti: värske draiveriga NVIDIA kaardil CUDA (~600 MB, laaditakse seadistamisel), muidu Vulkan (väike allalaadimine). Muuda seda ainult siis, kui assistendiga on probleeme.",
   "runtime.kind.cuda": "NVIDIA CUDA",
   "runtime.kind.vulkan": "Vulkan",
   "runtime.kind.metal": "Metal",
