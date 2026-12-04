@@ -9,22 +9,22 @@ Status: 🟡 = needs your call, 🟢 = decided (reversible), ⚪ = later.
    Took: sidecar. Two child processes (chat + embeddings), started on first use, stopped after 10 min idle (frees all RAM), killed with the app. Gemma 4 chat templates + native tool calling come "for free" via `--jinja`; no C++ toolchain in our build, so Mac+Windows CI stays simple.
    Cost: ~15–25 MB extra binary, slower first answer (model load 2–5 s). In-process (`llama-cpp-2`) is the fallback if you want one binary; DigUp does in-process for embeddings.
 2. 🟡 **Where the llama.cpp binary comes from.** Took: downloaded on first run from the official ggml-org GitHub release, pinned tag (`b11461`, first with EmbeddingGemma 2), into `officebuddy_data/runtime/`. Alternative: bundle it in the installer (bigger download, works fully offline, needs code-signing/notarization of the extra binary on macOS).
-3. 🟡 **Windows GPU.** Took: CPU build by default (Vulkan is flaky on office laptops with Intel iGPUs). Option: auto-detect + speed test like DigUp and switch to Vulkan/CUDA.
+3. 🟢 **Windows GPU (decided 2026-12-04: autodetect like Unsloth).** `choose_variant()` picks a build. NVIDIA cards with ≥3.5 GB get CUDA 13.4 or 12.4, depending on driver and architecture. AMD or Intel cards with ≥3.5 GB, Intel Arc and recent Radeon APUs get Vulkan. Everything else runs on the CPU. The user can override this in Settings. If the GPU server fails to start, the app falls back to the CPU once and remembers that. Not run on real Windows yet. 🟡 Open: **the CUDA download is ~580–660 MB** (Vulkan: 33 MB, slower). Should NVIDIA use CUDA automatically or default to Vulkan? Should existing CPU installs upgrade automatically, or only via the Settings button?
 4. 🟢 **Recommended models (nothing downloaded):**
    | Role | Default | Size | Alternative |
    |---|---|---|---|
    | Search (embeddings) | `ggml-org/embeddinggemma-2-GGUF` → `embeddinggemma-2-Q8_0.gguf` | 310 MB | `unsloth/embeddinggemma-2-GGUF` → `UD-Q4_K_XL` 176 MB (lite) |
    | Chat | `unsloth/gemma-4-E2B-it-qat-GGUF` → `gemma-4-E2B-it-qat-UD-Q4_K_XL.gguf` | 2.6 GB | `unsloth/gemma-4-E4B-it-GGUF` → `Q4_K_M` 5.0 GB (16 GB RAM+) |
    Never F16 for EmbeddingGemma (activations overflow). Text tower only — no `mmproj` (images/audio search) in v1.
-5. 🟡 **Image/audio search (multimodal EmbeddingGemma 2).** Took: text only (saves 555 MB + compute). Could add photos/scans later — would also give "OCR-free" search over scanned PDFs.
+5. 🟢 **Image search (decided 2026-12-04: multimodal).** EmbeddingGemma 2 is multimodal. Image search adds `mmproj-embeddinggemma-2-Q8_0.gguf` (555 MB, also holds the audio encoder) and needs llama.cpp ≥ b11619. Being implemented; see `docs/research/multimodal-embeddings.md`.
 6. 🟡 **Embedding vector size.** Took: full 768-d stored as f16 (DigUp-proven; ~1.5 KB/chunk, 30 MB per 20k chunks). Option: Matryoshka 256-d (3× smaller) after an Estonian eval.
 7. ⚪ **Estonian retrieval quality of EmbeddingGemma 2** is unverified (Estonian isn't explicitly listed). Proposal: small eval set (30 Estonian queries over your real docs) before locking in. Do you have sample documents I can use?
 
 ## Search & language modules
 
 8. 🟢 **Ranking** = DigUp's z-score fusion (meaning z-score + keyword coverage^1.5, ID-lookup mode), not RRF — DigUp measured it better.
-9. 🟡 **Estonian module.** Built both: Snowball stemmer (built-in, "basic") and a **Vabamorf plugin** (`modules/vabamorf/`, "full": lemmas + compound parts, e.g. *läks → minema*, *raamatupidamisaruanne → raamat, pidamine, aruanne*). The plugin is a separate .dylib/.dll loaded at runtime from `officebuddy_data/modules/et/` (~3 MB, ~35 µs/token), so the LGPL code never links into the app; app falls back to Snowball if missing. Built & tested on macOS; **Windows build script untested**. Open questions:
-   - Ship the plugin inside the app download by default, or as an optional "Estonian Pro" download?
+9. 🟢 **Estonian module (decided 2026-12-04: not bundled, user adds it).** The Snowball stemmer is built in. The Vabamorf plugin is a separate free download, installed from **Settings › Languages › Install from .zip…** (copied into the data folder, checked by loading it, older copies retired; takes effect after a restart). Loading it dynamically and offering it separately keeps the LGPL obligations to that one file. We still have to publish its source and build. Built and tested on macOS; **the Windows build script is untested**. Remaining questions:
+   - Where do users download it from? Proposal: a GitHub release asset per platform with a link in the user guide. Needs a remote.
    - LGPL: upstream LICENSE has no version number → needs legal confirmation; we must ship/offer the plugin source.
    - Compound parts are indexed (so *aruanne* finds *raamatupidamisaruanne*) but not expanded at query time. Lexicalized compounds also split (*aruanne → aru + anne*), adding some noise. Keep?
    - macOS notarization: plugin must be signed with the same Team ID (or the app needs the disable-library-validation entitlement).
@@ -32,7 +32,10 @@ Status: 🟡 = needs your call, 🟢 = decided (reversible), ⚪ = later.
 
 ## Documents & editing
 
-11. 🟡 **Word (.docx) editing fidelity.** Now two save paths: **text-only changes** (typing, accepted AI edits, no added/removed paragraphs, no formatting changes) are patched **in place** into `document.xml` — all formatting, headers/footers, images, styles kept. **Structural/formatting edits** fall back to rebuild via mammoth → TipTap → `docx` library, which loses complex layout; the user gets a warning listing what would be lost, with "Save as copy" as the default, and a version snapshot is always taken. Open question: is that enough, or do we need full-fidelity editing (OnlyOffice/Collabora = heavy; SuperDoc = AGPL)?
+11. 🟡 **Word (.docx) editing fidelity.** Text-only changes are patched in place, so formatting is kept. Structural or formatting edits rebuild the file through mammoth→TipTap, which loses complex layout (the user is warned and offered "Save as copy"). Research (`docs/research/office-editor.md`) for "small installer, full editor on first run":
+    - **(a) Now, cheap:** replace mammoth→TipTap with **eigenpal/docx-js-editor**. It is Apache-2.0, edits the docx XML directly, supports tracked changes, adds little to the installer, and covers Word only.
+    - **(b) Optional download:** a **full Office editor pack**, the OnlyOffice editors and x2t in WebAssembly (estimated 60–100 MB), modelled on ranuts/document. Covers docx/xlsx/pptx at OnlyOffice fidelity. It needs a spike proving cross-origin isolation in WKWebView/WebView2. **It is AGPL-3.0 and the OnlyOffice logo must stay**, unless we buy an OEM licence.
+    - Decide: do (a) now? Is AGPL for (b) acceptable as a separate add-on, or buy OEM?
 12. 🟢 **Excel**: grid editor; saves cell changes into the original file via `umya-spreadsheet` (keeps formatting). No charts/pivots editing.
 13. 🟢 **PDF**: view only (pdf.js). **PowerPoint**: slide text editable in place (formatting kept, no layout editing). Legacy `.doc/.xls/.ppt`: `.xls` readable; `.doc/.ppt` not supported.
 14. 🟡 **Versioning.** Took: automatic snapshot on every save and before applying AI edits, kept in `officebuddy_data/versions/`, max 30 per file (manual ones kept). Alternative: git-backed history (heavier, not user-friendly).
@@ -43,10 +46,22 @@ Status: 🟡 = needs your call, 🟢 = decided (reversible), ⚪ = later.
 16. 🟡 **Bulk edit ideas beyond find/replace** (full brainstorm: `docs/BRAINSTORM_TOOLS.md`). **Built idea (a) as tool `transform_each`** (paragraph/line/spreadsheet-column units, ≤60 per run, one proposal). Others not built: (a) "apply instruction to each paragraph/row" — app loops the model over each unit and shows all proposals together (e.g. "translate column C", "make every heading Title Case"); (b) regex with capture groups in replace; (c) templated fill ("fill this letter for each row in sheet X") producing new files *as drafts* only. (a) fits a small model best. Want it?
 17. 🟡 **Memory**: assistant can only *suggest* memories/glossary terms; user confirms. Memory is injected every turn (capped ~600 chars), glossary only when a term appears. OK, or should the assistant save automatically?
 18. 🟡 **Can the assistant read files that are not open?** Took: yes, read-only, but only inside indexed folders (so it can answer "what does the contract say about…"). Editing only open files.
-19. ⚪ **Outlook email search** (later): options are (a) read `.pst/.ost` (Windows, libpff), (b) Microsoft Graph API (needs Azure app registration + sign-in), (c) Outlook COM automation on Windows (only classic Outlook). Which Outlook do your users have (classic desktop, new Outlook, web/M365)?
+19. 🟡 **Outlook email search** (research in `docs/research/outlook.md`). With M365, mail is only local for classic Windows Outlook: an OST that holds 12 months, is locked while Outlook runs, and is fiddly to parse. New Outlook (the default from March 2027), Mac Outlook and the web have nothing usable locally. Proposal:
+    - **v1:** import a **.pst export** through a guided Estonian wizard. The user does *File › Open & Export › Import/Export › Export to .pst* and drops the file in. Fully local, IT does nothing, but it is a snapshot.
+    - **v2:** **"Connect Microsoft 365" through Graph** with delta sync into the local index. Works on Mac and new Outlook and covers the full history. **Needs one admin consent per organisation**, because `Mail.Read` is excluded from default user consent. We need an Entra app registration and ideally Verified Publisher status.
+    - Skip live OST reading.
+    - Decide: is that order right? Will your customers' IT grant consent?
 
 ## Packaging
 
-20. 🟡 **Portable layout.** `officebuddy_data/` next to the app (on macOS next to `OfficeBuddy.app`). On macOS an app in `/Applications` usually can't write next to itself → we'd need to fall back to `~/Library/Application Support/OfficeBuddy` or ship as a folder (app + data) to run from anywhere (e.g. USB / Documents). Which matters more: true portability or standard install?
+20. 🟢 **Data location (decided 2026-12-04: standard install on Mac).** macOS uses `~/Library/Application Support/OfficeBuddy`. Windows uses `officebuddy_data` next to the .exe (the per-user installer location is writable), falling back to `%LOCALAPPDATA%\OfficeBuddy`. An existing `officebuddy_data/` folder or a `portable` marker next to the app forces portable mode on any OS.
 21. ⚪ Code signing / notarization (Apple Developer ID, Windows signing cert) — needed before giving it to non-technical users (otherwise scary warnings).
 22. 🟢 Release build: **16 MB app**, ~96 MB RAM at idle (plus the system web view), portable `officebuddy_data/` created next to the `.app`. CI workflow for macOS + Windows added (`.github/workflows/build.yml`) — needs a GitHub remote to run; Windows is otherwise unverified.
+
+## Indexing freshness (added 2026-12-04)
+
+23. 🟡 **Results from unreachable drives.** The index is kept while a drive is unplugged or the VPN is off, but search hides results whose file can't be reached. Should they show greyed out as "not reachable" instead? The existence check can also stall on a dead network path.
+24. 🟡 **Folders unreachable for a long time.** Keep them forever and show "Not reachable" (current behaviour), or offer to remove them after N days?
+25. ⚪ **Content-hash reuse.** It would catch copies and moves between folders without re-embedding, at the cost of reading each file once more. Not done; moves matched by name, size and date are already reused.
+26. ⚪ **Index the file the user opens first.** Needs a hook from the editor. Check intervals (45 min local, 10 min network, 2 min unreachable or locked) are constants, not settings.
+27. ⚪ **Windows battery detection** still always reports mains power, so on Windows the background check doesn't pause on battery. Network drives are detected by path only.
