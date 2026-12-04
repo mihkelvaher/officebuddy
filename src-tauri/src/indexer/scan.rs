@@ -84,10 +84,11 @@ pub fn excluded_under(root: &Path, path: &Path) -> bool {
     for (i, c) in comps.iter().enumerate() {
         cur.push(c);
         let name = c.as_os_str().to_string_lossy();
-        if i + 1 < comps.len() && skip_dir(&cur, &name) {
+        // The path itself may be a skipped folder (a watcher event for `node_modules`).
+        if skip_dir(&cur, &name) {
             return true;
         }
-        if i + 1 == comps.len() && (name.starts_with('.') || is_secret_file(&name)) {
+        if i + 1 == comps.len() && is_secret_file(&name) {
             return true;
         }
     }
@@ -177,7 +178,9 @@ pub fn walk(scope: &Path, data_dir: &Path, stop: &dyn Fn() -> bool) -> Vec<Found
 /// followed (no loops, no double indexing); only file metadata is read (stat-only).
 pub fn walk_full(scope: &Path, data_dir: &Path, stop: &dyn Fn() -> bool) -> Walked {
     let mut out = Walked::default();
-    let it = walkdir::WalkDir::new(scope).follow_links(false).into_iter().filter_entry(|e| {
+    // `follow_root_links(false)`: a scope that is itself a link (a watcher event for a new
+    // symlink inside a root) must not be walked into a folder outside the root.
+    let it = walkdir::WalkDir::new(scope).follow_links(false).follow_root_links(false).into_iter().filter_entry(|e| {
         if e.path().starts_with(data_dir) {
             return false;
         }
@@ -350,11 +353,31 @@ pub fn sync_scopes(
     if !root.is_dir() {
         return Ok(SyncStats { offline: true, ..Default::default() });
     }
+    // Once a stop was requested the walk is incomplete, even if the flag flips back before the
+    // check below (a partial walk would delete everything it didn't reach).
+    let stopped = std::cell::Cell::new(false);
+    let stop = || {
+        if !stopped.get() && stop() {
+            stopped.set(true);
+        }
+        stopped.get()
+    };
     let mut walked = Walked::default();
+    let mut listings: HashMap<PathBuf, std::collections::HashSet<std::ffi::OsString>> = HashMap::new();
+    // Rows are looked up under the scopes as reported and as spelled on disk.
+    let mut db_scopes: Vec<PathBuf> = Vec::with_capacity(scopes.len());
     for scope in scopes {
+        db_scopes.push(scope.clone());
         // A vanished or excluded scope counts as empty: its rows are removed.
         if scope.exists() && !excluded_under(root, scope) {
-            let w = walk_full(scope, data_dir, stop);
+            let actual = on_disk_spelling(root, scope, &mut listings);
+            if actual != *scope {
+                if excluded_under(root, &actual) {
+                    continue;
+                }
+                db_scopes.push(actual.clone());
+            }
+            let w = walk_full(&actual, data_dir, &stop);
             walked.found.extend(w.found);
             walked.unreadable.extend(w.unreadable);
         }
@@ -366,14 +389,53 @@ pub fn sync_scopes(
     if !root.is_dir() {
         return Ok(SyncStats { offline: true, ..Default::default() });
     }
-    let scopes_s: Vec<String> = scopes.iter().map(|s| s.to_string_lossy().into_owned()).collect();
+    let scopes_s: Vec<String> = db_scopes.iter().map(|s| s.to_string_lossy().into_owned()).collect();
     // Retried as a whole while the database is busy (the walk above is not repeated).
     crate::indexer::process::retry_busy(|| apply_scopes(conn, lang, root_id, root, &scopes_s, &walked))
+}
+
+/// On a case-insensitive file system (Windows, macOS) a path reported with an old spelling
+/// ("Report.docx" after renaming it to "report.docx") still exists; walking it would index the
+/// file a second time under the old spelling. Returns the scope with its last component as
+/// stored on disk (unchanged when it matches exactly or can't be determined).
+fn on_disk_spelling(root: &Path, scope: &Path, listings: &mut HashMap<PathBuf, std::collections::HashSet<std::ffi::OsString>>) -> PathBuf {
+    let (Some(parent), Some(name)) = (scope.parent(), scope.file_name()) else { return scope.to_path_buf() };
+    if scope == root || !scope.starts_with(root) {
+        return scope.to_path_buf();
+    }
+    let names = listings.entry(parent.to_path_buf()).or_insert_with(|| {
+        std::fs::read_dir(parent).map(|rd| rd.filter_map(|e| e.ok().map(|e| e.file_name())).collect()).unwrap_or_default()
+    });
+    if names.is_empty() || names.contains(name) {
+        return scope.to_path_buf();
+    }
+    let lower = name.to_string_lossy().to_lowercase();
+    let mut same = names.iter().filter(|n| n.to_string_lossy().to_lowercase() == lower);
+    match (same.next(), same.next()) {
+        (Some(actual), None) => parent.join(actual),
+        _ => scope.to_path_buf(),
+    }
 }
 
 fn under(path: &str, dir: &str) -> bool {
     path == dir
         || path.strip_prefix(dir.trim_end_matches(['/', '\\'])).is_some_and(|r| r.starts_with(['/', '\\']))
+}
+
+/// Rows at or below a scope: `?2` = the scope, `[?3, ?4)` = everything starting with
+/// "scope + separator" as a range on the unique `path` index (no scan of the root's files per
+/// scope; a watcher batch can hold thousands of scopes). `+root_id` keeps SQLite from
+/// choosing the `files_root` index instead.
+pub(crate) const EXISTING_UNDER_SCOPE: &str = "SELECT id, path, size, mtime, status FROM files
+     WHERE (path = ?2 OR (path >= ?3 AND path < ?4)) AND +root_id = ?1";
+
+/// Smallest string greater than every string starting with `prefix` (which ends in an ASCII
+/// separator; text compares bytewise).
+fn prefix_end(prefix: &str) -> String {
+    let mut s = prefix.to_string();
+    let last = s.pop().expect("prefix ends with a separator");
+    s.push((last as u8 + 1) as char);
+    s
 }
 
 struct Existing {
@@ -388,13 +450,10 @@ pub(crate) fn apply_scopes(conn: &Connection, lang: &LangRegistry, root_id: i64,
     let tx = crate::indexer::process::write_tx(conn)?;
     let mut existing: HashMap<String, Existing> = HashMap::new();
     {
-        let mut st = tx.prepare(
-            "SELECT id, path, size, mtime, status FROM files
-             WHERE root_id = ?1 AND (path = ?2 OR substr(path, 1, ?3) = ?4)",
-        )?;
+        let mut st = tx.prepare(EXISTING_UNDER_SCOPE)?;
         for scope_s in scopes {
             let prefix = format!("{}{}", scope_s.trim_end_matches(['/', '\\']), std::path::MAIN_SEPARATOR);
-            let mut rows = st.query(params![root_id, scope_s, prefix.chars().count() as i64, prefix])?;
+            let mut rows = st.query(params![root_id, scope_s, prefix, prefix_end(&prefix)])?;
             while let Some(r) = rows.next()? {
                 existing.insert(r.get(1)?, Existing { id: r.get(0)?, size: r.get(2)?, mtime: r.get(3)?, status: r.get(4)? });
             }

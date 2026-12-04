@@ -78,30 +78,117 @@ mod tests {
         assert_eq!(v, 4);
         super::migrate(&c).unwrap(); // idempotent
     }
+    #[test]
+    fn migration_survives_an_earlier_interrupted_run() {
+        // Before migrations ran in one transaction, a crash (or a failing later step) could
+        // leave the v3 columns added while user_version still said 2; every start then
+        // failed with "duplicate column name".
+        let c = rusqlite::Connection::open_in_memory().unwrap();
+        c.execute_batch(super::SCHEMA_V1).unwrap();
+        c.execute_batch(super::SCHEMA_V2).unwrap();
+        c.execute_batch("PRAGMA user_version=2; ALTER TABLE roots ADD COLUMN offline INTEGER NOT NULL DEFAULT 0;").unwrap();
+        super::migrate(&c).unwrap();
+        let v: i64 = c.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+        assert_eq!(v, super::SCHEMA_VERSION);
+        c.prepare("SELECT offline, last_sync FROM roots").unwrap();
+        c.prepare("SELECT modality FROM chunks").unwrap();
+        // A database from a newer version keeps its version number.
+        c.execute_batch("PRAGMA user_version=99").unwrap();
+        super::migrate(&c).unwrap();
+        let v: i64 = c.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+        assert_eq!(v, 99);
+    }
+
+    #[test]
+    fn failed_migration_step_rolls_back() {
+        let c = rusqlite::Connection::open_in_memory().unwrap();
+        c.execute_batch(super::SCHEMA_V1).unwrap();
+        c.execute_batch(super::SCHEMA_V2).unwrap();
+        // v4 can't be applied (a conflicting object named like its index): nothing of v3/v4
+        // may stay behind half-done.
+        c.execute_batch("PRAGMA user_version=2; CREATE TABLE chunks_image (x);").unwrap();
+        assert!(super::migrate(&c).is_err());
+        let v: i64 = c.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+        assert_eq!(v, 2);
+        assert!(c.prepare("SELECT offline FROM roots").is_err(), "v3 rolled back with v4");
+        c.execute_batch("DROP TABLE chunks_image;").unwrap();
+        super::migrate(&c).unwrap();
+        c.prepare("SELECT offline, last_sync FROM roots").unwrap();
+    }
 }
 
 fn migrate(conn: &Connection) -> anyhow::Result<()> {
     let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    if v >= SCHEMA_VERSION {
+        // Up to date (or written by a newer version: never lower its user_version).
+        return Ok(());
+    }
+    // One transaction: a crash or a failing step leaves the database at its old version
+    // instead of half-migrated (a re-run of `ALTER TABLE … ADD COLUMN` would then fail forever).
+    let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
+    // Re-read under the write lock: another instance may have migrated meanwhile.
+    let v: i64 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    if v >= SCHEMA_VERSION {
+        return Ok(());
+    }
     if v < 1 {
-        conn.execute_batch(SCHEMA_V1)?;
+        tx.execute_batch(SCHEMA_V1)?; // CREATE … IF NOT EXISTS: idempotent
     }
     if v < 2 {
         // messages_fts rows are keyed by `messages.fts_rowid`, so deletes don't scan the
         // UNINDEXED message_id / conversation_id columns.
-        conn.execute_batch(SCHEMA_V2)?;
+        apply(&tx, SCHEMA_V2)?;
     }
     if v < 3 {
         // Index freshness: roots on unreachable drives keep their data and are marked offline;
         // `last_sync` = end of the last complete reconcile walk (shown in the UI).
-        conn.execute_batch(SCHEMA_V3)?;
+        apply(&tx, SCHEMA_V3)?;
     }
     if v < 4 {
         // Image search: a chunk is either text or one picture (an image file, or a picture
         // inside a docx/pptx); picture chunks have empty text and a vector from the projector.
-        conn.execute_batch(SCHEMA_V4)?;
+        apply(&tx, SCHEMA_V4)?;
     }
-    conn.execute_batch(&format!("PRAGMA user_version={SCHEMA_VERSION}"))?;
+    tx.execute_batch(&format!("PRAGMA user_version={SCHEMA_VERSION}"))?;
+    tx.commit()?;
     Ok(())
+}
+
+/// Run a migration script statement by statement, skipping `ALTER TABLE t ADD COLUMN c` when
+/// the column is already there (a database left half-migrated by an older version). Scripts
+/// must not contain `;` inside comments or strings.
+fn apply(conn: &Connection, sql: &str) -> rusqlite::Result<()> {
+    for stmt in sql.split(';') {
+        let words: Vec<&str> = stmt
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("--"))
+            .flat_map(str::split_whitespace)
+            .take(6)
+            .collect();
+        if words.is_empty() {
+            continue;
+        }
+        if let [a, t, table, add, c, column] = words.as_slice() {
+            let is_add = a.eq_ignore_ascii_case("alter")
+                && t.eq_ignore_ascii_case("table")
+                && add.eq_ignore_ascii_case("add")
+                && c.eq_ignore_ascii_case("column");
+            if is_add && has_column(conn, table, column)? {
+                continue;
+            }
+        }
+        conn.execute_batch(stmt)?;
+    }
+    Ok(())
+}
+
+fn has_column(conn: &Connection, table: &str, column: &str) -> rusqlite::Result<bool> {
+    let n: i64 = conn.query_row(
+        "SELECT count(*) FROM pragma_table_info(?1) WHERE name = ?2 COLLATE NOCASE",
+        [table, column],
+        |r| r.get(0),
+    )?;
+    Ok(n > 0)
 }
 
 const SCHEMA_V2: &str = r#"

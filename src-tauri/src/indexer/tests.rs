@@ -518,3 +518,119 @@ fn watcher_paths_group_per_root() {
     assert_eq!(g[0].2, vec![PathBuf::from("/r/a"), PathBuf::from("/r/b/y.txt")]);
     assert_eq!(g[1].2, vec![PathBuf::from("/s/q.txt")]);
 }
+
+fn sync_scopes_of(f: &Fixture, id: i64, root_rel: &str, scopes: &[&str]) -> scan::SyncStats {
+    let root = f.dir.join(root_rel);
+    let scopes: Vec<PathBuf> = scopes.iter().map(|s| f.dir.join(s)).collect();
+    scan::sync_scopes(&f.db.lock(), &f.lang, id, &root, &scopes, &f.data, &|| false).unwrap()
+}
+
+fn paths_in_db(f: &Fixture) -> Vec<String> {
+    let conn = f.db.lock();
+    let mut st = conn.prepare("SELECT path FROM files ORDER BY path").unwrap();
+    st.query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect()
+}
+
+#[test]
+fn watcher_event_on_a_skipped_folder_does_not_index_it() {
+    // `npm install` / a new `node_modules` or `__pycache__` folder: the watcher reports the
+    // folder itself; its contents must stay out of the index like in a full walk.
+    let f = Fixture::new();
+    let id = f.add("r");
+    f.write("r/keep.txt", "keep");
+    f.write("r/node_modules/pkg/readme.md", "package docs");
+    f.write("r/sub/__pycache__/notes.txt", "cache");
+    assert_eq!(f.sync(id, "r").added, 1);
+    let s = sync_scopes_of(&f, id, "r", &["r/node_modules", "r/sub/__pycache__"]);
+    assert_eq!(s.added, 0, "{s:?} {:?}", paths_in_db(&f));
+    let root = f.dir.join("r");
+    let g = super::group_dirty(&[(id, root.clone())], vec![root.join("node_modules"), root.join("sub/__pycache__")]);
+    assert!(g.is_empty(), "{g:?}");
+}
+
+#[cfg(unix)]
+#[test]
+fn watcher_event_on_a_symlink_does_not_follow_it_out_of_the_root() {
+    let f = Fixture::new();
+    let id = f.add("r");
+    f.write("outside/secret plan.txt", "not in an indexed folder");
+    f.write("outside/sub/more.txt", "also outside");
+    std::os::unix::fs::symlink(f.dir.join("outside"), f.dir.join("r/link")).unwrap();
+    std::os::unix::fs::symlink(f.dir.join("outside/secret plan.txt"), f.dir.join("r/file link.txt")).unwrap();
+    assert_eq!(f.sync(id, "r").added, 0, "a full walk doesn't follow links");
+    let s = sync_scopes_of(&f, id, "r", &["r/link", "r/file link.txt"]);
+    assert_eq!(s.added, 0, "{s:?} {:?}", paths_in_db(&f));
+}
+
+#[test]
+fn case_only_rename_does_not_duplicate_files() {
+    // Windows / macOS file systems are case-insensitive: after "Report.txt" → "report.txt"
+    // the old spelling still "exists", and the watcher reports both spellings.
+    let f = Fixture::new();
+    let id = f.add("r");
+    f.write("r/Report.txt", "quarterly figures");
+    f.write("r/Docs/a.txt", "alpha words");
+    f.sync(id, "r");
+    f.index_all();
+    std::fs::rename(f.dir.join("r/Report.txt"), f.dir.join("r/report.txt")).unwrap();
+    std::fs::rename(f.dir.join("r/Docs"), f.dir.join("r/docs")).unwrap();
+    let s = sync_scopes_of(&f, id, "r", &["r/Report.txt", "r/report.txt", "r/Docs", "r/docs"]);
+    let paths = paths_in_db(&f);
+    assert_eq!(paths.len(), 2, "{s:?} {paths:?}");
+    assert!(paths.iter().any(|p| p.ends_with("report.txt")) && paths.iter().any(|p| p.ends_with("a.txt") && p.contains("docs")), "{paths:?}");
+    assert_eq!(s.moved, 2, "text is kept: {s:?}");
+    assert_eq!(f.count("SELECT count(*) FROM files WHERE status = 'text'"), 2);
+    // A full walk agrees (nothing left to fix).
+    assert_eq!(f.sync(id, "r"), scan::SyncStats::default());
+}
+
+#[test]
+fn walk_stopped_then_resumed_deletes_nothing() {
+    // The stop flag is polled by the walk and again afterwards; if it flips back in between
+    // (pause toggled), the partial walk must not be applied (it would delete the rest).
+    let f = Fixture::new();
+    let id = f.add("r");
+    for i in 0..5 {
+        f.write(&format!("r/f{i}.txt"), "text");
+    }
+    assert_eq!(f.sync(id, "r").added, 5);
+    let root = f.dir.join("r");
+    let calls = std::cell::Cell::new(0);
+    let stop = || {
+        calls.set(calls.get() + 1);
+        calls.get() == 1 // stop requested once, then resumed
+    };
+    let s = scan::sync_scope(&f.db.lock(), &f.lang, id, &root, &root, &f.data, &stop).unwrap();
+    assert_eq!(s.removed, 0, "{s:?}");
+    assert_eq!(f.count("SELECT count(*) FROM files"), 5);
+}
+
+#[test]
+fn scope_lookup_uses_the_path_index() {
+    // A watcher batch with thousands of scopes must not scan every file of the root per scope.
+    let f = Fixture::new();
+    let conn = f.db.lock();
+    let plan: Vec<String> = conn
+        .prepare(&format!("EXPLAIN QUERY PLAN {}", scan::EXISTING_UNDER_SCOPE))
+        .unwrap()
+        .query_map(rusqlite::params![1, "/r/a", "/r/a/", "/r/a0"], |r| r.get::<_, String>(3))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert!(plan.iter().all(|p| !p.starts_with("SCAN") && !p.contains("files_root")), "{plan:?}");
+    assert!(plan.iter().any(|p| p.contains("sqlite_autoindex_files_1")), "{plan:?}");
+    drop(conn);
+    // Prefix bounds: "/r/a b" and "/r/a0" are not inside "/r/a".
+    let id = f.add("r");
+    for p in ["r/a/x.txt", "r/a/deep/y.txt", "r/a b/z.txt", "r/a0.txt", "r/b.txt"] {
+        f.write(p, "w");
+    }
+    assert_eq!(f.sync(id, "r").added, 5);
+    for p in ["r/a/x.txt", "r/a/deep/y.txt"] {
+        std::fs::remove_file(f.dir.join(p)).unwrap();
+    }
+    std::fs::remove_dir_all(f.dir.join("r/a")).unwrap();
+    let s = sync_scopes_of(&f, id, "r", &["r/a"]);
+    assert_eq!(s.removed, 2, "{s:?}");
+    assert_eq!(f.count("SELECT count(*) FROM files"), 3);
+}
