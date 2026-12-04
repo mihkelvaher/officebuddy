@@ -472,7 +472,7 @@ pub mod variants {
     pub const WIN_CPU: &str = "win-x64-cpu";
     pub const WIN_VULKAN: &str = "win-x64-vulkan";
     pub const WIN_CUDA12: &str = "win-x64-cuda-12.4";
-    pub const WIN_CUDA13: &str = "win-x64-cuda-13.4";
+    pub const WIN_CUDA13: &str = "win-x64-cuda-13.5";
     pub const LINUX_CPU: &str = "linux-x64-cpu";
     pub const LINUX_VULKAN: &str = "linux-x64-vulkan";
 }
@@ -482,9 +482,9 @@ pub const MIN_VRAM_MB: u64 = 3500;
 /// The CUDA 12.4 build needs a driver that supports CUDA 12.4 (R550+); older kernels fail with
 /// "device kernel image is invalid" (Unsloth: `_COMPRESSED_FATBIN_MIN_DRIVER`).
 pub const CUDA12_MIN: (u32, u32) = (12, 4);
-/// Only pick the CUDA 13.4 build when the driver supports at least 13.4 (no minor-version
+/// Only pick the CUDA 13.5 build when the driver supports at least 13.5 (no minor-version
 /// guarantee assumed), and the card is Turing or newer (CUDA 13 dropped sm < 7.5).
-pub const CUDA13_MIN: (u32, u32) = (13, 4);
+pub const CUDA13_MIN: (u32, u32) = (13, 5);
 
 /// Integrated GPUs that are fast enough with llama.cpp's Vulkan backend: Intel Arc (incl. Core
 /// Ultra "Arc Graphics") and AMD RDNA 2/3/3.5 APUs (680M, 780M, 880M/890M, 8060S…).
@@ -640,6 +640,16 @@ pub fn free_disk_bytes(path: &Path) -> Option<u64> {
         .map(|d| d.available_space())
 }
 
+/// Installed memory in GB (cached; 0 when unknown).
+pub fn total_ram_gb() -> f64 {
+    static RAM: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+    *RAM.get_or_init(|| {
+        let mut sys = sysinfo::System::new();
+        sys.refresh_memory();
+        sys.total_memory() as f64 / GIB
+    })
+}
+
 /// `active`: the installed llama.cpp variant and whether it runs CPU-only after a GPU failure;
 /// None when nothing is installed yet (then the automatic choice is reported).
 pub fn detect(data_dir: &Path, active: Option<(&str, bool)>, pref: Backend) -> Hardware {
@@ -735,18 +745,21 @@ mod tests {
         let vega = other("AMD Radeon(TM) Graphics", GpuVendor::Amd, Some(512));
         assert_eq!(auto(&[vega]).variant, WIN_CPU);
 
-        // NVIDIA with new driver → CUDA 12.4; very new driver + Turing+ → CUDA 13.4.
+        // NVIDIA with new driver → CUDA 12.4; very new driver + Turing+ → CUDA 13.5.
         let rtx3060 = nv("NVIDIA GeForce RTX 3060", 12288, Some((12, 8)), Some((8, 6)));
         assert_eq!(auto(&[uhd.clone(), rtx3060.clone()]), VariantChoice { variant: WIN_CUDA12, reason: ChoiceReason::NvidiaCuda });
-        let rtx3060_new = nv("NVIDIA GeForce RTX 3060", 12288, Some((13, 4)), Some((8, 6)));
+        let rtx3060_new = nv("NVIDIA GeForce RTX 3060", 12288, Some((13, 5)), Some((8, 6)));
         assert_eq!(auto(&[rtx3060_new]).variant, WIN_CUDA13);
+        // A CUDA 13.4 driver is not assumed to run the 13.5 build.
+        let rtx3060_134 = nv("NVIDIA GeForce RTX 3060", 12288, Some((13, 4)), Some((8, 6)));
+        assert_eq!(auto(&[rtx3060_134]).variant, WIN_CUDA12);
         // Pascal on a CUDA 13 driver: CUDA 13 dropped it → 12.4 build.
         let gtx1080 = nv("NVIDIA GeForce GTX 1080", 8192, Some((13, 4)), Some((6, 1)));
         assert_eq!(auto(&[gtx1080]).variant, WIN_CUDA12);
         // Blackwell needs the 13.x build; with a 12.x driver → Vulkan.
         let rtx5070_old = nv("NVIDIA GeForce RTX 5070", 12227, Some((12, 8)), Some((12, 0)));
         assert_eq!(auto(&[rtx5070_old]).variant, WIN_VULKAN);
-        let rtx5070 = nv("NVIDIA GeForce RTX 5070", 12227, Some((13, 4)), Some((12, 0)));
+        let rtx5070 = nv("NVIDIA GeForce RTX 5070", 12227, Some((13, 5)), Some((12, 0)));
         assert_eq!(auto(&[rtx5070]).variant, WIN_CUDA13);
         // Old driver (CUDA 12.2 / 11.x) or unknown → Vulkan.
         let old = nv("NVIDIA GeForce GTX 1660", 6144, Some((12, 2)), Some((7, 5)));

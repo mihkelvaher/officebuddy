@@ -92,6 +92,12 @@ pub struct RuntimeStatus {
     pub acceleration: Option<hardware::Acceleration>,
     /// Set when the graphics card failed and the engine switched to the processor.
     pub cpu_fallback: Option<runtime::CpuFallback>,
+    /// "Search images too" (effective: the automatic default depends on memory).
+    pub image_search: bool,
+    /// File name of the configured image projector, if the file exists.
+    pub mmproj: Option<String>,
+    /// The engine could not load the image projector (text search keeps working).
+    pub image_error: Option<String>,
 }
 
 // ───────────────────────────── path helpers ─────────────────────────────
@@ -127,6 +133,8 @@ fn file_name(p: &Path) -> String {
 const TAIL_LINES: usize = 50;
 const HEALTH_TIMEOUT: Duration = Duration::from_secs(120);
 const EMBED_BATCH: usize = 16;
+/// Pictures per `/v1/embeddings` request (each up to 280 tokens; one 2048-token slot).
+const IMAGE_BATCH: usize = 4;
 
 struct Proc {
     child: tokio::process::Child,
@@ -135,6 +143,8 @@ struct Proc {
     port: u16,
     model: PathBuf,
     binary: PathBuf,
+    /// Image projector the embedding server was started with.
+    mmproj: Option<PathBuf>,
 }
 
 struct Server {
@@ -203,6 +213,9 @@ struct Inner {
     /// sidecar for a role: `OFFICEBUDDY_CHAT_URL` / `OFFICEBUDDY_EMBED_URL` or [`LlmManager::set_server_url`].
     chat_url: Mutex<Option<String>>,
     embed_url: Mutex<Option<String>>,
+    /// The embedding server failed to start with this image projector: it runs text-only until
+    /// the projector or the image-search setting changes. (path, message)
+    image_error: Mutex<Option<(PathBuf, String)>>,
 }
 
 /// `http://host:port/v1/` → `http://host:port` (we append `/v1/...` ourselves).
@@ -241,6 +254,26 @@ impl Inner {
         (!stored.is_empty()).then(|| resolve_model_path(&self.paths.root, &stored))
     }
 
+    /// The configured image projector (resolved; may not exist).
+    fn mmproj_path(&self) -> Option<PathBuf> {
+        let stored = self.settings.lock().embed_mmproj.clone()?;
+        let stored = stored.trim().to_string();
+        (!stored.is_empty()).then(|| resolve_model_path(&self.paths.root, &stored))
+    }
+
+    /// Projector to start the embedding sidecar with: image search on, file present, and it has
+    /// not failed to load before.
+    fn wanted_mmproj(&self) -> Option<PathBuf> {
+        if !self.settings.lock().image_search_enabled() {
+            return None;
+        }
+        let p = self.mmproj_path().filter(|p| p.is_file())?;
+        if self.image_error.lock().as_ref().is_some_and(|(failed, _)| *failed == p) {
+            return None;
+        }
+        Some(p)
+    }
+
     fn set_state(&self, role: ModelRole, st: ServerState, err: Option<String>) {
         *self.server(role).state.lock() = (st, err);
         self.emit_status();
@@ -266,6 +299,10 @@ impl Inner {
         if self.external(ModelRole::Embed).is_some() {
             embed = ServerState::Ready;
         }
+        // Separate statements: a lock guard in the struct literal would live to its end.
+        let image_search = self.settings.lock().image_search_enabled();
+        let mmproj = self.mmproj_path().filter(|p| p.is_file()).map(|p| file_name(&p));
+        let image_error = self.image_error.lock().as_ref().map(|(_, m)| m.clone());
         RuntimeStatus {
             installed: rt.is_some(),
             version: rt.as_ref().and_then(|r| r.version.clone()),
@@ -281,6 +318,9 @@ impl Inner {
             gpu_name,
             acceleration: rt.as_ref().map(|r| r.acceleration()),
             cpu_fallback,
+            image_search,
+            mmproj,
+            image_error,
         }
     }
 
@@ -325,7 +365,7 @@ impl Inner {
         }
     }
 
-    async fn spawn(&self, role: ModelRole, rt: &runtime::RuntimeInfo, model: &Path) -> Result<Proc, SpawnError> {
+    async fn spawn(&self, role: ModelRole, rt: &runtime::RuntimeInfo, model: &Path, mmproj: Option<&Path>) -> Result<Proc, SpawnError> {
         use std::io::Write;
         use tokio::io::AsyncBufReadExt;
         let err = |msg: String| SpawnError { msg, exited: false };
@@ -336,7 +376,7 @@ impl Inner {
                 let ctx = self.settings.lock().chat_context;
                 runtime::chat_args(model, port, ctx, self.threads(role), ngl)
             }
-            ModelRole::Embed => runtime::embed_args(model, port, self.threads(role), ngl),
+            ModelRole::Embed => runtime::embed_args(model, port, self.threads(role), ngl, mmproj),
         };
         let args = [args, rt.extra_args()].concat();
         let log_path = self.paths.logs().join(format!("llama-{}.log", role.as_str()));
@@ -422,7 +462,7 @@ impl Inner {
             }
             tokio::time::sleep(Duration::from_millis(300)).await;
         }
-        Ok(Proc { child, pid, port, model: model.to_path_buf(), binary: rt.binary.clone() })
+        Ok(Proc { child, pid, port, model: model.to_path_buf(), binary: rt.binary.clone(), mmproj: mmproj.map(Path::to_path_buf) })
     }
 }
 
@@ -523,6 +563,7 @@ impl LlmManager {
                 idle_started: AtomicBool::new(false),
                 chat_url: Mutex::new(env_url("OFFICEBUDDY_CHAT_URL")),
                 embed_url: Mutex::new(env_url("OFFICEBUDDY_EMBED_URL")),
+                image_error: Mutex::new(None),
             }),
         }
     }
@@ -538,6 +579,8 @@ impl LlmManager {
 
     pub fn update_settings(&self, s: &Settings) {
         let before = [ModelRole::Chat, ModelRole::Embed].map(|r| self.inner.model_path(r));
+        let image_on = self.inner.settings.lock().image_search_enabled(); // guard dropped here
+        let image_before = (image_on, self.inner.mmproj_path());
         let old_ctx = {
             let mut cur = self.inner.settings.lock();
             let old = cur.chat_context;
@@ -548,7 +591,12 @@ impl LlmManager {
         if before[0] != after[0] || old_ctx != s.chat_context {
             self.inner.stop(ModelRole::Chat);
         }
-        if before[1] != after[1] {
+        let image_after = (s.image_search_enabled(), self.inner.mmproj_path());
+        if image_before != image_after {
+            // Another projector or the setting toggled: try loading pictures again.
+            *self.inner.image_error.lock() = None;
+        }
+        if before[1] != after[1] || image_before != image_after {
             self.inner.qcache.lock().clear();
             self.inner.stop(ModelRole::Embed);
         }
@@ -665,7 +713,8 @@ impl LlmManager {
             let mut p = srv.proc.lock();
             if let Some(pr) = p.as_mut() {
                 let alive = matches!(pr.child.try_wait(), Ok(None));
-                if alive && pr.model == model && pr.binary == rt.binary {
+                let same_mmproj = role == ModelRole::Chat || pr.mmproj == inner.wanted_mmproj();
+                if alive && pr.model == model && pr.binary == rt.binary && same_mmproj {
                     return Ok(pr.port);
                 }
                 let _ = pr.child.start_kill();
@@ -675,10 +724,39 @@ impl LlmManager {
             }
         }
         inner.set_state(role, ServerState::Starting, None);
+        let mmproj = if role == ModelRole::Embed { inner.wanted_mmproj() } else { None };
+        let mut res = self.start_server(role, &rt, &model, mmproj.as_deref()).await;
+        if let (Err(msg), Some(mm)) = (&res, &mmproj) {
+            // A projector that does not fit the model (or a build without vision support) must
+            // not break text search: run text-only and report it.
+            log::warn!("search engine failed to start with the image projector, starting without it: {msg}");
+            *inner.image_error.lock() = Some((mm.clone(), msg.clone()));
+            res = self.start_server(role, &rt, &model, None).await;
+        }
+        match res {
+            Ok(p) => {
+                let port = p.port;
+                *srv.proc.lock() = Some(p);
+                *srv.last_used.lock() = Instant::now();
+                inner.set_state(role, ServerState::Ready, None);
+                start_idle_watcher(inner);
+                Ok(port)
+            }
+            Err(msg) => {
+                inner.set_state(role, ServerState::Error, Some(msg.clone()));
+                Err(anyhow!(msg))
+            }
+        }
+    }
+
+    /// Start a server (one retry when it exits while loading; a GPU build that fails falls back
+    /// to the processor once and remembers that).
+    async fn start_server(&self, role: ModelRole, rt: &runtime::RuntimeInfo, model: &Path, mmproj: Option<&Path>) -> Result<Proc, String> {
+        let inner = &self.inner;
         let mut attempt = 0;
         let res = loop {
             attempt += 1;
-            match inner.spawn(role, &rt, &model).await {
+            match inner.spawn(role, rt, model, mmproj).await {
                 Ok(p) => break Ok(p),
                 Err(e) if e.exited && attempt < 2 => {
                     log::warn!("{} server exited while starting, retrying: {}", role.as_str(), e.msg);
@@ -691,11 +769,11 @@ impl LlmManager {
         // video memory, …): try once more on the processor with the same build. If that works the
         // choice is remembered (runtime.json `cpuFallback`), so later starts don't wait for the GPU
         // again; the user can retry the GPU in Settings → Models.
-        let res = match res {
+        match res {
             Err(gpu_err) if rt.can_fall_back_to_cpu() => {
                 log::warn!("{} server failed on the graphics card ({}), trying the processor: {gpu_err}", role.as_str(), rt.variant);
                 let cpu = runtime::RuntimeInfo { force_cpu: true, ..rt.clone() };
-                match inner.spawn(role, &cpu, &model).await {
+                match inner.spawn(role, &cpu, model, mmproj).await {
                     Ok(p) => {
                         log::warn!("{} server runs on the processor; the graphics card is not used from now on", role.as_str());
                         if let Err(e) = runtime::record_cpu_fallback(&inner.paths, &rt.variant, &gpu_err) {
@@ -710,20 +788,6 @@ impl LlmManager {
                 }
             }
             r => r,
-        };
-        match res {
-            Ok(p) => {
-                let port = p.port;
-                *srv.proc.lock() = Some(p);
-                *srv.last_used.lock() = Instant::now();
-                inner.set_state(role, ServerState::Ready, None);
-                start_idle_watcher(inner);
-                Ok(port)
-            }
-            Err(msg) => {
-                inner.set_state(role, ServerState::Error, Some(msg.clone()));
-                Err(anyhow!(msg))
-            }
         }
     }
 
@@ -820,6 +884,53 @@ impl LlmManager {
         let v = self.embed_raw(&[client::query_prompt(q)]).await?.remove(0);
         self.inner.qcache.lock().put(q.to_string(), v.clone());
         Ok(v)
+    }
+
+    /// Pictures can be embedded now: "Search images too" is on and either an external embedding
+    /// server is used (assumed to have a projector loaded) or the configured projector file is
+    /// present and loaded without error, next to a configured embedding model.
+    pub fn image_search_ready(&self) -> bool {
+        let inner = &self.inner;
+        if !inner.settings.lock().image_search_enabled() {
+            return false;
+        }
+        if inner.external(ModelRole::Embed).is_some() {
+            return true;
+        }
+        self.embed_fingerprint().is_some() && inner.wanted_mmproj().is_some()
+    }
+
+    /// "Search images too" is switched on (whether or not the projector is installed).
+    pub fn image_search_enabled(&self) -> bool {
+        self.inner.settings.lock().image_search_enabled()
+    }
+
+    /// Picture embeddings (JPEG bytes, see `imaging::to_jpeg`), L2-normalized, in the same space
+    /// as text. Sent as OpenAI content parts to `/v1/embeddings`; images take no prompt prefix.
+    /// (`/embedding` with `image_data` silently returns text-only vectors, so it is not used.)
+    pub async fn embed_images(&self, jpegs: &[Vec<u8>]) -> anyhow::Result<Vec<Vec<f32>>> {
+        if jpegs.is_empty() {
+            return Ok(vec![]);
+        }
+        let _busy = Busy::new(&self.inner.embed);
+        let mut out = Vec::with_capacity(jpegs.len());
+        for batch in jpegs.chunks(IMAGE_BATCH) {
+            let body = client::image_embeddings_body(batch);
+            let resp = self.post(ModelRole::Embed, "/v1/embeddings", &body, Some(Duration::from_secs(600))).await?;
+            let status = resp.status().as_u16();
+            let text = resp.text().await.context("reading embeddings")?;
+            if status != 200 {
+                bail!(server_error(status, &text));
+            }
+            let v: serde_json::Value = serde_json::from_str(&text).context("parsing embeddings")?;
+            let vecs = client::parse_embeddings(&v, batch.len())?;
+            if vecs.first().is_some_and(|v| v.len() != Self::EMBED_DIMS) {
+                bail!("This search model makes vectors of the wrong size for pictures.");
+            }
+            client::check_distinct_images(batch, &vecs)?;
+            out.extend(vecs);
+        }
+        Ok(out)
     }
 
     /// OpenAI-compatible streaming chat against the chat llama-server (native tool calling via --jinja).

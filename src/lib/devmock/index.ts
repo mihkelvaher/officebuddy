@@ -48,6 +48,8 @@ let settings: Settings = {
   uiLanguage: "en",
   languages: ["en", "et"],
   embedModel: PRE_ONBOARDED ? `${MODELS_DIR}/embeddinggemma-2-Q8_0.gguf` : null,
+  embedMmproj: PRE_ONBOARDED ? `${MODELS_DIR}/mmproj-embeddinggemma-2-Q8_0.gguf` : null,
+  imageSearch: null,
   chatModel: PRE_ONBOARDED ? `${MODELS_DIR}/gemma-4-E2B-it-qat-UD-Q4_K_XL.gguf` : null,
   chatContext: 8192,
   chatTemperature: 0.6,
@@ -67,7 +69,19 @@ let rootSeq = 2;
 const roots: IndexRoot[] = [{ id: 1, path: `${HOME}/Work`, enabled: true, files: 8, done: 8, errors: 0, offline: false, cloudOnly: 0, lastSynced: new Date().toISOString() }];
 
 const localModels: LocalModel[] = [];
-const catalog = CATALOG.map((m) => ({ ...m }));
+const catalog = CATALOG.map((m) => structuredClone(m));
+function installMmproj(id: string) {
+  const m = catalog.find((c) => c.id === id)!;
+  if (!m.mmproj) return;
+  m.mmproj.installed = true;
+  const path = `${MODELS_DIR}/${m.mmproj.file}`;
+  if (!localModels.some((l) => l.path === path))
+    localModels.push({ path, fileName: m.mmproj.file, sizeBytes: m.mmproj.sizeBytes, role: null, catalogId: null, inDataDir: true });
+  if (!settings.embedMmproj) settings.embedMmproj = path;
+}
+/** Effective "Search images too" (null = on with 12 GB memory or more), like the backend. */
+const imageSearchOn = () => settings.imageSearch ?? HARDWARE.ramGb >= 12;
+const imagesReady = () => imageSearchOn() && !!settings.embedMmproj && !!settings.embedModel;
 function installModel(id: string) {
   const m = catalog.find((c) => c.id === id)!;
   m.installed = true;
@@ -89,11 +103,19 @@ let runtime: RuntimeStatus = {
   gpuName: "Apple GPU (Metal)",
   acceleration: PRE_ONBOARDED ? "metal" : null,
   cpuFallback: null,
+  imageSearch: settings.imageSearch ?? HARDWARE.ramGb >= 12,
+  mmproj: null,
+  imageError: null,
 };
 if (PRE_ONBOARDED) {
   installModel("gemma-4-e2b-qat-q4");
   installModel("embeddinggemma-2-q8");
+  installMmproj("embeddinggemma-2-q8");
 }
+function syncImageRuntime() {
+  runtime = { ...runtime, imageSearch: imageSearchOn(), mmproj: settings.embedMmproj?.split("/").pop() ?? null };
+}
+syncImageRuntime();
 
 let status: IndexStatus = {
   state: "idle",
@@ -106,6 +128,7 @@ let status: IndexStatus = {
   offlineRoots: 0,
   cloudOnly: 0,
   lastSynced: new Date().toISOString(),
+  imagesQueued: 0,
 };
 
 let versionSeq = 10;
@@ -312,6 +335,17 @@ async function makePng(): Promise<ArrayBuffer> {
   return blob.arrayBuffer();
 }
 
+async function makeThumb(maxPx: number): Promise<ArrayBuffer> {
+  const img = await createImageBitmap(new Blob([await makePng()], { type: "image/png" }));
+  const scale = Math.min(1, maxPx / Math.max(img.width, img.height));
+  const c = document.createElement("canvas");
+  c.width = Math.round(img.width * scale);
+  c.height = Math.round(img.height * scale);
+  c.getContext("2d")!.drawImage(img, 0, 0, c.width, c.height);
+  const blob: Blob = await new Promise((r) => c.toBlob((b) => r(b!), "image/jpeg", 0.8));
+  return blob.arrayBuffer();
+}
+
 // search -------------------------------------------------------------------
 function words(q: string): string[] {
   return q
@@ -364,10 +398,32 @@ function search(q: SearchQuery): SearchHit[] {
       locator,
       matchKind: !snippet ? "name" : q.meaning && status.semanticReady ? "both" : "words",
       strong: count >= Math.min(2, ws.length),
+      modality: "text",
     });
   }
+  if (q.meaning && imagesReady()) hits.push(...imageHits(q, ws));
   hits.sort((a, b) => b.score - a.score);
   return hits.slice(0, q.limit ?? 30);
+}
+
+/** Mock image search: matches query words against fixture captions (image files anywhere, pictures in documents). */
+function imageHits(q: SearchQuery, ws: string[]): SearchHit[] {
+  const out: SearchHit[] = [];
+  const score = (caption: string) => ws.filter((w) => caption.includes(w.slice(0, Math.max(3, w.length - 2)))).length;
+  for (const [p, n] of fs) {
+    if (n.isDir || (q.folder && !p.startsWith(q.folder + "/"))) continue;
+    const ext = extOf(p);
+    if (q.exts?.length && !q.exts.includes(ext)) continue;
+    if (n.caption) {
+      const c = score(n.caption);
+      if (c) out.push({ path: p, name: nameOf(p), ext, score: c + 0.5, snippet: "", locator: { image: true }, matchKind: "meaning", strong: true, modality: "image" });
+    }
+    for (const pic of n.pictures ?? []) {
+      const c = score(pic.caption);
+      if (c) out.push({ path: p, name: nameOf(p), ext, score: c, snippet: "", locator: { image: pic.entry }, matchKind: "meaning", strong: c >= 1, modality: "image" });
+    }
+  }
+  return out;
 }
 
 // background "work" ---------------------------------------------------------
@@ -395,9 +451,23 @@ function runIndexing(total: number) {
   }, 450);
 }
 
+/** Pretend to read the pictures for image search in the background. */
+function queueImages() {
+  let left = [...fs.values()].reduce((s, n) => s + (n.caption ? 1 : 0) + (n.pictures?.length ?? 0), 0);
+  status = { ...status, imagesQueued: left };
+  pushStatus();
+  const tick = setInterval(() => {
+    left = Math.max(0, left - 1);
+    status = { ...status, imagesQueued: imagesReady() ? left : 0 };
+    pushStatus();
+    if (!left || !imagesReady()) clearInterval(tick);
+  }, 900);
+}
+
 let dlSeq = 1;
-function runDownload(label: string, total: number, onDone: () => void): string {
-  const id = `dl-${dlSeq++}`;
+function runDownload(label: string, total: number, onDone: () => void, fixedId?: string): string {
+  const id = fixedId ?? `dl-${dlSeq++}`;
+  cancelledDownloads.delete(id);
   let received = 0;
   const tick = setInterval(() => {
     if (cancelledDownloads.has(id)) {
@@ -531,7 +601,15 @@ const handlers: Record<string, (a: Args) => unknown> = {
   // settings
   get_settings: () => structuredClone(settings),
   save_settings: (a) => {
+    const before = imagesReady();
     settings = structuredClone(a.settings);
+    syncImageRuntime();
+    void emit("runtime-status", runtime);
+    if (imagesReady() && !before) queueImages();
+    else if (!imagesReady()) {
+      status = { ...status, imagesQueued: 0 };
+      pushStatus();
+    }
   },
   data_dir: () => DATA_DIR,
   set_open_files: (a) => {
@@ -765,6 +843,12 @@ const handlers: Record<string, (a: Args) => unknown> = {
       const [lm] = localModels.splice(i, 1);
       const c = catalog.find((x) => x.id === lm.catalogId);
       if (c) c.installed = false;
+      for (const x of catalog) if (x.mmproj?.file === lm.fileName) x.mmproj.installed = false;
+      if (settings.embedMmproj === a.path) {
+        settings.embedMmproj = null;
+        syncImageRuntime();
+        void emit("runtime-status", runtime);
+      }
       if (settings.chatModel === a.path) settings.chatModel = null;
       if (settings.embedModel === a.path) settings.embedModel = null;
     }
@@ -774,13 +858,45 @@ const handlers: Record<string, (a: Args) => unknown> = {
     if (!m) throw "Unknown model";
     return runDownload(m.name, m.sizeBytes, () => installModel(m.id));
   },
+  download_mmproj: (a) => {
+    const m = catalog.find((c) => c.id === a.catalogId);
+    if (!m?.mmproj) throw "This model has no image search file";
+    return runDownload(
+      m.mmproj.file,
+      m.mmproj.sizeBytes,
+      () => {
+        installMmproj(m.id);
+        syncImageRuntime();
+        void emit("runtime-status", runtime);
+        if (imagesReady()) queueImages();
+      },
+      `mmproj:${m.id}`,
+    );
+  },
+  add_mmproj_from_disk: (a) => {
+    const fileName = nameOf(a.path);
+    const lm: LocalModel = { path: a.copy ? `${MODELS_DIR}/${fileName}` : a.path, fileName, sizeBytes: 554_821_056, role: null, catalogId: null, inDataDir: !!a.copy };
+    if (!localModels.some((l) => l.path === lm.path)) localModels.push(lm);
+    return lm;
+  },
+  set_active_mmproj: (a) => {
+    settings.embedMmproj = a.path;
+    syncImageRuntime();
+    void emit("runtime-status", runtime);
+    if (imagesReady()) queueImages();
+  },
+  image_thumbnail: (a) => {
+    const n = need(a.path);
+    if (n.bin !== "png") throw "Not an image file";
+    return makeThumb(a.maxPx);
+  },
   cancel_download: (a) => {
     cancelledDownloads.add(a.id);
   },
   runtime_status: () => ({ ...runtime }),
   install_runtime: () =>
     runDownload("AI engine (llama.cpp)", 48_000_000, () => {
-      runtime = { ...runtime, installed: true, version: "b11461", variant: "macos-arm64-metal", acceleration: "metal", cpuFallback: null };
+      runtime = { ...runtime, installed: true, version: "b12870", variant: "macos-arm64-metal", acceleration: "metal", cpuFallback: null };
       void emit("runtime-status", runtime);
     }),
   set_runtime_backend: (a) => {

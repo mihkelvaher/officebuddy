@@ -9,6 +9,8 @@ export const DEFAULT_SETTINGS: Settings = {
   uiLanguage: "en",
   languages: ["en", "et"],
   embedModel: null,
+  embedMmproj: null,
+  imageSearch: null,
   chatModel: null,
   chatContext: 8192,
   chatTemperature: 0.6,

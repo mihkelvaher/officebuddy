@@ -110,6 +110,8 @@ export function locatorLabel(loc: Record<string, unknown> | null | undefined): s
   if (loc.sheet !== undefined) return t("loc.sheet", { name: String(loc.sheet) });
   if (loc.slide !== undefined) return t("loc.slide", { n: String(loc.slide) });
   if (loc.line !== undefined) return t("loc.line", { n: String(loc.line) });
+  // {"image": "word/media/image1.png"} = a picture inside the document; {"image": true} = the image file itself
+  if (typeof loc.image === "string") return t("loc.picture");
   return "";
 }
 

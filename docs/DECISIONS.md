@@ -8,7 +8,7 @@ Status: 🟡 = needs your call, 🟢 = decided (reversible), ⚪ = later.
 1. 🟡 **LLM runtime: `llama-server` sidecar processes (default) vs in-process `llama-cpp-2`.**
    Took: sidecar. Two child processes (chat + embeddings), started on first use, stopped after 10 min idle (frees all RAM), killed with the app. Gemma 4 chat templates + native tool calling come "for free" via `--jinja`; no C++ toolchain in our build, so Mac+Windows CI stays simple.
    Cost: ~15–25 MB extra binary, slower first answer (model load 2–5 s). In-process (`llama-cpp-2`) is the fallback if you want one binary; DigUp does in-process for embeddings.
-2. 🟡 **Where the llama.cpp binary comes from.** Took: downloaded on first run from the official ggml-org GitHub release, pinned tag (`b11461`, first with EmbeddingGemma 2), into `officebuddy_data/runtime/`. Alternative: bundle it in the installer (bigger download, works fully offline, needs code-signing/notarization of the extra binary on macOS).
+2. 🟡 **Where the llama.cpp binary comes from.** Took: downloaded on first run from the official ggml-org GitHub release, pinned tag (now `b12870`; ≥ b11619 needed for the EmbeddingGemma 2 image fixes), into `officebuddy_data/runtime/`. Alternative: bundle it in the installer (bigger download, works fully offline, needs code-signing/notarization of the extra binary on macOS).
 3. 🟢 **Windows GPU (decided 2026-12-04: autodetect like Unsloth).** `choose_variant()` picks a build. NVIDIA cards with ≥3.5 GB get CUDA 13.4 or 12.4, depending on driver and architecture. AMD or Intel cards with ≥3.5 GB, Intel Arc and recent Radeon APUs get Vulkan. Everything else runs on the CPU. The user can override this in Settings. If the GPU server fails to start, the app falls back to the CPU once and remembers that. Not run on real Windows yet. 🟡 Open: **the CUDA download is ~580–660 MB** (Vulkan: 33 MB, slower). Should NVIDIA use CUDA automatically or default to Vulkan? Should existing CPU installs upgrade automatically, or only via the Settings button?
 4. 🟢 **Recommended models (nothing downloaded):**
    | Role | Default | Size | Alternative |
@@ -65,3 +65,11 @@ Status: 🟡 = needs your call, 🟢 = decided (reversible), ⚪ = later.
 25. ⚪ **Content-hash reuse.** It would catch copies and moves between folders without re-embedding, at the cost of reading each file once more. Not done; moves matched by name, size and date are already reused.
 26. ⚪ **Index the file the user opens first.** Needs a hook from the editor. Check intervals (45 min local, 10 min network, 2 min unreachable or locked) are constants, not settings.
 27. ⚪ **Windows battery detection** still always reports mains power, so on Windows the background check doesn't pause on battery. Network drives are detected by path only.
+
+## Image search (added 2026-12-04)
+
+28. 🟡 **Upgrading the old engine.** Engines installed with b11461 keep running. Should the app prompt the user to upgrade to b12870, or upgrade automatically?
+29. 🟡 **Image search default and download.** It is on by default for machines with ≥12 GB RAM. Should the wizard download the 555 MB projector automatically when the toggle is on?
+30. 🟡 **Speed of image mode.** Image mode runs the embed server with `-np 1 -c 2048`, which serialises embeddings, so text indexing is slower. Should it use parallel slots instead (more RAM)?
+31. 🟡 **Small picture collections.** Pictures must reach z ≥ 2 to rank, so with fewer than about 6 pictures they are found only by name. Should there be a raw-cosine fallback?
+32. ⚪ HEIC (iPhone photos) needs libheif, so it is skipped for now. Scanned PDFs are not embedded as images yet. Pictures inside older Word/PowerPoint files are found only after "Rebuild". Should we force a rescan? The CUDA 13.5 build currently requires a driver that supports 13.5.

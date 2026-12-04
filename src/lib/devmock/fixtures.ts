@@ -13,6 +13,10 @@ export interface FsNode {
   paras?: string[];
   workbook?: Workbook;
   slides?: Slide[];
+  /** what an image file shows (mock image search) */
+  caption?: string;
+  /** pictures inside a docx/pptx: zip entry + what it shows (mock image search) */
+  pictures?: { entry: string; caption: string }[];
   mtime: number;
   size?: number;
 }
@@ -202,7 +206,7 @@ export function buildFs(): Map<string, FsNode> {
 
   file(`${HOME}/Work/Meeting notes.md`, { text: meetingNotes }, 1);
   file(`${HOME}/Work/Budget 2026.xlsx`, { bin: "xlsx", workbook: budget, size: 18_432 }, 2);
-  file(`${HOME}/Work/Project plan.docx`, { bin: "docx", paras: PROJECT_PLAN, size: 24_870 }, 5);
+  file(`${HOME}/Work/Project plan.docx`, { bin: "docx", paras: PROJECT_PLAN, size: 24_870, pictures: [{ entry: "word/media/image1.png", caption: "timeline chart diagram of project milestones graph" }] }, 5);
   file(`${HOME}/Work/Contract - Acme.pdf`, { bin: "pdf", paras: CONTRACT, size: 81_220 }, 12);
   file(`${HOME}/Work/clients.csv`, { text: clientsCsv }, 4);
   file(`${HOME}/Work/Reports/Q3 report.docx`, { bin: "docx", paras: Q3_REPORT, size: 31_004 }, 40);
@@ -210,7 +214,7 @@ export function buildFs(): Map<string, FsNode> {
   file(`${HOME}/Work/Reports/sales.csv`, { text: salesCsv }, 38);
   file(`${HOME}/Personal/Recipes.txt`, { text: recipes }, 70);
   file(`${HOME}/Personal/Vacation ideas.md`, { text: vacation }, 15);
-  file(`${HOME}/Personal/Sunset.png`, { bin: "png", size: 2_402_112 }, 100);
+  file(`${HOME}/Personal/Sunset.png`, { bin: "png", size: 2_402_112, caption: "sunset over the sea evening sky sun beach photo päikeseloojang meri rand" }, 100);
   file(`${HOME}/Projects/README.md`, { text: readme }, 9);
   file(`${HOME}/Projects/Conference talk.pptx`, { bin: "pptx", slides, size: 1_240_000 }, 9);
   file(`${HOME}/Projects/notes.txt`, { text: projNotes }, 8);
@@ -263,6 +267,7 @@ export const CATALOG: CatalogModel[] = [
     fitLabel: "Runs well on this computer",
     recommended: true,
     installed: false,
+    mmproj: null,
   },
   {
     id: "gemma-4-e4b-q4",
@@ -279,6 +284,7 @@ export const CATALOG: CatalogModel[] = [
     fitLabel: "Works, a little slower",
     recommended: false,
     installed: false,
+    mmproj: null,
   },
   {
     id: "embeddinggemma-2-q8",
@@ -295,6 +301,7 @@ export const CATALOG: CatalogModel[] = [
     fitLabel: "Runs well on this computer",
     recommended: true,
     installed: false,
+    mmproj: { file: "mmproj-embeddinggemma-2-Q8_0.gguf", sizeBytes: 554_821_056, sha256: null, installed: false },
   },
   {
     id: "embeddinggemma-2-q4-lite",
@@ -311,6 +318,7 @@ export const CATALOG: CatalogModel[] = [
     fitLabel: "Runs well on this computer",
     recommended: false,
     installed: false,
+    mmproj: null,
   },
 ];
 

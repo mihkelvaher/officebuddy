@@ -1,7 +1,9 @@
 //! DigUp hybrid ranking (docs/research/digup.md §3.3) — NOT reciprocal rank fusion.
 //!
-//! meaning: z-score of each chunk's cosine against all stored chunks (σ floored at 0.02),
-//!          best chunk per file.
+//! meaning: z-score of each chunk's cosine against all stored chunks of the same modality
+//!          (σ floored at 0.02), best chunk per file. Text and pictures are standardized
+//!          separately: text→picture cosines run much lower (~0.73 vs. text→text), so on a
+//!          shared scale pictures would never stand out (DigUp's per-modality centering).
 //! words:   coverage = fraction of query words found anywhere in the file (text or name).
 //! score  = meaningWeight·max(z,0) + wordsWeight·coverage^1.5
 //! A file qualifies when z ≥ 2 (stands out in meaning) or coverage ≥ 0.5.
@@ -12,8 +14,7 @@ pub const WORD_WEIGHT: f32 = 2.0;
 pub const MIN_COVERAGE: f32 = 0.5;
 pub const STRONG_FRACTION: f32 = 0.5;
 
-/// z-scores of cosines. Only one modality (text) here, so the per-modality centering of DigUp
-/// reduces to centering on the global mean.
+/// z-scores of cosines of one modality (centered on its mean, σ floored).
 pub fn z_scores(cos: &[f32]) -> Vec<f32> {
     if cos.is_empty() {
         return vec![];
@@ -23,6 +24,23 @@ pub fn z_scores(cos: &[f32]) -> Vec<f32> {
     let var = cos.iter().map(|&c| (c as f64 - mean).powi(2)).sum::<f64>() / n;
     let sigma = var.sqrt().max(SIGMA_FLOOR as f64);
     cos.iter().map(|&c| ((c as f64 - mean) / sigma) as f32).collect()
+}
+
+/// z-scores computed per modality: `image[i]` tells whether row `i` is a picture. Each group is
+/// standardized against its own mean and σ, then the results are merged back in row order.
+pub fn z_scores_by_modality(cos: &[f32], image: &[bool]) -> Vec<f32> {
+    if !image.iter().any(|&b| b) {
+        return z_scores(cos);
+    }
+    let mut out = vec![0f32; cos.len()];
+    for want in [false, true] {
+        let idx: Vec<usize> = (0..cos.len()).filter(|&i| image.get(i).copied().unwrap_or(false) == want).collect();
+        let z = z_scores(&idx.iter().map(|&i| cos[i]).collect::<Vec<_>>());
+        for (k, &i) in idx.iter().enumerate() {
+            out[i] = z[k];
+        }
+    }
+    out
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -77,6 +95,23 @@ mod tests {
         let z = z_scores(&cos);
         assert!(z[99] > Z_GATE && z[0] < 0.0, "{}", z[99]);
         assert!(z_scores(&[]).is_empty());
+    }
+
+    #[test]
+    fn modalities_are_standardized_separately() {
+        // Text cosines around 0.80, picture cosines around 0.20: one picture stands out among
+        // pictures although its raw cosine is far below every text cosine.
+        let mut cos: Vec<f32> = (0..50).map(|i| 0.80 + (i % 5) as f32 * 0.01).collect();
+        let mut img = vec![false; 50];
+        cos.extend((0..20).map(|i| if i == 7 { 0.40 } else { 0.20 + (i % 3) as f32 * 0.01 }));
+        img.extend(vec![true; 20]);
+        let z = z_scores_by_modality(&cos, &img);
+        assert!(z[50 + 7] > Z_GATE, "{}", z[57]);
+        assert!(z[50..].iter().enumerate().filter(|(i, _)| *i != 7).all(|(_, &v)| v < Z_GATE));
+        // On a shared scale the picture would sink below the mean.
+        assert!(z_scores(&cos)[57] < 0.0);
+        // Text-only input: same as z_scores.
+        assert_eq!(z_scores_by_modality(&cos[..50], &img[..50]), z_scores(&cos[..50]));
     }
 
     #[test]

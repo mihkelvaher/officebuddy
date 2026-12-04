@@ -37,6 +37,7 @@ export const en: Record<string, string> = {
   "loc.sheet": "sheet {name}",
   "loc.slide": "slide {n}",
   "loc.line": "line {n}",
+  "loc.picture": "picture",
 
   // chat
   "chat.title": "Assistant",
@@ -169,6 +170,7 @@ export const en: Record<string, string> = {
   "search.status.paused": "Reading files is paused.",
   "search.status.waitingModel": "Searching by words. Search by meaning starts when its helper model is downloaded.",
   "search.status.wordsOnly": "Searching by words only (search by meaning isn't set up).",
+  "search.pictureInDoc": "Picture in this document",
 
   // index status badge
   "badge.unknown": "Search",
@@ -271,6 +273,23 @@ export const en: Record<string, string> = {
   "models.creativity.precise": "Precise and predictable",
   "models.creativity.balanced": "Balanced",
   "models.creativity.creative": "More creative, less predictable",
+  "models.imageProjector": "image search file",
+
+  // image search (optional image projector of the search model)
+  "imgsearch.toggle": "Search images too",
+  "imgsearch.why": "Finds photos, and pictures inside Word and PowerPoint files, by what they show — e.g. “dog on a beach”.",
+  "imgsearch.cost": "Downloads {size} more and uses about 1 GB more memory. Recommended with 12 GB of memory or more.",
+  "imgsearch.thisComputer": "This computer has {gb} GB of memory.",
+  "imgsearch.withModel": "Downloads together with the search model.",
+  "imgsearch.ready": "Image search is ready.",
+  "imgsearch.notInstalled": "The image search file isn't downloaded yet.",
+  "imgsearch.download": "Download ({size})",
+  "imgsearch.fromDisk": "Choose from disk…",
+  "imgsearch.fileFilter": "Image search file (.gguf)",
+  "imgsearch.removeConfirm": "Remove the image search file? This frees {size}. Pictures won't be found until you download it again.",
+  "imgsearch.error": "Pictures can't be searched right now — the image helper didn't start. Search by text still works.",
+  "imgsearch.queued.one": "1 picture waiting",
+  "imgsearch.queued.other": "{n} pictures waiting",
 
   // onboarding
   "onb.title": "Welcome to OfficeBuddy",

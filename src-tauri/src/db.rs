@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 pub type Db = Arc<Mutex<Connection>>;
 
-const SCHEMA_VERSION: i64 = 3;
+const SCHEMA_VERSION: i64 = 4;
 
 pub fn open(path: &Path) -> anyhow::Result<Db> {
     let conn = Connection::open(path)?;
@@ -56,7 +56,27 @@ mod tests {
             c.query_row("SELECT offline, last_sync FROM roots", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
         assert_eq!((off, last), (0, None));
         let v: i64 = c.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-        assert_eq!(v, 3);
+        assert_eq!(v, super::SCHEMA_VERSION);
+    }
+
+    #[test]
+    fn migrates_v3_chunks_to_modality() {
+        let c = rusqlite::Connection::open_in_memory().unwrap();
+        c.execute_batch(super::SCHEMA_V1).unwrap();
+        c.execute_batch(super::SCHEMA_V2).unwrap();
+        c.execute_batch(super::SCHEMA_V3).unwrap();
+        c.execute_batch(
+            "PRAGMA user_version=3; INSERT INTO roots (path, added_at) VALUES ('/r', 'x');
+             INSERT INTO files (root_id, path, name, ext, size, mtime) VALUES (1, '/r/a.txt', 'a.txt', 'txt', 1, 1);
+             INSERT INTO chunks (file_id, ord, text) VALUES (1, 0, 'tere');",
+        )
+        .unwrap();
+        super::migrate(&c).unwrap();
+        let m: String = c.query_row("SELECT modality FROM chunks", [], |r| r.get(0)).unwrap();
+        assert_eq!(m, "text", "existing chunks are text");
+        let v: i64 = c.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+        assert_eq!(v, 4);
+        super::migrate(&c).unwrap(); // idempotent
     }
 }
 
@@ -75,6 +95,11 @@ fn migrate(conn: &Connection) -> anyhow::Result<()> {
         // `last_sync` = end of the last complete reconcile walk (shown in the UI).
         conn.execute_batch(SCHEMA_V3)?;
     }
+    if v < 4 {
+        // Image search: a chunk is either text or one picture (an image file, or a picture
+        // inside a docx/pptx); picture chunks have empty text and a vector from the projector.
+        conn.execute_batch(SCHEMA_V4)?;
+    }
     conn.execute_batch(&format!("PRAGMA user_version={SCHEMA_VERSION}"))?;
     Ok(())
 }
@@ -87,6 +112,11 @@ UPDATE messages SET fts_rowid = (SELECT f.rowid FROM messages_fts f WHERE f.mess
 const SCHEMA_V3: &str = r#"
 ALTER TABLE roots ADD COLUMN offline INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE roots ADD COLUMN last_sync TEXT;
+"#;
+
+const SCHEMA_V4: &str = r#"
+ALTER TABLE chunks ADD COLUMN modality TEXT NOT NULL DEFAULT 'text'; -- text|image
+CREATE INDEX IF NOT EXISTS chunks_image ON chunks(embed_model) WHERE modality = 'image';
 "#;
 
 const SCHEMA_V1: &str = r#"

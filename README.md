@@ -10,6 +10,18 @@ documents, and chat with a small on-device AI that can find things and propose e
 Everything is stored in one data folder (macOS: `~/Library/Application Support/OfficeBuddy`; Windows: `officebuddy_data/` next to the app; portable when that folder exists next to the app). Nothing leaves the computer
 except model / AI-engine downloads you start yourself.
 
+## Models
+
+Chosen in the setup wizard (or Settings → Models) and downloaded in the app:
+
+| Role | Recommended | Download | Notes |
+|---|---|---|---|
+| Assistant | Gemma 4 E2B (8 GB memory) / Gemma 4 E4B (16 GB + graphics) | 2.6 / 5.0 GB | |
+| Search by meaning | EmbeddingGemma 2 Q8_0 | 310 MB | Lite (Q4) under 6 GB memory |
+| Search images too | `mmproj-embeddinggemma-2-Q8_0.gguf` (image projector for EmbeddingGemma 2) | 555 MB | about 1 GB more memory; on by default with 12 GB memory or more |
+
+The AI engine is a pinned llama.cpp `llama-server` build (see `src-tauri/src/llm/runtime.rs`).
+
 ## Develop
 
 ```bash

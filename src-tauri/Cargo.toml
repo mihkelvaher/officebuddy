@@ -56,6 +56,8 @@ encoding_rs = "0.8"
 tokio-util = "0.7"
 fs_extra = "1"
 libloading = "0.8"
+# Image search: decode → downscale → JPEG for the embedding model (no default features: only these codecs).
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "gif", "bmp", "tiff"] }
 
 
 # Read the optimization guideline for more details: https://tauri.app/concept/size/#cargo-configuration

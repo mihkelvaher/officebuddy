@@ -859,3 +859,79 @@ fn transform_each_skips_units_that_do_not_fit_a_small_context_and_keeps_the_rest
     assert_eq!(requests.len(), 6);
     assert!(requests.iter().all(|r| !r["messages"].to_string().contains("pikk lause")));
 }
+
+// ───────────────────────────── image search through the fake embedding server ─────────────────────────────
+
+fn set_image_search(e: &Env, on: bool) {
+    let mut s = e.state.settings();
+    s.image_search = Some(on);
+    e.state.llm.update_settings(&s);
+    e.state.save_settings(s).unwrap();
+    e.state.indexer.notify_settings_changed();
+}
+
+const PICTURE_VECTORS: &str = "SELECT count(*) FROM chunks WHERE modality = 'image' AND embedding IS NOT NULL";
+
+#[test]
+fn image_search_finds_pictures_by_text_and_toggle_off_removes_vectors() {
+    let fake = FakeLlm::start();
+    let fp_name = format!("fake-embed-{}.gguf", uuid::Uuid::new_v4());
+    let e = Env::new(|s| {
+        s.embed_model = Some(fp_name.clone());
+        s.image_search = Some(true);
+    });
+    e.state.llm.set_server_url(ModelRole::Embed, Some(&fake.url));
+    e.write("photo1.png", png(1600, 1200, [220, 20, 20])); // red, downscaled before sending
+    for i in 0..6 {
+        e.write(&format!("pics/gray{i}.jpg"), {
+            let img = image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(120, 90, image::Rgb([128, 128, 128 + i as u8])));
+            let mut out = Vec::new();
+            img.write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Jpeg).unwrap();
+            out
+        });
+    }
+    e.write("icon.png", png(32, 32, [220, 20, 20])); // too small: found by name only
+    e.write("Aruanne.docx", docx_with_picture("Kvartali aruanne ja graafik.", &png(400, 300, [20, 20, 220])));
+    e.write("notes.txt", "Koosoleku märkmed: eelarve kinnitati.");
+    e.index_docs();
+    e.wait_for(60, "picture vectors", |e| {
+        e.count("SELECT count(*) FROM files") == 10 && e.count("SELECT count(*) FROM files WHERE status <> 'embedded'") == 0 && e.count(PICTURE_VECTORS) == 8
+    });
+    assert_eq!(e.count("SELECT count(*) FROM chunks c JOIN files f ON f.id = c.file_id WHERE f.name = 'icon.png'"), 0, "tiny picture skipped");
+    assert_eq!(e.count("SELECT count(*) FROM chunks WHERE modality = 'image' AND embed_model IS NULL"), 0);
+    // Request shape: OpenAI content parts with a JPEG data URL, no text prefix.
+    let img = fake.image_inputs();
+    assert!(!img.is_empty());
+    assert_eq!(img[0]["content"][0]["type"], "image_url");
+    assert!(img[0]["content"][0]["image_url"]["url"].as_str().unwrap().starts_with("data:image/jpeg;base64,"));
+    assert!(fake.embed_inputs().iter().any(|t| t == "[image:red]") && fake.embed_inputs().iter().any(|t| t == "[image:blue]"));
+    assert!(!fake.embed_inputs().iter().any(|t| t.starts_with("title: photo1")), "pictures are not sent as text");
+
+    // A text query finds the picture by meaning (cross-modal, per-modality z-score).
+    let h = e.search("red");
+    let top = h.first().expect("a hit");
+    assert_eq!(top.name, "photo1.png", "{:?}", names(&h));
+    assert_eq!((top.modality.as_str(), top.match_kind.as_str()), ("image", "meaning"));
+    assert_eq!(top.locator, Some(json!({"image": true})));
+    assert!(!names(&h).contains(&"gray0.jpg"));
+    // A picture inside a Word file: the hit points at the document.
+    let h = e.search("blue");
+    let top = h.first().expect("a hit");
+    assert_eq!((top.name.as_str(), top.modality.as_str()), ("Aruanne.docx", "image"), "{:?}", names(&h));
+    assert_eq!(top.locator, Some(json!({"image": "word/media/image1.png"})));
+    // The image file is still found by name.
+    assert!(names(&e.search("icon")).contains(&"icon.png"));
+
+    // Switching image search off removes the picture vectors; text vectors stay.
+    let text_vectors = e.count("SELECT count(*) FROM chunks WHERE modality = 'text' AND embedding IS NOT NULL");
+    set_image_search(&e, false);
+    e.wait_for(30, "picture vectors removed", |e| e.count(PICTURE_VECTORS) == 0);
+    assert_eq!(e.count("SELECT count(*) FROM chunks WHERE modality = 'text' AND embedding IS NOT NULL"), text_vectors);
+    assert!(!e.search("red").iter().any(|h| h.modality == "image"));
+    assert_eq!(e.state.indexer.status().images_queued, 0);
+
+    // Switching it on again embeds the existing pictures in the background.
+    set_image_search(&e, true);
+    e.wait_for(60, "picture vectors again", |e| e.count(PICTURE_VECTORS) == 8);
+    assert_eq!(e.search("red").first().map(|h| h.name.as_str()), Some("photo1.png"));
+}

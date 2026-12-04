@@ -8,6 +8,7 @@
   import { askConfirm, friendlyError, pickFile } from "../ui";
   import RuntimeCard from "$lib/setup/RuntimeCard.svelte";
   import DownloadBar from "$lib/setup/DownloadBar.svelte";
+  import ImageSearchToggle from "$lib/setup/ImageSearchToggle.svelte";
 
   let error = $state<string | null>(null);
   let diskRole = $state<ModelRole>("chat");
@@ -42,6 +43,7 @@
   async function remove(m: LocalModel) {
     if (!(await askConfirm(t("models.deleteConfirm", { name: m.fileName, size: formatBytes(m.sizeBytes) }), t("common.delete")))) return;
     await run(async () => {
+      if (models.isMmprojFile(m) && models.mmprojLocal?.path === m.path) return models.removeMmproj();
       for (const r of roles) if (models.isActive(m, r)) await models.activate(r, null);
       await deleteModel(m.path);
       await Promise.all([models.refreshLocal(), models.refreshCatalog()]);
@@ -118,6 +120,9 @@
     {:else}
       <p class="muted small">{models.catalogError ?? t("models.noCatalog")}</p>
     {/if}
+    {#if role === "embed"}
+      <div style="margin-top: 12px"><ImageSearchToggle advanced /></div>
+    {/if}
   </div>
 {/each}
 
@@ -130,13 +135,13 @@
           <div class="grow">
             <div class="ellipsis" title={m.path}><strong>{m.fileName}</strong></div>
             <div class="muted small">
-              {formatBytes(m.sizeBytes)} · {roleName(m.role)} · {m.inDataDir ? t("models.inDataDir") : t("models.external")}
+              {formatBytes(m.sizeBytes)} · {models.isMmprojFile(m) ? t("models.imageProjector") : roleName(m.role)} · {m.inDataDir ? t("models.inDataDir") : t("models.external")}
               {#each roles as r (r)}{#if models.isActive(m, r)} · <span class="ok">{t("models.activeFor", { role: roleName(r) })}</span>{/if}{/each}
             </div>
           </div>
           <div class="actions">
             {#each roles as r (r)}
-              {#if (m.role === r || m.role === null) && !models.isActive(m, r)}
+              {#if (m.role === r || m.role === null) && !models.isActive(m, r) && !models.isMmprojFile(m)}
                 <button class="btn" onclick={() => run(() => models.activate(r, m.path))}>{r === "chat" ? t("models.useForChat") : t("models.useForSearch")}</button>
               {/if}
             {/each}

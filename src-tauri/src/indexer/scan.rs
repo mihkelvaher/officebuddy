@@ -73,7 +73,7 @@ pub fn accept_file(name: &str, size: Option<u64>) -> bool {
         return false;
     }
     let ext = ext_of(Path::new(name));
-    crate::extract::supported(&ext) && size.is_none_or(|s| s <= size_limit(&ext))
+    (crate::extract::supported(&ext) || crate::imaging::is_image_ext(&ext)) && size.is_none_or(|s| s <= size_limit(&ext))
 }
 
 /// Is `path` (somewhere under `root`) excluded by a skipped folder or hidden component?
@@ -521,6 +521,8 @@ mod tests {
         assert!(!accept_file("big.txt", Some(51 * MIB)));
         assert!(accept_file("big.pdf", Some(150 * MIB)));
         assert!(!accept_file("photo.exe", Some(1)));
+        assert!(accept_file("photo.JPG", Some(10)) && accept_file("scan.tiff", Some(10)));
+        assert!(!accept_file("photo.heic", Some(10)), "HEIC needs libheif: not indexed");
         let root = Path::new("/r");
         assert!(excluded_under(root, Path::new("/r/a/node_modules/x.txt")));
         assert!(excluded_under(root, Path::new("/r/.git/x.txt")));

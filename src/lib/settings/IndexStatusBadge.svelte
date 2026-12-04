@@ -7,7 +7,13 @@
   onMount(() => indexing.ensure());
 
   const s = $derived(indexing.status);
-  const view = $derived.by((): { text: string; tone: "busy" | "ok" | "warn" | "idle"; tip: string } => {
+  const view = $derived.by(() => {
+    const v = baseView();
+    // pictures still waiting to be read for image search
+    if (s?.imagesQueued) v.tip = [v.tip, tn("imgsearch.queued", s.imagesQueued)].filter(Boolean).join("\n");
+    return v;
+  });
+  function baseView(): { text: string; tone: "busy" | "ok" | "warn" | "idle"; tip: string } {
     if (!s) return { text: t("badge.unknown"), tone: "idle", tip: t("badge.unknownTip") };
     if (indexing.rootsLoaded && !indexing.roots.length) return { text: t("badge.noFolders"), tone: "idle", tip: t("badge.noFoldersTip") };
     switch (s.state) {
@@ -30,7 +36,7 @@
         return { text: t("badge.ready"), tone: s.offlineRoots ? "warn" : "ok", tip: tip.join("\n") };
       }
     }
-  });
+  }
 </script>
 
 <button class="badge {view.tone}" onclick={() => openSettings("folders")} title={view.tip}>

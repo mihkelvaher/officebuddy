@@ -21,7 +21,7 @@ pub fn tool_schemas(docs: &[OpenDoc]) -> Vec<Value> {
             "parameters":{"type":"object","properties":props,"required":req}}})
     };
     let mut t = vec![
-        f("search_files", "Search the user's indexed files by words or meaning. Returns paths with snippets.",
+        f("search_files", "Search the user's indexed files by words or meaning (also pictures, when image search is on). Returns paths with snippets; pictures are listed as [image] path.",
           json!({"query":{"type":"string","description":"What to look for"},"limit":{"type":"integer","description":"Max results (default 8)"}}), &["query"]),
         f("read_file", "Read a file's text. Lines are prefixed with 'N| ' (not part of the text). Use offset to continue.",
           json!({"path":{"type":"string"},"offset":{"type":"integer","description":"First line, 1-based"},"limit":{"type":"integer","description":"Number of lines"}}), &["path"]),
@@ -424,9 +424,7 @@ impl ToolCtx {
         }
         let mut out = String::new();
         for (i, h) in hits.iter().take(limit).enumerate() {
-            let loc = h.locator.as_ref().map(locator_label).filter(|s| !s.is_empty()).map(|s| format!(" ({s})")).unwrap_or_default();
-            let snip = truncate_chars(&h.snippet.split_whitespace().collect::<Vec<_>>().join(" "), 300);
-            out.push_str(&format!("{}. {}{} — {}\n", i + 1, h.path, loc, snip));
+            out.push_str(&format!("{}. {}\n", i + 1, hit_line(h)));
         }
         Ok(out.trim_end().to_string())
     }
@@ -638,6 +636,21 @@ impl Access {
     }
 }
 
+/// One `search_files` result line: `path (locator) — snippet`; picture hits read
+/// `[image] path` (plus `(picture <entry>)` for a picture inside a document).
+pub fn hit_line(h: &crate::search::SearchHit) -> String {
+    if h.modality == "image" {
+        let inside = h.locator.as_ref().and_then(|l| l.get("image")).and_then(|e| e.as_str());
+        return match inside {
+            Some(e) => format!("[image] {} (picture {e})", h.path),
+            None => format!("[image] {}", h.path),
+        };
+    }
+    let loc = h.locator.as_ref().map(locator_label).filter(|s| !s.is_empty()).map(|s| format!(" ({s})")).unwrap_or_default();
+    let snip = truncate_chars(&h.snippet.split_whitespace().collect::<Vec<_>>().join(" "), 300);
+    format!("{}{} — {}", h.path, loc, snip)
+}
+
 pub fn locator_label(v: &Value) -> String {
     match v {
         Value::Object(m) => m.iter().map(|(k, v)| format!("{k} {}", v.as_str().map(String::from).unwrap_or_else(|| v.to_string()))).collect::<Vec<_>>().join(", "),
@@ -655,6 +668,29 @@ pub fn cap_result(s: String) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn search_hit_lines() {
+        let hit = |modality: &str, locator: Option<Value>, snippet: &str| crate::search::SearchHit {
+            path: "/d/a.docx".into(),
+            name: "a.docx".into(),
+            ext: "docx".into(),
+            score: 1.0,
+            snippet: snippet.into(),
+            locator,
+            match_kind: "meaning".into(),
+            strong: true,
+            modality: modality.into(),
+        };
+        assert_eq!(hit_line(&hit("text", Some(serde_json::json!({"page": 2})), "hello  world")), "/d/a.docx (page 2) — hello world");
+        let mut img = hit("image", Some(serde_json::json!({"image": true})), "");
+        img.path = "/d/beach.jpg".into();
+        assert_eq!(hit_line(&img), "[image] /d/beach.jpg");
+        assert_eq!(
+            hit_line(&hit("image", Some(serde_json::json!({"image": "word/media/image1.png"})), "")),
+            "[image] /d/a.docx (picture word/media/image1.png)"
+        );
+    }
 
     fn doc(path: &str, kind: &str, text: &str, editable: bool) -> OpenDoc {
         OpenDoc { path: path.into(), kind: kind.into(), text: text.into(), editable, active: false, dirty: false }

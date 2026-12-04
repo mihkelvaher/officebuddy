@@ -23,6 +23,29 @@ pub fn query_prompt(q: &str) -> String {
     format!("task: search result | query: {}", truncate_chars(q, EMBED_MAX_CHARS))
 }
 
+/// `/v1/embeddings` body for pictures: one OpenAI content array per input, each holding one
+/// `image_url` part with a JPEG `data:` URL.
+pub fn image_embeddings_body(jpegs: &[Vec<u8>]) -> Value {
+    let input: Vec<Value> = jpegs
+        .iter()
+        .map(|j| {
+            serde_json::json!({"content": [{"type": "image_url", "image_url": {"url": crate::imaging::data_url(j)}}]})
+        })
+        .collect();
+    serde_json::json!({ "input": input, "encoding_format": "float" })
+}
+
+/// Guard against a server that ignores the picture (e.g. no projector loaded, or the legacy
+/// `image_data` path): different pictures in one request that all come back with the same vector.
+pub fn check_distinct_images(jpegs: &[Vec<u8>], vecs: &[Vec<f32>]) -> anyhow::Result<()> {
+    let n = vecs.len().min(jpegs.len());
+    let differ = (1..n).any(|i| jpegs[i] != jpegs[0]);
+    if differ && (1..n).all(|i| vecs[i] == vecs[0]) {
+        anyhow::bail!("The search engine returned the same vector for different pictures; it does not read pictures.");
+    }
+    Ok(())
+}
+
 pub fn l2_normalize(v: &mut [f32]) {
     let n: f64 = v.iter().map(|x| (*x as f64) * (*x as f64)).sum::<f64>().sqrt();
     if n > 0.0 {
@@ -239,6 +262,29 @@ mod tests {
         assert_eq!(doc_prompt(Some("Report"), "hello", 6000), "title: Report | text: hello");
         assert_eq!(doc_prompt(Some(" "), "hõõ", 2), "title: none | text: hõ");
         assert_eq!(query_prompt("arve"), "task: search result | query: arve");
+    }
+
+    #[test]
+    fn image_request_shape() {
+        let body = image_embeddings_body(&[vec![0xFF, 0xD8, 0xFF], vec![1, 2, 3]]);
+        assert_eq!(
+            body,
+            serde_json::json!({
+                "input": [
+                    {"content": [{"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,/9j/"}}]},
+                    {"content": [{"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,AQID"}}]}
+                ],
+                "encoding_format": "float"
+            })
+        );
+        // no text prefix for pictures
+        assert!(!body.to_string().contains("task:") && !body.to_string().contains("title:"));
+        let a = vec![vec![1u8], vec![2u8]];
+        assert!(check_distinct_images(&a, &[vec![1.0, 0.0], vec![1.0, 0.0]]).is_err());
+        assert!(check_distinct_images(&a, &[vec![1.0, 0.0], vec![0.0, 1.0]]).is_ok());
+        let three = vec![vec![1u8], vec![2u8], vec![3u8]];
+        assert!(check_distinct_images(&three, &[vec![1.0], vec![1.0], vec![0.5]]).is_ok(), "two alike is fine");
+        assert!(check_distinct_images(&[vec![1u8], vec![1u8]], &[vec![1.0], vec![1.0]]).is_ok(), "same picture twice");
     }
 
     #[test]

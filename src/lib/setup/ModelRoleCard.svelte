@@ -5,6 +5,7 @@
   import { t, formatBytes, modelName, modelDescription } from "$lib/i18n";
   import { fitText, friendlyError, pickFile } from "$lib/settings/ui";
   import DownloadBar from "./DownloadBar.svelte";
+  import ImageSearchToggle from "./ImageSearchToggle.svelte";
   import Icon from "$lib/chat/Icon.svelte";
 
   let { role, onSkip, skipped = false }: { role: ModelRole; onSkip?: () => void; skipped?: boolean } = $props();
@@ -32,6 +33,8 @@
     error = null;
     try {
       await models.startDownload(chosen);
+      // "Search images too": save the choice and fetch the image projector together with the search model
+      if (role === "embed") await models.setImageSearch(models.imageSearchOn, true);
     } catch (e) {
       error = friendlyError(e);
     }
@@ -45,6 +48,7 @@
     try {
       const m = await addModelFromDisk(path, role, copy);
       await models.activate(role, m.path);
+      if (role === "embed") await models.setImageSearch(models.imageSearchOn, false);
     } catch (e) {
       error = friendlyError(e);
     } finally {
@@ -58,6 +62,7 @@
     if (!lm) return;
     try {
       await models.activate(role, lm.path);
+      if (role === "embed") await models.setImageSearch(models.imageSearchOn, true);
     } catch (e) {
       error = friendlyError(e);
     }
@@ -84,6 +89,7 @@
 
   {#if ready}
     {#if activeName}<div class="muted small">{t("models.using", { name: activeName })}</div>{/if}
+    {#if role === "embed"}<ImageSearchToggle downloadOnEnable />{/if}
   {:else if chosen}
     <div class="pick">
       <div class="pick-main">
@@ -113,6 +119,10 @@
 
     {#if dl && dl.state !== "done"}
       <DownloadBar entry={dl} oncancel={() => models.cancel(chosen.id)} />
+    {/if}
+
+    {#if role === "embed" && !skipped}
+      <ImageSearchToggle downloadOnEnable={downloading} pendingWithModel={!downloading} />
     {/if}
 
     {#if !downloading}

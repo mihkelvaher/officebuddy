@@ -12,6 +12,10 @@ export interface Settings {
   uiLanguage: string;
   languages: string[];
   embedModel: string | null;
+  /** image projector file for the embedding model (data-folder-relative or absolute); null = none */
+  embedMmproj: string | null;
+  /** search pictures by meaning too; null = automatic (on when the computer has 12 GB memory or more) */
+  imageSearch: boolean | null;
   chatModel: string | null;
   chatContext: number;
   chatTemperature: number;
@@ -135,6 +139,8 @@ export interface IndexStatus {
   cloudOnly: number;
   /** ISO time: the least recently checked reachable folder */
   lastSynced: string | null;
+  /** pictures waiting to be read for image search (0 when image search is off or not ready) */
+  imagesQueued: number;
 }
 export const indexStatus = () => invoke<IndexStatus>("index_status");
 export const setIndexPaused = (paused: boolean) => invoke<void>("set_index_paused", { paused });
@@ -152,10 +158,13 @@ export interface SearchHit {
   score: number;
   /** text with matches wrapped in «» */
   snippet: string;
-  /** e.g. {"page":3} | {"sheet":"Q1"} | {"slide":2} | {"chunk":4} */
+  /** e.g. {"page":3} | {"sheet":"Q1"} | {"slide":2} | {"chunk":4};
+   *  image hits: {"image":true} for an image file, {"image":"word/media/image1.png"} for a picture inside a docx/pptx */
   locator: Record<string, unknown> | null;
   matchKind: "meaning" | "words" | "both" | "name";
   strong: boolean;
+  /** "image": found by what a picture shows (an image file, or a picture inside the document at `path`) */
+  modality: "text" | "image";
 }
 export const searchFiles = (query: SearchQuery) => invoke<SearchHit[]>("search_files", { query });
 
@@ -201,7 +210,11 @@ export interface CatalogModel {
   fitLabel: string; // "Runs well on this computer"
   recommended: boolean;
   installed: boolean;
+  /** optional image projector that lets this (embedding) model search pictures */
+  mmproj: CatalogCompanion | null;
 }
+/** A companion file downloaded next to a catalog model (e.g. the image projector, mmproj-*.gguf). */
+export interface CatalogCompanion { file: string; sizeBytes: number; sha256: string | null; installed: boolean }
 export const modelCatalog = () => invoke<CatalogModel[]>("model_catalog");
 export interface LocalModel { path: string; fileName: string; sizeBytes: number; role: ModelRole | null; catalogId: string | null; inDataDir: boolean }
 export const listLocalModels = () => invoke<LocalModel[]>("list_local_models");
@@ -209,9 +222,20 @@ export const listLocalModels = () => invoke<LocalModel[]>("list_local_models");
 export const addModelFromDisk = (path: string, role: ModelRole, copy: boolean) =>
   invoke<LocalModel>("add_model_from_disk", { path, role, copy });
 export const setActiveModel = (role: ModelRole, path: string | null) => invoke<void>("set_active_model", { role, path });
+/** Deletes a model file (also an image projector file). */
 export const deleteModel = (path: string) => invoke<void>("delete_model", { path });
 /** Starts a resumable download; progress via "download-progress". Returns download id. */
 export const downloadModel = (catalogId: string) => invoke<string>("download_model", { catalogId });
+/** Downloads the image projector of a catalog (embedding) model. Returns download id "mmproj:<catalogId>";
+ *  progress via "download-progress". When done, sets settings.embedMmproj if none was set and emits "runtime-status". */
+export const downloadMmproj = (catalogId: string) => invoke<string>("download_mmproj", { catalogId });
+/** Register an image projector (.gguf) picked from disk. copy=true copies it into officebuddy_data/models. */
+export const addMmprojFromDisk = (path: string, copy: boolean) => invoke<LocalModel>("add_mmproj_from_disk", { path, copy });
+/** Use this image projector file for image search (null = none). */
+export const setActiveMmproj = (path: string | null) => invoke<void>("set_active_mmproj", { path });
+/** JPEG bytes of a downscaled copy of an image file (longest side ≤ maxPx). Only for image files. */
+export const imageThumbnail = (path: string, maxPx: number) =>
+  invoke<ArrayBuffer>("image_thumbnail", { path, maxPx }).then((b) => new Uint8Array(b));
 export const cancelDownload = (id: string) => invoke<void>("cancel_download", { id });
 export interface DownloadProgress { id: string; label: string; received: number; total: number; state: "running" | "verifying" | "done" | "error" | "cancelled"; error: string | null }
 export const onDownloadProgress = (cb: (p: DownloadProgress) => void) => listen<DownloadProgress>("download-progress", (e) => cb(e.payload));
@@ -219,7 +243,7 @@ export const onDownloadProgress = (cb: (p: DownloadProgress) => void) => listen<
 export interface RuntimeStatus {
   installed: boolean; // llama-server binary present
   version: string | null;
-  variant: string | null; // "macos-arm64-metal" | "win-x64-cpu" | "win-x64-vulkan" | "win-x64-cuda-12.4" | "win-x64-cuda-13.4" | "linux-x64-cpu" | "linux-x64-vulkan" | "custom"
+  variant: string | null; // "macos-arm64-metal" | "win-x64-cpu" | "win-x64-vulkan" | "win-x64-cuda-12.4" | "win-x64-cuda-13.5" | "linux-x64-cpu" | "linux-x64-vulkan" | "custom"
   chat: "stopped" | "starting" | "ready" | "error";
   embed: "stopped" | "starting" | "ready" | "error";
   chatModel: string | null;
@@ -235,6 +259,12 @@ export interface RuntimeStatus {
   acceleration: Acceleration | null;
   /** Set when the graphics card failed to start the AI and the engine switched to the processor. */
   cpuFallback: { variant: string; reason: string; at: string } | null;
+  /** effective image search setting (after the automatic memory-based default) */
+  imageSearch: boolean;
+  /** file name of the configured image projector, if the file exists */
+  mmproj: string | null;
+  /** set when the engine could not load the image projector; text search keeps working */
+  imageError: string | null;
 }
 export type RuntimeBackend = "auto" | "cpu" | "vulkan" | "cuda";
 export const runtimeStatus = () => invoke<RuntimeStatus>("runtime_status");

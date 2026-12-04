@@ -103,6 +103,7 @@
   <div class="statusline">
     {#if indexing.busy}<span class="spinner" aria-hidden="true"></span>{/if}
     <span>{statusText()}</span>
+    {#if status?.imagesQueued}<span class="muted small">· {tn("imgsearch.queued", status.imagesQueued)}</span>{/if}
     {#if status?.current && indexing.busy}<span class="muted small ellipsis" title={status.current}>{basename(status.current)}</span>{/if}
   </div>
   {#if indexing.busy && status?.total}

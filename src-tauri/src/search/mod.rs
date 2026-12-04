@@ -38,6 +38,9 @@ pub struct SearchHit {
     /// "meaning" | "words" | "both" | "name"
     pub match_kind: String,
     pub strong: bool,
+    /// "text" | "image": the hit points at a picture (an image file, or a picture inside the
+    /// document; locator `{"image": true | "<entry>"}`).
+    pub modality: String,
 }
 
 const DEFAULT_LIMIT: usize = 40;
@@ -86,6 +89,9 @@ pub async fn search(state: &AppState, q: SearchQuery) -> anyhow::Result<Vec<Sear
     // Everything below runs on a blocking thread with its own read connection: loading the
     // vector matrix (can take seconds for large indexes) and scoring never hold the main DB
     // mutex that commands and the chat use, and never block the async runtime.
+    // Picture vectors are deleted when image search is switched off; until the cached matrix
+    // reloads they are ignored here.
+    let images = state.llm.image_search_enabled();
     let db_path = state.paths.db();
     let lang = state.lang.clone();
     tauri::async_runtime::spawn_blocking(move || -> anyhow::Result<Vec<SearchHit>> {
@@ -99,7 +105,7 @@ pub async fn search(state: &AppState, q: SearchQuery) -> anyhow::Result<Vec<Sear
                 _ => None,
             };
             let lang = lang.read();
-            run_search(conn, &lang, &q, meaning)
+            run_search_with(conn, &lang, &q, meaning, images)
         })
     })
     .await
@@ -220,6 +226,17 @@ pub(crate) fn run_search(
     q: &SearchQuery,
     meaning: Option<(&[f32], &vectors::Matrix)>,
 ) -> anyhow::Result<Vec<SearchHit>> {
+    run_search_with(conn, lang, q, meaning, true)
+}
+
+/// [`run_search`]; `images` = false ignores picture vectors.
+pub(crate) fn run_search_with(
+    conn: &Connection,
+    lang: &LangRegistry,
+    q: &SearchQuery,
+    meaning: Option<(&[f32], &vectors::Matrix)>,
+    images: bool,
+) -> anyhow::Result<Vec<SearchHit>> {
     let words = query::build_words(lang, &q.text);
     let limit = q.limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT);
     let kw = collect_keyword(conn, &words)?;
@@ -228,8 +245,11 @@ pub(crate) fn run_search(
     // Meaning: best chunk z per file.
     let mut best: HashMap<i64, (f32, i64)> = HashMap::new();
     if let Some((qv, m)) = meaning {
-        let z = fusion::z_scores(&m.scores(qv));
+        let z = fusion::z_scores_by_modality(&m.scores(qv), &m.images);
         for (i, &zi) in z.iter().enumerate() {
+            if !images && m.images.get(i).copied().unwrap_or(false) {
+                continue;
+            }
             let fid = m.file_ids[i];
             let e = best.entry(fid).or_insert((f32::MIN, m.chunk_ids[i]));
             if zi > e.0 {
@@ -290,7 +310,7 @@ pub(crate) fn run_search(
     }
     scored.sort_by(|a, b| b.2.total_cmp(&a.2).then(a.3.cmp(&b.3)).then(a.0.cmp(&b.0)));
 
-    let mut chunk_st = conn.prepare_cached("SELECT text, locator, ord FROM chunks WHERE id = ?1")?;
+    let mut chunk_st = conn.prepare_cached("SELECT text, locator, modality FROM chunks WHERE id = ?1")?;
     let mut hits = Vec::new();
     for (fid, sig, score, _, row) in scored {
         if hits.len() >= limit {
@@ -321,16 +341,17 @@ pub(crate) fn run_search(
         };
         let chunk_row = match chunk {
             Some(c) => chunk_st
-                .query_row([c], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)))
+                .query_row([c], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?, r.get::<_, String>(2)?)))
                 .optional()?,
             None => None,
         };
-        let (snippet, locator) = match chunk_row {
-            Some((text, loc)) => (
+        let (snippet, locator, modality) = match chunk_row {
+            Some((text, loc, modality)) => (
                 snippet::make_snippet(&text, &words, snippet::SNIPPET_CHARS),
                 loc.and_then(|l| serde_json::from_str(&l).ok()),
+                modality,
             ),
-            None => (snippet::make_snippet(&row.path, &words, snippet::SNIPPET_CHARS), None),
+            None => (snippet::make_snippet(&row.path, &words, snippet::SNIPPET_CHARS), None, "text".into()),
         };
         hits.push(SearchHit {
             path: row.path,
@@ -341,6 +362,7 @@ pub(crate) fn run_search(
             locator,
             match_kind: match_kind.into(),
             strong: false,
+            modality,
         });
     }
     let flags = fusion::strong_flags(&hits.iter().map(|h| h.score).collect::<Vec<_>>());

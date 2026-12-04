@@ -28,6 +28,8 @@ pub struct Matrix {
     pub dims: usize,
     pub chunk_ids: Vec<i64>,
     pub file_ids: Vec<i64>,
+    /// Row is a picture (modality 'image'); its scores are standardized separately.
+    pub images: Vec<bool>,
     data: Vec<f16>,
 }
 
@@ -59,12 +61,20 @@ impl Matrix {
         self.chunk_ids.is_empty()
     }
 
+    /// Mark rows as pictures (tests).
+    pub fn with_images(mut self, images: Vec<bool>) -> Self {
+        assert_eq!(images.len(), self.chunk_ids.len());
+        self.images = images;
+        self
+    }
+
     pub fn from_rows(dims: usize, rows: Vec<(i64, i64, Vec<f32>)>) -> Self {
-        let mut m = Matrix { dims, chunk_ids: vec![], file_ids: vec![], data: vec![] };
+        let mut m = Matrix { dims, chunk_ids: vec![], file_ids: vec![], images: vec![], data: vec![] };
         for (c, f, v) in rows {
             if v.len() == dims {
                 m.chunk_ids.push(c);
                 m.file_ids.push(f);
+                m.images.push(false);
                 m.data.extend(v.into_iter().map(f16::from_f32));
             }
         }
@@ -74,11 +84,11 @@ impl Matrix {
     /// Load all embeddings of the current model.
     pub fn load(conn: &Connection, fingerprint: &str) -> anyhow::Result<Self> {
         let mut st = conn.prepare(
-            "SELECT id, file_id, embedding FROM chunks
+            "SELECT id, file_id, embedding, modality = 'image' FROM chunks
              WHERE embedding IS NOT NULL AND embed_model = ?1 ORDER BY id",
         )?;
         let mut rows = st.query([fingerprint])?;
-        let mut m = Matrix { dims: 0, chunk_ids: vec![], file_ids: vec![], data: vec![] };
+        let mut m = Matrix { dims: 0, chunk_ids: vec![], file_ids: vec![], images: vec![], data: vec![] };
         while let Some(r) = rows.next()? {
             let blob = r.get_ref(2)?.as_blob()?;
             if blob.len() < 4 || blob.len() % 2 != 0 {
@@ -92,6 +102,7 @@ impl Matrix {
             }
             m.chunk_ids.push(r.get(0)?);
             m.file_ids.push(r.get(1)?);
+            m.images.push(r.get::<_, bool>(3)?);
             m.data.extend(blob.chunks_exact(2).map(|c| f16::from_le_bytes([c[0], c[1]])));
         }
         m.data.shrink_to_fit();

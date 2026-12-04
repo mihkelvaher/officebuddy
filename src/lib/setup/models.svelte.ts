@@ -1,6 +1,9 @@
 // Models, AI engine (runtime) and downloads — shared by Onboarding and Settings › Models. OWNER: workstream E2.
 import {
+  addMmprojFromDisk,
   cancelDownload,
+  deleteModel,
+  downloadMmproj,
   downloadModel,
   hardwareInfo,
   installRuntime,
@@ -9,6 +12,7 @@ import {
   onDownloadProgress,
   onRuntimeStatus,
   runtimeStatus,
+  setActiveMmproj,
   setActiveModel,
   setRuntimeBackend,
   type CatalogModel,
@@ -23,7 +27,7 @@ import { settingsStore } from "$lib/settings/settings.svelte";
 import { friendlyError } from "$lib/settings/ui";
 
 export interface DownloadEntry extends DownloadProgress {
-  /** catalog id, or "runtime" for the AI engine */
+  /** catalog id, "runtime" for the AI engine, or "mmproj:<catalogId>" for an image projector */
   key: string | null;
   role: ModelRole | null;
   /** bytes per second (smoothed) */
@@ -35,6 +39,10 @@ export interface DownloadEntry extends DownloadProgress {
 }
 
 export const RUNTIME_KEY = "runtime";
+/** Download key of a catalog model's image projector (same as the backend's download id). */
+export const mmprojKey = (catalogId: string) => `mmproj:${catalogId}`;
+/** Image search is on by default on computers with at least this much memory. */
+export const IMAGE_SEARCH_MIN_RAM_GB = 12;
 
 class ModelsStore {
   hardware = $state<Hardware | null>(null);
@@ -129,6 +137,77 @@ class ModelsStore {
   /** Is any model of this role ready to use (installed and active)? */
   roleReady(role: ModelRole): boolean {
     return !!this.activePath(role) || this.local.some((l) => l.role === role && this.isActive(l, role));
+  }
+
+  // ── image search (image projector of the embedding model) ──
+
+  /** Effective "Search images too" setting: the user's choice, else on with 12 GB memory or more. */
+  get imageSearchOn(): boolean {
+    const v = settingsStore.value.imageSearch;
+    if (v !== null && v !== undefined) return v;
+    if (this.hardware) return this.hardware.ramGb >= IMAGE_SEARCH_MIN_RAM_GB;
+    return this.runtime?.imageSearch ?? false;
+  }
+
+  /** Catalog model that offers the image projector (prefers the active search model). */
+  get mmprojModel(): CatalogModel | null {
+    const withProj = this.catalog.filter((m) => m.role === "embed" && m.mmproj);
+    const active = this.activePath("embed");
+    const own = active ? withProj.find((m) => this.localFor(m.id)?.path === active || active === m.file || active.endsWith("/" + m.file) || active.endsWith("\\" + m.file)) : undefined;
+    return own ?? withProj[0] ?? null;
+  }
+
+  /** Is an image projector configured and on disk? */
+  get mmprojInstalled(): boolean {
+    return !!this.runtime?.mmproj || (!!this.mmprojModel?.mmproj?.installed && !!settingsStore.value.embedMmproj);
+  }
+
+  /** The projector file as a local model entry (for removing it), if listed. */
+  get mmprojLocal(): LocalModel | null {
+    const names = [this.mmprojModel?.mmproj?.file, this.runtime?.mmproj].filter(Boolean) as string[];
+    const active = settingsStore.value.embedMmproj;
+    const isActive = (l: LocalModel) =>
+      !!active && (l.path === active || active === l.fileName || active.endsWith("/" + l.fileName) || active.endsWith("\\" + l.fileName));
+    return this.local.find((l) => this.isMmprojFile(l) && (names.includes(l.fileName) || isActive(l))) ?? null;
+  }
+
+  /** Is this local file an image projector (not a model of its own)? */
+  isMmprojFile(m: LocalModel): boolean {
+    if (/mmproj/i.test(m.fileName)) return true;
+    return this.catalog.some((c) => c.mmproj?.file === m.fileName);
+  }
+
+  async startMmprojDownload(model: CatalogModel): Promise<void> {
+    if (!model.mmproj) return;
+    this.ensureListening();
+    const id = await downloadMmproj(model.id);
+    this.register(id, mmprojKey(model.id), null, model.mmproj.file, model.mmproj.sizeBytes);
+  }
+
+  /** Save the "Search images too" choice; with download=true also fetch the projector if it is missing. */
+  async setImageSearch(on: boolean, download = false): Promise<void> {
+    await settingsStore.update({ imageSearch: on });
+    const m = this.mmprojModel;
+    if (on && download && m && !this.mmprojInstalled && !this.isDownloading(mmprojKey(m.id))) await this.startMmprojDownload(m);
+  }
+
+  /** Use an image projector file picked from disk. */
+  async addMmprojFromDisk(path: string, copy: boolean): Promise<void> {
+    const lm = await addMmprojFromDisk(path, copy);
+    await setActiveMmproj(lm.path);
+    await this.afterMmprojChange();
+  }
+
+  /** Stop using and delete the image projector file. */
+  async removeMmproj(): Promise<void> {
+    const path = this.mmprojLocal?.path ?? settingsStore.value.embedMmproj;
+    await setActiveMmproj(null);
+    if (path) await deleteModel(path);
+    await this.afterMmprojChange();
+  }
+
+  private async afterMmprojChange(): Promise<void> {
+    await Promise.all([settingsStore.load(true), this.refreshCatalog(), this.refreshLocal(), this.refreshRuntime()]);
   }
 
   download(key: string): DownloadEntry | null {
@@ -229,6 +308,11 @@ class ModelsStore {
     if (d.key === RUNTIME_KEY) {
       // A different build changes the acceleration (and so the model fit labels).
       await Promise.all([this.refreshRuntime(), this.loadHardware(true).then(() => this.refreshCatalog())]);
+      return;
+    }
+    if (d.key?.startsWith("mmproj:")) {
+      // backend sets settings.embedMmproj (if none was set) and restarts the search helper
+      await this.afterMmprojChange();
       return;
     }
     await Promise.all([this.refreshLocal(), this.refreshCatalog()]);

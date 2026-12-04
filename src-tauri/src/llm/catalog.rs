@@ -44,6 +44,24 @@ impl Fit {
     }
 }
 
+/// An optional extra file that comes with a model (the image projector of the embedding model).
+pub struct Companion {
+    pub file: &'static str,
+    pub size_bytes: u64,
+    pub sha256: Option<&'static str>,
+}
+
+/// Image projector for EmbeddingGemma 2: vision (+ audio) encoder, needed to embed pictures.
+/// From https://huggingface.co/api/models/ggml-org/embeddinggemma-2-GGUF/tree/main (LFS oid/size).
+pub const EMBEDDINGGEMMA2_MMPROJ: Companion = Companion {
+    file: "mmproj-embeddinggemma-2-Q8_0.gguf",
+    size_bytes: 554_821_056,
+    sha256: Some("0531309472a6bc6f4b146c3736eee7795ec9db1903c25490d3c937490cef6dd8"),
+};
+
+/// Memory the image projector adds while the search model runs (~0.9 GB of Q8 weights).
+pub const MMPROJ_EXTRA_GB: f64 = 1.0;
+
 /// Static catalog entry.
 pub struct Entry {
     pub id: &'static str,
@@ -59,6 +77,8 @@ pub struct Entry {
     pub sha256: Option<&'static str>,
     /// Default pick for the role when nothing better is recommended.
     pub default: bool,
+    /// Optional image projector (`--mmproj`) for "Search images too".
+    pub mmproj: Option<Companion>,
 }
 
 pub const CATALOG: &[Entry] = &[
@@ -74,6 +94,7 @@ pub const CATALOG: &[Entry] = &[
         size_bytes: 2_620_000_000, // approximate
         sha256: None,
         default: true,
+        mmproj: None,
     },
     Entry {
         id: "gemma-4-e4b-q4",
@@ -87,6 +108,7 @@ pub const CATALOG: &[Entry] = &[
         size_bytes: 4_980_000_000, // approximate
         sha256: None,
         default: false,
+        mmproj: None,
     },
     Entry {
         id: "embeddinggemma-2-q8",
@@ -100,6 +122,7 @@ pub const CATALOG: &[Entry] = &[
         size_bytes: 309_855_456,
         sha256: Some("2188ac1deca4b77dffefd603c2776a9d76d9d74ec01841392982ebb840b09135"),
         default: true,
+        mmproj: Some(EMBEDDINGGEMMA2_MMPROJ),
     },
     Entry {
         id: "embeddinggemma-2-q4-lite",
@@ -113,6 +136,7 @@ pub const CATALOG: &[Entry] = &[
         size_bytes: 176_000_000, // approximate
         sha256: None,
         default: false,
+        mmproj: None,
     },
 ];
 
@@ -125,7 +149,23 @@ pub fn find_by_file(file_name: &str) -> Option<&'static Entry> {
 }
 
 pub fn download_url(e: &Entry) -> String {
-    format!("https://huggingface.co/{}/resolve/main/{}", e.repo, e.file)
+    file_url(e, e.file)
+}
+
+/// Download URL of another file in the entry's repository (e.g. its image projector).
+pub fn file_url(e: &Entry, file: &str) -> String {
+    format!("https://huggingface.co/{}/resolve/main/{}", e.repo, file)
+}
+
+/// The catalog entry whose image projector has this file name.
+pub fn find_by_mmproj_file(file_name: &str) -> Option<&'static Entry> {
+    CATALOG.iter().find(|e| e.mmproj.as_ref().is_some_and(|m| m.file.eq_ignore_ascii_case(file_name)))
+}
+
+/// Is this file name an image projector (`mmproj*.gguf`)?
+pub fn is_mmproj_name(file_name: &str) -> bool {
+    let n = file_name.to_ascii_lowercase();
+    n.starts_with("mmproj") && n.ends_with(".gguf")
 }
 
 const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
@@ -160,6 +200,15 @@ pub fn fit(size_bytes: u64, ram_gb: f64, unified: bool, accelerated: bool) -> Fi
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct CatalogCompanion {
+    pub file: String,
+    pub size_bytes: u64,
+    pub sha256: Option<String>,
+    pub installed: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct CatalogModel {
     pub id: String,
     pub role: ModelRole,
@@ -175,6 +224,7 @@ pub struct CatalogModel {
     pub fit_label: String,
     pub recommended: bool,
     pub installed: bool,
+    pub mmproj: Option<CatalogCompanion>,
 }
 
 /// Catalog id recommended for this hardware and role.
@@ -220,6 +270,12 @@ pub fn build(hw: &Hardware, models_dir: &Path) -> Vec<CatalogModel> {
                 fit_label: f.label().into(),
                 recommended: recommend(e.role, hw.ram_gb, unified, accelerated) == e.id,
                 installed: models_dir.join(e.file).is_file(),
+                mmproj: e.mmproj.as_ref().map(|m| CatalogCompanion {
+                    file: m.file.into(),
+                    size_bytes: m.size_bytes,
+                    sha256: m.sha256.map(String::from),
+                    installed: models_dir.join(m.file).is_file(),
+                }),
             }
         })
         .collect()
@@ -300,5 +356,15 @@ mod tests {
             download_url(find("embeddinggemma-2-q8").unwrap()),
             "https://huggingface.co/ggml-org/embeddinggemma-2-GGUF/resolve/main/embeddinggemma-2-Q8_0.gguf"
         );
+        let e = find("embeddinggemma-2-q8").unwrap();
+        let m = e.mmproj.as_ref().unwrap();
+        assert_eq!(
+            file_url(e, m.file),
+            "https://huggingface.co/ggml-org/embeddinggemma-2-GGUF/resolve/main/mmproj-embeddinggemma-2-Q8_0.gguf"
+        );
+        assert!(m.sha256.is_some_and(|h| h.len() == 64) && !m.file.contains("F16"));
+        assert!(is_mmproj_name(m.file) && !is_mmproj_name(e.file));
+        assert_eq!(find_by_mmproj_file("MMPROJ-embeddinggemma-2-Q8_0.gguf").unwrap().id, e.id);
+        assert!(CATALOG.iter().filter(|e| e.role == ModelRole::Chat).all(|e| e.mmproj.is_none()));
     }
 }

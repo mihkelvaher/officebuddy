@@ -19,7 +19,7 @@ Everything in one data folder (`paths.rs`): `~/Library/Application Support/Offic
 
 | Path | Content |
 |---|---|
-| `officebuddy.sqlite` | roots, files, chunks (+f16 embeddings), FTS5, conversations, messages, memories, glossary, versions |
+| `officebuddy.sqlite` | roots, files, chunks (text or picture, +f16 embeddings), FTS5, conversations, messages, memories, glossary, versions |
 | `settings.json` | user settings |
 | `models/` | GGUF models (downloaded or chosen from disk) |
 | `runtime/` | llama.cpp `llama-server` binaries for this platform |
@@ -48,13 +48,59 @@ runtime status reports it as ready.
 | `paths`, `db`, `settings`, `state`, `error` | core |
 | `fs_ops` | file tree listing, create/rename/move/copy/duplicate/trash, reveal, read/write files |
 | `extract` | text extraction per format → `Vec<Chunk>` with locators (page/sheet/slide) |
+| `imaging` | pictures for image search: size limits, decode → downscale → JPEG, pictures inside docx/pptx, thumbnails |
 | `lang` | language modules: normalization/stemming/lemmatization (`LanguageModule` trait), Estonian first |
 | `indexer` | crawl roots, watch changes (notify), extract → chunk → FTS → embed, throttled background worker |
-| `search` | hybrid search: FTS5 BM25 (raw + normalized) + vector cosine, RRF fusion, snippets |
+| `search` | hybrid search: FTS5 BM25 (raw + normalized) + vector cosine (text and pictures), DigUp z-score fusion, snippets |
 | `llm` | hardware detection, model catalog/recommendations, downloads, `llama-server` sidecar lifecycle (lazy start, idle unload), embeddings + chat API |
 | `chat` | conversations store, agent loop with small tool set, edit proposals, memory + glossary injection, semantic history search |
 | `versions` | snapshot on save / before AI edits, list, restore, prune |
 | `docs` | office document load/save models for the editor (docx paragraphs, xlsx cells) |
+
+## Models and the AI engine
+
+- **Engine:** llama.cpp `llama-server`, pinned to `LLAMA_CPP_TAG` (b12870) in `llm/runtime.rs` with
+  the SHA-256 and size of every release asset (CUDA builds plus their `cudart` archives). The build
+  is chosen per computer (`hardware::choose_variant`); a GPU build that fails falls back to CPU.
+  An engine installed with an older pin keeps running; reinstalling picks up the new pin.
+- **Catalog** (`llm/catalog.rs`): chat (Gemma 4 E2B / E4B) and embedding (EmbeddingGemma 2 Q8_0,
+  Lite Q4) models, downloaded with the resumable, SHA-checked downloader. The EmbeddingGemma 2
+  entry has an optional companion, the image projector `mmproj-embeddinggemma-2-Q8_0.gguf`
+  (555 MB, ~0.9 GB of weights in memory), downloaded the same way (`download_mmproj`, id
+  `mmproj:<catalog id>`) or chosen from disk (`add_mmproj_from_disk`); stored as
+  `settings.embedMmproj`.
+- **Embedding server:** text only: `--embedding --pooling mean -c 8192 -b 2048 -ub 2048
+  --parallel 4`. With "Search images too" on and the projector present: `--mmproj <file>
+  --image-max-tokens 280 -ub 2048 -b 2048 -c 2048 -np 1` (non-causal model: a whole input must
+  fit one micro-batch). If the server can't start with the projector it is restarted text-only and
+  `RuntimeStatus.imageError` is set (until the projector or the setting changes).
+- **Prompts** (EmbeddingGemma 2): queries `task: search result | query: …`, documents
+  `title: … | text: …`, pictures no prefix. Changing a prefix invalidates every stored text vector
+  (bump the fingerprint so they are re-embedded).
+- **Pictures** are sent to `POST /v1/embeddings` as OpenAI content parts:
+  `{"input":[{"content":[{"type":"image_url","image_url":{"url":"data:image/jpeg;base64,…"}}]}]}`,
+  decoded, shrunk to ≤ 1024 px on the long side and re-encoded as JPEG in Rust (`imaging.rs`,
+  `image` crate with jpeg/png/webp/gif/bmp/tiff only). `/embedding` with `image_data` is not used:
+  it silently returns text-only vectors. A batch of different pictures that all come back with
+  the same vector is rejected for the same reason.
+
+## Search
+
+Hybrid, DigUp-style (`search/`): FTS5 keyword search (raw + language-normalized text + file
+name) and brute-force cosine over all stored vectors, fused by z-score + word coverage
+(`search/fusion.rs`, not RRF). A file qualifies when its best chunk's meaning z ≥ 2 or at least
+half of the query words are found.
+
+**Image search** ("Search images too", setting `imageSearch`; `null` = on with ≥ 12 GB memory):
+
+| | |
+|---|---|
+| What is indexed | Image files (jpg/jpeg/png/webp/gif/bmp/tif/tiff) are always indexed by name. One picture chunk (`chunks.modality = 'image'`, schema v4, empty text, locator `{"image":true}`) per image file of 64 px … 40 MP and ≤ 30 MB. Word/PowerPoint files also get up to 10 picture chunks for pictures in `word/media` / `ppt/media` of at least 200 × 200 px (locator `{"image":"word/media/image1.png"}`; the hit opens the document). |
+| Not indexed | HEIC/HEIF (needs libheif, a new native dependency: skipped, not even by name). Scanned PDFs: future work (pages would have to be rasterized and sent as pictures, or OCR'd). Pictures in xlsx/odt/odp and in docx/pptx indexed before this change (until the file changes or "Rebuild"). |
+| When | Picture chunks are created by the text phase whether image search is on or not; vectors are made after text vectors, in batches of 4, with the indexer's throttle and backlog order (newest first). Cloud-only files are never read (a file that became cloud-only is set to `cloud` and re-read when downloaded). |
+| Toggle | Off: all picture vectors are deleted (also at start if it was switched off). On: existing pictures are embedded in the background. `IndexStatus.imagesQueued` counts the waiting pictures. |
+| Ranking | Cosines are z-scored **per modality** (`fusion::z_scores_by_modality`): text→picture cosines run much lower (~0.73) than text→text, so pictures are standardized among pictures before the usual fusion. With very few pictures (< ~6) a picture can't reach z ≥ 2 and is found by name only. |
+| Results | `SearchHit.modality = "image"`; the search panel shows a thumbnail (`image_thumbnail`, never for cloud-only files) and opens the image viewer; the chat tool `search_files` lists `[image] path`. |
 
 ## Keeping the index fresh
 
@@ -74,7 +120,7 @@ Everything is diffed by path + size + mtime (stat only; nothing is read unless i
 | Locked files (Windows sharing/lock violation) | Status `locked`, retried every 2 min instead of being marked unreadable. Other read failures are `error` and retried when the file changes or on "Rebuild". |
 | Renames / moves | A vanished and a new file in the same batch with equal size + mtime + type and the same name or folder are treated as a move: the row is re-pointed, text and vectors are kept (only FTS name rows are rebuilt). Ambiguous matches and moves between two roots are re-read. No content hash is computed. |
 | Nested / overlapping roots, links | Adding a folder inside a root returns that root; adding a parent absorbs the child roots' files. Paths are canonicalized; symlinks/junctions inside roots are not followed (no loops, no duplicates). |
-| Embedding model installed later / changed | `text` files are embedded in the background once a model is configured; a different model fingerprint clears all vectors and re-embeds (no stale vectors of other dimensions are used). |
+| Embedding model installed later / changed | `text` files are embedded in the background once a model is configured; a different model fingerprint clears all vectors (text and pictures) and re-embeds (no stale vectors of other dimensions are used). |
 | Priority | Pending files are read newest-mtime first, so files just saved are read before an old backlog; watcher changes are handled before the backlog. |
 | Very large folders | Startup walk is stat-only; one watcher per root (macOS FSEvents and Windows handle one root recursively). On Linux a recursive inotify watch needs one watch per folder (`fs.inotify.max_user_watches`) — not a target platform. |
 
@@ -109,7 +155,8 @@ See `docs/DECISIONS.md` for open questions.
 - `cargo test --offline --test e2e` — end-to-end without a window (`src-tauri/tests/`): headless
   `AppState::open(paths, None)` with the real indexer thread, generated docx/xlsx/pptx/csv/md/txt
   files, versions/fs_ops/write_cells, and the chat agent loop + semantic search against a fake
-  OpenAI-compatible server (scripted SSE chat, bag-of-words embeddings). `OFFICEBUDDY_TEST_TRASH=1`
+  OpenAI-compatible server (scripted SSE chat, bag-of-words embeddings; pictures sent as content
+  parts are embedded as the word for their dominant color, so "red" finds a red picture). `OFFICEBUDDY_TEST_TRASH=1`
   also exercises moving a file to the real OS trash.
 
 ### Live-window smoke check (dev)

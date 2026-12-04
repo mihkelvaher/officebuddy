@@ -218,6 +218,52 @@ pub fn fake_embedding(text: &str) -> Vec<f32> {
     v
 }
 
+/// Word a picture "means" for the fake model: its dominant color ("red", "green", "blue") or
+/// "gray<blue level>". A text query with that word gets the same vector as the picture.
+pub fn fake_picture_word(bytes: &[u8]) -> String {
+    let Ok(img) = image::load_from_memory(bytes) else { return "unreadable".into() };
+    let rgb = img.into_rgb8();
+    let n = (rgb.width() * rgb.height()).max(1) as f64;
+    let mut sum = [0f64; 3];
+    for p in rgb.pixels() {
+        for c in 0..3 {
+            sum[c] += p[c] as f64;
+        }
+    }
+    let [r, g, b] = sum.map(|x| x / n);
+    let word = if r > g + 60.0 && r > b + 60.0 {
+        "red"
+    } else if g > r + 60.0 && g > b + 60.0 {
+        "green"
+    } else if b > r + 60.0 && b > g + 60.0 {
+        "blue"
+    } else {
+        return format!("gray{}", b.round() as u32); // distinct grays mean different things
+    };
+    word.into()
+}
+
+/// PNG of one color.
+pub fn png(w: u32, h: u32, rgb: [u8; 3]) -> Vec<u8> {
+    let img = image::RgbImage::from_pixel(w, h, image::Rgb(rgb));
+    let mut out = Vec::new();
+    image::DynamicImage::ImageRgb8(img).write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png).unwrap();
+    out
+}
+
+/// Word document with one paragraph and one embedded picture (`word/media/image1.png`).
+pub fn docx_with_picture(paragraph: &str, picture: &[u8]) -> Vec<u8> {
+    let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    let opts = zip::write::SimpleFileOptions::default();
+    zip.start_file("[Content_Types].xml", opts).unwrap();
+    zip.write_all(b"<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"/>").unwrap();
+    zip.start_file("word/document.xml", opts).unwrap();
+    zip.write_all(format!("<w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\"><w:body><w:p><w:r><w:t>{}</w:t></w:r></w:p></w:body></w:document>", esc(paragraph)).as_bytes()).unwrap();
+    zip.start_file("word/media/image1.png", opts).unwrap();
+    zip.write_all(picture).unwrap();
+    zip.finish().unwrap().into_inner()
+}
+
 /// One scripted streaming answer: the JSON `data:` payloads to send (then `[DONE]`).
 pub type Script = Vec<Value>;
 
@@ -249,6 +295,8 @@ struct Shared {
     scripts: VecDeque<Script>,
     chat_requests: Vec<Value>,
     embed_inputs: Vec<String>,
+    /// Raw `input` items that were not plain strings (content parts).
+    image_inputs: Vec<Value>,
 }
 
 pub struct FakeLlm {
@@ -281,6 +329,9 @@ impl FakeLlm {
     pub fn embed_inputs(&self) -> Vec<String> {
         self.shared.lock().embed_inputs.clone()
     }
+    pub fn image_inputs(&self) -> Vec<Value> {
+        self.shared.lock().image_inputs.clone()
+    }
 }
 
 fn handle(mut stream: TcpStream, sh: &Mutex<Shared>) -> std::io::Result<()> {
@@ -310,16 +361,35 @@ fn handle(mut stream: TcpStream, sh: &Mutex<Shared>) -> std::io::Result<()> {
         ("GET", "/health") => respond(&mut stream, "200 OK", "application/json", "{\"status\":\"ok\"}")?,
         ("POST", "/v1/embeddings") => {
             let v: Value = serde_json::from_slice(&body).unwrap_or_default();
-            let inputs: Vec<String> = match &v["input"] {
-                Value::Array(a) => a.iter().map(|x| x.as_str().unwrap_or("").to_string()).collect(),
-                Value::String(s) => vec![s.clone()],
+            let items: Vec<Value> = match &v["input"] {
+                Value::Array(a) => a.clone(),
+                Value::String(s) => vec![Value::String(s.clone())],
                 _ => vec![],
             };
+            // Like llama-server: a string is text; {"content":[{"type":"image_url",...}]} is
+            // a picture (data URL), embedded as the word for its dominant color.
+            let mut inputs = Vec::new();
+            for item in &items {
+                match item {
+                    Value::String(s) => inputs.push(s.clone()),
+                    other => {
+                        sh.lock().image_inputs.push(other.clone());
+                        let url = other.pointer("/content/0/image_url/url").and_then(Value::as_str).unwrap_or("");
+                        let b64 = url.strip_prefix("data:image/jpeg;base64,").unwrap_or("");
+                        use base64::Engine;
+                        let bytes = base64::engine::general_purpose::STANDARD.decode(b64).unwrap_or_default();
+                        inputs.push(format!("[image:{}]", fake_picture_word(&bytes)));
+                    }
+                }
+            }
             sh.lock().embed_inputs.extend(inputs.iter().cloned());
             let data: Vec<Value> = inputs
                 .iter()
                 .enumerate()
-                .map(|(i, t)| json!({"object":"embedding","index":i,"embedding":fake_embedding(t)}))
+                .map(|(i, t)| {
+                    let text = t.strip_prefix("[image:").and_then(|w| w.strip_suffix(']')).unwrap_or(t);
+                    json!({"object":"embedding","index":i,"embedding":fake_embedding(text)})
+                })
                 .collect();
             let out = json!({"object":"list","data":data,"model":"fake","usage":{"prompt_tokens":0,"total_tokens":0}});
             respond(&mut stream, "200 OK", "application/json", &out.to_string())?

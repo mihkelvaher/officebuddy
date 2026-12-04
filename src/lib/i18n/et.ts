@@ -37,6 +37,7 @@ export const et: Record<string, string> = {
   "loc.sheet": "leht {name}",
   "loc.slide": "slaid {n}",
   "loc.line": "rida {n}",
+  "loc.picture": "pilt",
 
   // chat
   "chat.title": "Assistent",
@@ -169,6 +170,7 @@ export const et: Record<string, string> = {
   "search.status.paused": "Failide lugemine on peatatud.",
   "search.status.waitingModel": "Otsin sõnade järgi. Sisu järgi otsing hakkab tööle, kui selle abimudel on alla laaditud.",
   "search.status.wordsOnly": "Otsin ainult sõnade järgi (sisu järgi otsing pole seadistatud).",
+  "search.pictureInDoc": "Pilt selles dokumendis",
 
   // index status badge
   "badge.unknown": "Otsing",
@@ -271,6 +273,23 @@ export const et: Record<string, string> = {
   "models.creativity.precise": "Täpne ja etteaimatav",
   "models.creativity.balanced": "Tasakaalus",
   "models.creativity.creative": "Loomingulisem, vähem etteaimatav",
+  "models.imageProjector": "piltide otsingu fail",
+
+  // image search (optional image projector of the search model)
+  "imgsearch.toggle": "Otsi ka pilte",
+  "imgsearch.why": "Leiab fotod ning Wordi ja PowerPointi failides olevad pildid selle järgi, mis neil on — näiteks „koer rannas“.",
+  "imgsearch.cost": "Laadib alla veel {size} ja kasutab umbes 1 GB rohkem mälu. Soovitatav, kui arvutil on vähemalt 12 GB mälu.",
+  "imgsearch.thisComputer": "Selles arvutis on {gb} GB mälu.",
+  "imgsearch.withModel": "Laaditakse alla koos otsingumudeliga.",
+  "imgsearch.ready": "Piltide otsing on valmis.",
+  "imgsearch.notInstalled": "Piltide otsingu faili pole veel alla laaditud.",
+  "imgsearch.download": "Laadi alla ({size})",
+  "imgsearch.fromDisk": "Vali arvutist…",
+  "imgsearch.fileFilter": "Piltide otsingu fail (.gguf)",
+  "imgsearch.removeConfirm": "Kas eemaldan piltide otsingu faili? See vabastab {size}. Pilte ei leita enne, kui laadid selle uuesti alla.",
+  "imgsearch.error": "Pilte ei saa praegu otsida — piltide abiline ei käivitunud. Teksti järgi otsing töötab edasi.",
+  "imgsearch.queued.one": "1 pilt ootab lugemist",
+  "imgsearch.queued.other": "{n} pilti ootab lugemist",
 
   // onboarding
   "onb.title": "Tere tulemast OfficeBuddysse",

@@ -9,8 +9,10 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
-/// Pinned llama.cpp release. EmbeddingGemma 2 needs >= b11452.
-pub const LLAMA_CPP_TAG: &str = "b11461";
+/// Pinned llama.cpp release. EmbeddingGemma 2 needs >= b11452; image embeddings through
+/// `/v1/embeddings` content parts and the pooled-embedding memory / flash-attention fixes need
+/// >= b11619 (docs/research/multimodal-embeddings.md).
+pub const LLAMA_CPP_TAG: &str = "b12870";
 
 pub use super::hardware::variants::{
     LINUX_CPU as VARIANT_LINUX_CPU, LINUX_VULKAN as VARIANT_LINUX_VULKAN, MACOS_ARM64 as VARIANT_MACOS_ARM64,
@@ -47,7 +49,7 @@ pub struct RuntimeAsset {
     pub variant: &'static str,
     /// Platform part of the asset name: `llama-<tag>-bin-<platform>.<ext>`.
     pub platform: &'static str,
-    /// "zip" (Windows) or "tar.gz" (macOS / Linux; b11461 ships no .zip for them).
+    /// "zip" (Windows) or "tar.gz" (macOS / Linux; releases ship no .zip for them).
     pub ext: &'static str,
     /// SHA-256 of the archive for [`LLAMA_CPP_TAG`] (GitHub release asset `digest`). When Some,
     /// the download is verified.
@@ -64,47 +66,47 @@ impl RuntimeAsset {
     }
 }
 
-// SHA-256 and sizes from https://api.github.com/repos/ggml-org/llama.cpp/releases/tags/b11461
+// SHA-256 and sizes from https://api.github.com/repos/ggml-org/llama.cpp/releases/tags/b12870
 // (asset `digest` / `size`). Update all of them whenever LLAMA_CPP_TAG changes.
 pub const RUNTIME_ASSETS: &[RuntimeAsset] = &[
     RuntimeAsset {
         variant: VARIANT_MACOS_ARM64,
         platform: "macos-arm64",
         ext: "tar.gz",
-        sha256: Some("6cbf2bcbfe616e9e14f1e326fe34d15fbe127846ad4275f076b36694101ff2c1"),
-        size: 12_007_683,
+        sha256: Some("1851d7467a18c632bf720b7c99b2d32f181c51be6210e33e03ed6db8e8063660"),
+        size: 16_968_473,
         extra: None,
     },
     RuntimeAsset {
         variant: VARIANT_MACOS_X64,
         platform: "macos-x64",
         ext: "tar.gz",
-        sha256: Some("a7a535031f6d54418ff8f34f29cdc53d5aa3bce3a5225ed19088b136a74ee1d5"),
-        size: 11_525_318,
+        sha256: Some("ab8b07000f395e02469dea9b842629492e839b943dd105bfe07ef49c03b2781e"),
+        size: 12_700_844,
         extra: None,
     },
     RuntimeAsset {
         variant: VARIANT_WIN_CPU,
         platform: "win-cpu-x64",
         ext: "zip",
-        sha256: Some("e283199134e74405a3684cfaa3911708ca7d051a8c2a8dcb10b3dfa1678913c3"),
-        size: 19_437_105,
+        sha256: Some("438a0cd2fb300cc5c98ca9297b7be1f28a9325580ba4aed303b26ee3dc7c1332"),
+        size: 25_420_815,
         extra: None,
     },
     RuntimeAsset {
         variant: VARIANT_WIN_VULKAN,
         platform: "win-vulkan-x64",
         ext: "zip",
-        sha256: Some("6b9ca8ad3e43ac3e166d1997875709e4547214bb5bf1c2ebfdd17a2350a8380c"),
-        size: 33_377_638,
+        sha256: Some("7f24623bb33948e04ca9310343cb9da4bc7c4a46e3993a58ff011d02ff201ed0"),
+        size: 39_466_617,
         extra: None,
     },
     RuntimeAsset {
         variant: VARIANT_WIN_CUDA12,
         platform: "win-cuda-12.4-x64",
         ext: "zip",
-        sha256: Some("bce20c3417ffe3f4d81b837c3c0b0a77f409d43afe0012870b89ad6a0c79b021"),
-        size: 264_528_471,
+        sha256: Some("6e10f9c3f24e74c0d768f1a96f03daabcb01fd73b919c9475dd920deab7fb4f8"),
+        size: 371_683_528,
         extra: Some(ExtraAsset {
             name: "cudart-llama-bin-win-cuda-12.4-x64.zip",
             sha256: "8c79a9b226de4b3cacfd1f83d24f962d0773be79f1e7b75c6af4ded7e32ae1d6",
@@ -113,30 +115,30 @@ pub const RUNTIME_ASSETS: &[RuntimeAsset] = &[
     },
     RuntimeAsset {
         variant: VARIANT_WIN_CUDA13,
-        platform: "win-cuda-13.4-x64",
+        platform: "win-cuda-13.5-x64",
         ext: "zip",
-        sha256: Some("62c91b76abe5a704304eb1d2a5041944953d438c1b1d9f6b56261ea36b0461cf"),
-        size: 153_137_923,
+        sha256: Some("548cae57a5f267d143741d61dee3058560422c898c1fa3eda2af99258d2a61d4"),
+        size: 232_587_873,
         extra: Some(ExtraAsset {
-            name: "cudart-llama-bin-win-cuda-13.4-x64.zip",
-            sha256: "738f8c251ac22b70c3ae6f83a10cf222725df0395246a2cf58f32bdb85fbe668",
-            size: 423_535_356,
+            name: "cudart-llama-bin-win-cuda-13.5-x64.zip",
+            sha256: "c2bf4cc202bfbaaa7a0b75f5082457c3811326947bb216059b72839d844e9cba",
+            size: 426_314_199,
         }),
     },
     RuntimeAsset {
         variant: VARIANT_LINUX_CPU,
         platform: "ubuntu-x64",
         ext: "tar.gz",
-        sha256: Some("9462d9b8243df6de8b6bf1baded7008a97e57d9f88611705a535b64d0682d87a"),
-        size: 17_732_768,
+        sha256: Some("e62c3cf9c50a2f6824e6f0eebf878a43fd78272af0c312517e672b0876a34775"),
+        size: 23_601_285,
         extra: None,
     },
     RuntimeAsset {
         variant: VARIANT_LINUX_VULKAN,
         platform: "ubuntu-vulkan-x64",
         ext: "tar.gz",
-        sha256: Some("6e1e169c5b045cf2ce83bb017448f11929ef40a02e028b5e7bdda9835fdc80fe"),
-        size: 31_678_968,
+        sha256: Some("a572bb330e1a3cd617648a5d76f9691af2a222a93f9deee7415a8a5d5cbb4cb9"),
+        size: 37_478_787,
         extra: None,
     },
 ];
@@ -617,22 +619,32 @@ pub fn chat_args(model: &Path, port: u16, ctx: u32, threads: usize, ngl: u32) ->
     ]
 }
 
-/// `-c 8192` with `--parallel 4` gives each slot 2048 tokens (one EmbeddingGemma input of up to
-/// 2048 tokens per slot even when the KV cache is not unified).
-pub fn embed_args(model: &Path, port: u16, threads: usize, ngl: u32) -> Vec<String> {
-    vec![
+/// Text only: `-c 8192` with `--parallel 4` gives each slot 2048 tokens (one EmbeddingGemma
+/// input of up to 2048 tokens per slot even when the KV cache is not unified).
+///
+/// With an image projector (`mmproj`, "Search images too") the server runs one slot of 2048
+/// tokens: `--mmproj <file> --image-max-tokens 280 -ub 2048 -b 2048 -c 2048 -np 1`
+/// (docs/research/multimodal-embeddings.md; the model is non-causal, so a whole input, text or
+/// picture, must fit one micro-batch).
+pub fn embed_args(model: &Path, port: u16, threads: usize, ngl: u32, mmproj: Option<&Path>) -> Vec<String> {
+    let (ctx, parallel) = if mmproj.is_some() { (2048, 1) } else { (8192, 4) };
+    let mut a = vec![
         s("-m"), model.to_string_lossy().into_owned(),
         s("--embedding"),
         s("--pooling"), s("mean"),
-        s("-c"), s(8192),
+        s("-c"), s(ctx),
         s("-b"), s(2048),
         s("-ub"), s(2048),
-        s("--parallel"), s(4),
+        s("--parallel"), s(parallel),
         s("--host"), s("127.0.0.1"), s("--port"), s(port),
         s("--no-webui"),
         s("-ngl"), s(ngl),
         s("--threads"), s(threads.clamp(1, 8)),
-    ]
+    ];
+    if let Some(mm) = mmproj {
+        a.extend([s("--mmproj"), mm.to_string_lossy().into_owned(), s("--image-max-tokens"), s(280)]);
+    }
+    a
 }
 
 #[cfg(test)]
@@ -644,7 +656,7 @@ mod tests {
         let a = asset(VARIANT_MACOS_ARM64).unwrap();
         assert_eq!(
             asset_url(&asset_stem(VARIANT_MACOS_ARM64, LLAMA_CPP_TAG).unwrap(), a.ext),
-            "https://github.com/ggml-org/llama.cpp/releases/download/b11461/llama-b11461-bin-macos-arm64.tar.gz"
+            "https://github.com/ggml-org/llama.cpp/releases/download/b12870/llama-b12870-bin-macos-arm64.tar.gz"
         );
         assert_eq!(asset_stem(VARIANT_WIN_CPU, "b1").unwrap(), "llama-b1-bin-win-cpu-x64");
         assert_eq!(asset_stem(VARIANT_WIN_VULKAN, "b1").unwrap(), "llama-b1-bin-win-vulkan-x64");
@@ -652,9 +664,9 @@ mod tests {
         let cuda = asset(VARIANT_WIN_CUDA12).unwrap();
         assert_eq!(
             release_url(cuda.extra.unwrap().name),
-            "https://github.com/ggml-org/llama.cpp/releases/download/b11461/cudart-llama-bin-win-cuda-12.4-x64.zip"
+            "https://github.com/ggml-org/llama.cpp/releases/download/b12870/cudart-llama-bin-win-cuda-12.4-x64.zip"
         );
-        assert_eq!(cuda.download_size(), 264_528_471 + 391_443_627);
+        assert_eq!(cuda.download_size(), 371_683_528 + 391_443_627);
         assert!(asset_stem("custom", "b1").is_none());
         let hex = |h: &str| h.len() == 64 && h.chars().all(|c| c.is_ascii_hexdigit());
         for a in RUNTIME_ASSETS {
@@ -741,7 +753,7 @@ mod tests {
         let a = chat_args(Path::new("/m/x.gguf"), 5000, 8192, 4, 0);
         let j = a.join(" ");
         assert!(j.contains("--jinja") && j.contains("-c 8192") && j.contains("-ngl 0") && j.contains("--port 5000"));
-        let e = embed_args(Path::new("/m/e.gguf"), 5001, 16, 999).join(" ");
+        let e = embed_args(Path::new("/m/e.gguf"), 5001, 16, 999, None).join(" ");
         assert!(e.contains("--embedding --pooling mean") && e.contains("--threads 8") && e.contains("-ngl 999"));
         let gpu = RuntimeInfo::new("x".into(), VARIANT_MACOS_ARM64, None);
         assert_eq!(gpu.gpu_layers(), 999);
@@ -778,8 +790,9 @@ mod tests {
         assert!(c.contains(&"--no-webui".into()));
         assert!(!c.contains(&"--embedding".into()));
 
-        let e = embed_args(Path::new("/m/e.gguf"), 5001, 0, 0);
+        let e = embed_args(Path::new("/m/e.gguf"), 5001, 0, 0, None);
         no_dupes(&e);
+        assert!(!e.contains(&"--mmproj".into()) && !e.contains(&"--image-max-tokens".into()), "text-only path unchanged");
         assert_eq!(value(&e, "--pooling"), Some("mean"), "EmbeddingGemma uses mean pooling");
         assert_eq!(value(&e, "-ub"), Some("2048"), "non-causal: a whole input must fit one ubatch");
         assert_eq!(value(&e, "-b"), Some("2048"));
@@ -788,5 +801,14 @@ mod tests {
         assert!(e.contains(&"--embedding".into()) && e.contains(&"--no-webui".into()));
         assert!(!e.contains(&"--jinja".into()));
         assert_eq!(value(&e, "--threads"), Some("1"));
+
+        // Image search: projector + one 2048-token slot (images take up to 280 tokens).
+        let i = embed_args(Path::new("/m/e.gguf"), 5001, 4, 0, Some(Path::new("/m/mmproj-e.gguf")));
+        no_dupes(&i);
+        assert_eq!(value(&i, "--mmproj"), Some("/m/mmproj-e.gguf"));
+        assert_eq!(value(&i, "--image-max-tokens"), Some("280"));
+        assert_eq!((value(&i, "-c"), value(&i, "--parallel")), (Some("2048"), Some("1")));
+        assert_eq!((value(&i, "-b"), value(&i, "-ub")), (Some("2048"), Some("2048")));
+        assert_eq!(value(&i, "--pooling"), Some("mean"));
     }
 }

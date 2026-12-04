@@ -158,7 +158,7 @@ pub fn list_dir(
         };
         let indexed_path = indexed_dir.join(item.file_name());
         let indexed_root = is_dir && (roots.contains(&indexed_path) || roots.contains(&path));
-        let indexed = (is_dir || (meta.is_file() && crate::extract::supported(&ext)))
+        let indexed = (is_dir || (meta.is_file() && (crate::extract::supported(&ext) || crate::imaging::is_image_ext(&ext))))
             && roots
                 .iter()
                 .any(|root| indexed_path.starts_with(root) || path.starts_with(root));

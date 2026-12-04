@@ -138,3 +138,51 @@ fn hyphenated_id_is_lookup_and_beats_meaning_outlier() {
     let names: Vec<&str> = hits.iter().map(|h| h.name.as_str()).collect();
     assert_eq!(names[0], "id.txt", "{names:?}");
 }
+
+#[test]
+fn picture_hits_are_fused_per_modality_and_can_be_ignored() {
+    let (f, m) = corpus();
+    // Add 8 pictures: one ("beach.jpg") matches the query far better than the others, but with a
+    // raw cosine (0.35) below every text cosine (cross-modal scores run lower).
+    let photo = f.write("c/beach.jpg", "x");
+    let mut rows: Vec<(i64, i64, Vec<f32>)> = Vec::new();
+    {
+        let conn = f.db.lock();
+        for i in 0..8 {
+            let path = if i == 0 { photo.to_string_lossy().into_owned() } else { f.write(&format!("c/p{i}.jpg"), "x").to_string_lossy().into_owned() };
+            let name = std::path::Path::new(&path).file_name().unwrap().to_string_lossy().into_owned();
+            conn.execute(
+                "INSERT INTO files (root_id, path, name, ext, size, mtime, status) VALUES (1, ?1, ?2, 'jpg', 1, 1, 'embedded')",
+                rusqlite::params![path, name],
+            )
+            .unwrap();
+            let fid = conn.last_insert_rowid();
+            conn.execute("INSERT INTO chunks (file_id, ord, text, locator, modality) VALUES (?1, 0, '', '{\"image\":true}', 'image')", [fid]).unwrap();
+            let cos = if i == 0 { 0.35f32 } else { 0.05 };
+            rows.push((conn.last_insert_rowid(), fid, vec![cos, (1.0 - cos * cos).sqrt(), 0.0, 0.0]));
+        }
+    }
+    let mut all: Vec<(i64, i64, Vec<f32>)> = m
+        .chunk_ids
+        .iter()
+        .zip(&m.file_ids)
+        .zip(m.scores(&[1.0, 0.0, 0.0, 0.0]).iter().zip(m.scores(&[0.0, 1.0, 0.0, 0.0])))
+        .map(|((c, fid), (a, b))| (*c, *fid, vec![*a, b, 0.0, 0.0]))
+        .collect();
+    let n_text = all.len();
+    all.extend(rows);
+    let images: Vec<bool> = (0..all.len()).map(|i| i >= n_text).collect();
+    let m = Matrix::from_rows(4, all).with_images(images);
+    let conn = f.db.lock();
+    let qv = [1.0f32, 0.0, 0.0, 0.0];
+    let hits = run_search(&conn, &f.lang, &q("sunny holiday"), Some((&qv, &m))).unwrap();
+    let names: Vec<(&str, &str)> = hits.iter().map(|h| (h.name.as_str(), h.modality.as_str())).collect();
+    assert!(names.contains(&("beach.jpg", "image")), "{names:?}");
+    assert!(names.contains(&("cats.txt", "text")), "{names:?}");
+    assert!(!names.iter().any(|(n, _)| n.starts_with('p') && n.ends_with(".jpg")), "{names:?}");
+    let beach = hits.iter().find(|h| h.name == "beach.jpg").unwrap();
+    assert_eq!((beach.match_kind.as_str(), beach.locator.clone()), ("meaning", Some(serde_json::json!({"image": true}))));
+    // Image search off: picture vectors are ignored.
+    let hits = run_search_with(&conn, &f.lang, &q("sunny holiday"), Some((&qv, &m)), false).unwrap();
+    assert!(hits.iter().all(|h| h.modality == "text"), "{:?}", hits.iter().map(|h| &h.name).collect::<Vec<_>>());
+}

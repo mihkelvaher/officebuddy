@@ -62,6 +62,20 @@ pub struct PreparedChunk {
     pub locator: Option<String>,
     pub norm: String,
     pub prose: bool,
+    /// A picture (modality 'image'): empty text, embedded through the image projector.
+    pub image: bool,
+}
+
+impl PreparedChunk {
+    /// A picture chunk: the image file itself (`entry` None, locator `{"image":true}`) or a
+    /// picture inside a docx/pptx (locator `{"image":"word/media/image1.png"}`).
+    pub fn picture(entry: Option<&str>) -> Self {
+        let loc = match entry {
+            Some(e) => serde_json::json!({ "image": e }),
+            None => serde_json::json!({ "image": true }),
+        };
+        Self { text: String::new(), locator: Some(loc.to_string()), norm: String::new(), prose: false, image: true }
+    }
 }
 
 /// Newest-modified pending file first.
@@ -138,10 +152,30 @@ pub fn chunks_from_segments(segments: Vec<crate::extract::Segment>) -> Vec<(Stri
     out
 }
 
-/// CPU-heavy part, done outside any transaction.
+/// CPU-heavy part, done outside any transaction. Image files get one picture chunk (when the
+/// size is within the limits, else none: found by name only); docx/pptx files also get one
+/// picture chunk per embedded picture worth searching (at most 10). Picture chunks are created
+/// whether or not image search is on; they get vectors only while it is.
 pub fn prepare(lang: &LangRegistry, path: &Path) -> anyhow::Result<Vec<PreparedChunk>> {
+    let ext = crate::indexer::scan::ext_of(path);
+    if crate::imaging::is_image_ext(&ext) {
+        let size = std::fs::metadata(path)?.len();
+        let ok = size <= crate::imaging::MAX_FILE_BYTES
+            && crate::imaging::file_dimensions(path)
+                .is_some_and(|(w, h)| crate::imaging::usable_size(w, h, crate::imaging::MIN_SIDE));
+        return Ok(if ok { vec![PreparedChunk::picture(None)] } else { vec![] });
+    }
     let extracted = crate::extract::extract(path)?;
-    Ok(prepare_chunks(lang, chunks_from_segments(extracted.segments)))
+    let mut chunks = prepare_chunks(lang, chunks_from_segments(extracted.segments));
+    if crate::imaging::media_prefix(&ext).is_some() {
+        // Best effort: a document whose pictures can't be listed still has its text.
+        let pics = std::fs::File::open(path)
+            .map_err(anyhow::Error::from)
+            .and_then(|f| crate::imaging::document_pictures(std::io::BufReader::new(f), &ext))
+            .unwrap_or_default();
+        chunks.extend(pics.iter().map(|e| PreparedChunk::picture(Some(e))));
+    }
+    Ok(chunks)
 }
 
 pub fn prepare_chunks(lang: &LangRegistry, chunks: Vec<(String, Option<serde_json::Value>)>) -> Vec<PreparedChunk> {
@@ -152,6 +186,7 @@ pub fn prepare_chunks(lang: &LangRegistry, chunks: Vec<(String, Option<serde_jso
             prose: crate::extract::has_prose(&text),
             locator: loc.map(|l| l.to_string()),
             text,
+            image: false,
         })
         .collect()
 }
@@ -219,12 +254,12 @@ fn commit_text_in(tx: &Connection, p: &Pending, chunks: &[PreparedChunk]) -> any
     let file_name = crate::lang::fold(&p.name);
     {
         let mut ins = tx.prepare_cached(
-            "INSERT INTO chunks (file_id, ord, text, locator, embed_model) VALUES (?1, ?2, ?3, ?4, ?5)",
+            "INSERT INTO chunks (file_id, ord, text, locator, embed_model, modality) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
         )?;
         let mut fts = tx.prepare_cached("INSERT INTO chunks_fts (rowid, text, norm, name) VALUES (?1, ?2, ?3, ?4)")?;
         for (i, c) in chunks.iter().enumerate() {
-            let marker: Option<&str> = if c.prose { None } else { Some(NO_PROSE) };
-            ins.execute(params![p.id, i as i64, c.text, c.locator, marker])?;
+            let marker: Option<&str> = if c.prose || c.image { None } else { Some(NO_PROSE) };
+            ins.execute(params![p.id, i as i64, c.text, c.locator, marker, if c.image { "image" } else { "text" }])?;
             let cid = tx.last_insert_rowid();
             fts.execute(params![cid, c.text, c.norm, file_name])?;
         }
@@ -265,7 +300,7 @@ pub fn next_embed_batch(conn: &Connection, max: usize) -> rusqlite::Result<Optio
             return Ok(None);
         };
         let mut st = conn.prepare_cached(
-            "SELECT id, text FROM chunks WHERE file_id = ?1 AND embed_model IS NULL ORDER BY ord LIMIT ?2",
+            "SELECT id, text FROM chunks WHERE file_id = ?1 AND embed_model IS NULL AND modality = 'text' ORDER BY ord LIMIT ?2",
         )?;
         let chunks: Vec<(i64, String)> =
             st.query_map(params![file_id, max as i64], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<_, _>>()?;
@@ -308,6 +343,63 @@ pub fn reset_embeddings(conn: &Connection, fingerprint: &str) -> rusqlite::Resul
     tx.execute("UPDATE files SET status = 'text' WHERE status = 'embedded'", [])?;
     tx.commit()?;
     crate::search::vectors::bump_generation();
+    Ok(n)
+}
+
+/// A picture waiting for its vector.
+#[derive(Debug, Clone)]
+pub struct PendingPicture {
+    pub chunk_id: i64,
+    pub file_id: i64,
+    pub path: String,
+    pub size: i64,
+    pub mtime: i64,
+    /// Entry inside a docx/pptx; None = the image file itself.
+    pub entry: Option<String>,
+}
+
+/// Up to `n` pictures without a vector, of read files in reachable roots, newest file first.
+pub fn next_image_batch(conn: &Connection, n: usize) -> rusqlite::Result<Vec<PendingPicture>> {
+    conn.prepare_cached(
+        "SELECT c.id, f.id, f.path, f.size, f.mtime, c.locator FROM chunks c
+           JOIN files f ON f.id = c.file_id JOIN roots r ON r.id = f.root_id
+         WHERE c.modality = 'image' AND c.embed_model IS NULL AND f.status IN ('text', 'embedded')
+           AND r.enabled = 1 AND r.offline = 0
+         ORDER BY f.mtime DESC, c.ord LIMIT ?1",
+    )?
+    .query_map([n as i64], |r| {
+        let loc: Option<String> = r.get(5)?;
+        let entry = loc
+            .and_then(|l| serde_json::from_str::<serde_json::Value>(&l).ok())
+            .and_then(|v| v.get("image").and_then(|e| e.as_str()).map(String::from));
+        Ok(PendingPicture { chunk_id: r.get(0)?, file_id: r.get(1)?, path: r.get(2)?, size: r.get(3)?, mtime: r.get(4)?, entry })
+    })?
+    .collect()
+}
+
+/// Pictures waiting for a vector (status display).
+pub fn pending_image_count(conn: &Connection) -> rusqlite::Result<i64> {
+    conn.query_row(
+        "SELECT count(*) FROM chunks c JOIN files f ON f.id = c.file_id JOIN roots r ON r.id = f.root_id
+         WHERE c.modality = 'image' AND c.embed_model IS NULL AND f.status IN ('text', 'embedded')
+           AND r.enabled = 1 AND r.offline = 0",
+        [],
+        |r| r.get(0),
+    )
+}
+
+/// "Search images too" switched off: forget all picture vectors (they are made again in the
+/// background when it is switched back on). Returns the number of pictures cleared.
+pub fn clear_image_vectors(conn: &Connection) -> rusqlite::Result<usize> {
+    let tx = write_tx(conn)?;
+    let n = tx.execute(
+        "UPDATE chunks SET embedding = NULL, embed_model = NULL WHERE modality = 'image' AND embed_model IS NOT NULL",
+        [],
+    )?;
+    tx.commit()?;
+    if n > 0 {
+        crate::search::vectors::bump_generation();
+    }
     Ok(n)
 }
 

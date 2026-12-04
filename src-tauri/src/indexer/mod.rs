@@ -53,6 +53,8 @@ pub struct IndexStatus {
     pub cloud_only: u64,
     /// Oldest "last checked" time (RFC 3339) of the reachable folders.
     pub last_synced: Option<String>,
+    /// Pictures waiting for their image-search vector (0 while image search is off / not ready).
+    pub images_queued: u64,
 }
 
 impl Default for IndexStatus {
@@ -68,6 +70,7 @@ impl Default for IndexStatus {
             offline_roots: 0,
             cloud_only: 0,
             last_synced: None,
+            images_queued: 0,
         }
     }
 }
@@ -154,6 +157,8 @@ impl IndexerHandle {
 const DEBOUNCE: Duration = Duration::from_secs(2);
 const EMBED_RETRY: Duration = Duration::from_secs(60);
 const EMBED_BATCH: usize = 8;
+/// Pictures read and embedded per step.
+const IMAGE_BATCH: usize = 4;
 const EMIT_EVERY: Duration = Duration::from_millis(250);
 const COUNT_EVERY: Duration = Duration::from_secs(1);
 /// Longest pause between batches so the machine stays responsive.
@@ -233,6 +238,9 @@ struct Worker {
     renorm: Option<i64>,
     embed_retry_at: Option<Instant>,
     embed_error: Option<String>,
+    image_retry_at: Option<Instant>,
+    /// "Search images too" as last seen (switching it off clears the picture vectors).
+    image_search: bool,
     meta: IndexMeta,
     battery: power::BatteryCheck,
     /// Full rescan requested (watcher overflow/error, wake) not before this time.
@@ -266,6 +274,13 @@ impl Worker {
     ) -> anyhow::Result<Self> {
         let conn = crate::db::open_secondary(&paths.db())?;
         let data_dir = scan::canonical(&paths.root).unwrap_or_else(|_| paths.root.clone());
+        let image_search = settings.image_search_enabled();
+        if !image_search {
+            // Switched off while the app was closed (or never on): no picture vectors stay.
+            if let Err(e) = process::clear_image_vectors(&conn) {
+                log::warn!("clear picture vectors: {e}");
+            }
+        }
         let meta = std::fs::read(meta_path(&paths))
             .ok()
             .and_then(|b| serde_json::from_slice(&b).ok())
@@ -287,6 +302,8 @@ impl Worker {
             renorm: None,
             embed_retry_at: None,
             embed_error: None,
+            image_retry_at: None,
+            image_search,
             meta,
             battery: power::BatteryCheck::new(),
             rescan_at: None,
@@ -339,8 +356,17 @@ impl Worker {
                     let _ = process::renormalize_names(&self.conn, &self.lang());
                     self.renorm = Some(0);
                 }
+                let image_search = s.image_search_enabled();
+                if self.image_search && !image_search {
+                    match process::retry_busy(|| Ok(process::clear_image_vectors(&self.conn)?)) {
+                        Ok(n) => log::info!("image search off: {n} picture vector(s) removed"),
+                        Err(e) => log::warn!("clear picture vectors: {e:#}"),
+                    }
+                }
+                self.image_search = image_search;
                 self.settings = s;
                 self.embed_retry_at = None; // a model may have been configured
+                self.image_retry_at = None;
             }
             Ctl::Reindex => {
                 // Cloud-only files stay name-only (re-checked by the sync below).
@@ -464,6 +490,13 @@ impl Worker {
             }
             let t = Instant::now();
             if self.embed_step() {
+                self.status_dirty = true;
+                std::thread::sleep(gentle_pause(t.elapsed()));
+                continue;
+            }
+            // Pictures after text: text search is useful sooner, pictures are slower.
+            let t = Instant::now();
+            if self.image_step() {
                 self.status_dirty = true;
                 std::thread::sleep(gentle_pause(t.elapsed()));
                 continue;
@@ -814,6 +847,101 @@ impl Worker {
         true
     }
 
+    /// One batch of pictures for image search: read (never cloud-only files), downscale to
+    /// JPEG, embed, store. Returns true if work was done.
+    fn image_step(&mut self) -> bool {
+        if !self.image_search || self.image_retry_at.is_some_and(|t| Instant::now() < t) {
+            return false;
+        }
+        // Vectors must belong to the current model (embed_step resets them on a model change).
+        let Some(fp) = self.llm.embed_fingerprint() else { return false };
+        if self.meta.embed_fingerprint.as_deref() != Some(fp.as_str()) || !self.llm.image_search_ready() {
+            return false;
+        }
+        let batch = match process::next_image_batch(&self.conn, IMAGE_BATCH) {
+            Ok(b) if !b.is_empty() => b,
+            Ok(_) => return false,
+            Err(e) => {
+                log::warn!("picture queue: {e}");
+                return false;
+            }
+        };
+        let name = Path::new(&batch[0].path).file_name().map(|n| n.to_string_lossy().into_owned());
+        self.set_state(IndexState::Indexing, name, None);
+        self.flush_status(false);
+        let mut failed: Vec<(i64, Option<Vec<f32>>)> = Vec::new();
+        let mut ready: Vec<(i64, Vec<u8>)> = Vec::new();
+        for p in &batch {
+            let path = PathBuf::from(&p.path);
+            match std::fs::metadata(&path) {
+                Ok(md) if md.len() as i64 == p.size && scan::mtime_ms(&md) == p.mtime => {
+                    if scan::is_cloud_only(&md) {
+                        // Made cloud-only after it was read: reading would download it. The
+                        // file is re-read when it is downloaded again (status 'cloud').
+                        let _ = process::retry_busy(|| Ok(process::set_status(&self.conn, p.file_id, "cloud")?));
+                        continue;
+                    }
+                }
+                _ => {
+                    // Changed or gone since it was read: let the sync re-queue it.
+                    self.dirty.insert(path);
+                    self.last_fs = Instant::now() - DEBOUNCE;
+                    continue;
+                }
+            }
+            let min_side = if p.entry.is_some() { crate::imaging::MIN_DOC_SIDE } else { crate::imaging::MIN_SIDE };
+            let jpeg = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                crate::imaging::read_picture(&path, p.entry.as_deref())
+                    .and_then(|b| crate::imaging::to_jpeg(&b, crate::imaging::EMBED_MAX_SIDE, min_side))
+            }));
+            match jpeg {
+                Ok(Ok(j)) => ready.push((p.chunk_id, j)),
+                Ok(Err(e)) => {
+                    log::info!("picture {} skipped: {e:#}", p.path);
+                    failed.push((p.chunk_id, None));
+                }
+                Err(_) => failed.push((p.chunk_id, None)),
+            }
+        }
+        let mut stored = failed;
+        if !ready.is_empty() {
+            let jpegs: Vec<Vec<u8>> = ready.iter().map(|(_, j)| j.clone()).collect();
+            let llm = self.llm.clone();
+            match tauri::async_runtime::block_on(async move { llm.embed_images(&jpegs).await }) {
+                Ok(vecs) if vecs.len() == ready.len() => {
+                    stored.extend(ready.iter().map(|(id, _)| *id).zip(vecs.into_iter().map(Some)));
+                }
+                other => {
+                    let err = match other {
+                        Err(e) => format!("{e:#}"),
+                        Ok(_) => "unexpected number of vectors".into(),
+                    };
+                    if err.starts_with("AI engine error") && ready.len() == 1 {
+                        // The engine refused this one picture: don't retry it forever.
+                        stored.push((ready[0].0, None));
+                    } else if err.starts_with("AI engine error") {
+                        // Find the picture(s) it refuses one by one.
+                        for (id, j) in &ready {
+                            let llm = self.llm.clone();
+                            let one = vec![j.clone()];
+                            let v = tauri::async_runtime::block_on(async move { llm.embed_images(&one).await });
+                            stored.push((*id, v.ok().and_then(|mut v| (v.len() == 1).then(|| v.remove(0)))));
+                        }
+                    } else {
+                        log::info!("picture embedding unavailable: {err}");
+                        self.image_retry_at = Some(Instant::now() + EMBED_RETRY);
+                    }
+                }
+            }
+        }
+        if !stored.is_empty() {
+            if let Err(e) = process::retry_busy(|| Ok(process::store_embeddings(&self.conn, &fp, &stored)?)) {
+                log::warn!("store picture embeddings: {e:#}");
+            }
+        }
+        true
+    }
+
     fn set_state(&mut self, state: IndexState, current: Option<String>, message: Option<String>) {
         let mut s = self.inner.status.write();
         if s.state != state || s.current != current || s.message != message {
@@ -846,6 +974,11 @@ impl Worker {
             [],
             |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Option<String>>(1)?)),
         );
+        let images = if fp.is_some() && self.image_search && self.image_retry_at.is_none() && self.llm.image_search_ready() {
+            process::pending_image_count(&self.conn).unwrap_or(0)
+        } else {
+            0
+        };
         if let (Ok((total, pending, text, embedded, cloud)), Ok((offline, last_synced))) = (counts, roots) {
             let queued = pending + if fp.is_some() && self.embed_retry_at.is_none() { text } else { 0 };
             let mut s = self.inner.status.write();
@@ -856,6 +989,7 @@ impl Worker {
                 || s.cloud_only != cloud as u64
                 || s.offline_roots != offline as u64
                 || s.last_synced != last_synced
+                || s.images_queued != images as u64
             {
                 s.total = total as u64;
                 s.queued = queued as u64;
@@ -864,6 +998,7 @@ impl Worker {
                 s.cloud_only = cloud as u64;
                 s.offline_roots = offline as u64;
                 s.last_synced = last_synced;
+                s.images_queued = images as u64;
                 self.status_dirty = true;
             }
         }

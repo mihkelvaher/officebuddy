@@ -6,12 +6,14 @@
     { key: "presentations", exts: ["pptx", "ppt", "odp"] },
     { key: "text", exts: ["txt", "md", "log", "json", "xml", "html", "htm", "ini", "yaml", "yml"] },
   ];
+  /** Image files that image search finds (thumbnails are shown for these). */
+  export const IMAGE_EXTS = new Set(["jpg", "jpeg", "png", "webp", "gif", "bmp", "tif", "tiff"]);
 </script>
 
 <script lang="ts">
   import { onMount } from "svelte";
   import { settingsStore } from "$lib/settings/settings.svelte";
-  import { searchFiles, type SearchHit, type SearchQuery } from "$lib/api";
+  import { imageThumbnail, searchFiles, type SearchHit, type SearchQuery } from "$lib/api";
   import { workspace } from "$lib/stores/workspace.svelte";
   import { ui } from "$lib/stores/ui.svelte";
   import { indexing } from "$lib/settings/indexing.svelte";
@@ -37,8 +39,67 @@
     indexing.ensure();
     return () => {
       if (timer) clearTimeout(timer);
+      for (const p of thumbs.values()) p.then((u) => u && URL.revokeObjectURL(u));
+      thumbs.clear();
     };
   });
+
+  // Thumbnails of image hits: loaded when scrolled into view, cached per path, object URLs revoked on destroy.
+  const THUMB_PX = 128;
+  const THUMB_CACHE = 200;
+  const thumbs = new Map<string, Promise<string | null>>();
+  function thumbUrl(path: string): Promise<string | null> {
+    let p = thumbs.get(path);
+    if (!p) {
+      p = imageThumbnail(path, THUMB_PX)
+        .then((bytes) => URL.createObjectURL(new Blob([bytes as BlobPart], { type: "image/jpeg" })))
+        .catch(() => null);
+      thumbs.set(path, p);
+      if (thumbs.size > THUMB_CACHE) {
+        const [oldPath, old] = thumbs.entries().next().value!;
+        thumbs.delete(oldPath);
+        old.then((u) => u && URL.revokeObjectURL(u));
+      }
+    }
+    return p;
+  }
+  function lazyThumb(img: HTMLImageElement, path: string) {
+    let current = path;
+    let io: IntersectionObserver | null = null;
+    const load = () => {
+      const want = current;
+      thumbUrl(want).then((u) => {
+        if (want !== current) return;
+        if (u) img.src = u;
+        else img.classList.add("failed");
+      });
+    };
+    const watch = () => {
+      io?.disconnect();
+      io = new IntersectionObserver((entries) => {
+        if (entries.some((e) => e.isIntersecting)) {
+          io?.disconnect();
+          load();
+        }
+      });
+      io.observe(img);
+    };
+    watch();
+    return {
+      update(next: string) {
+        if (next === current) return;
+        current = next;
+        img.removeAttribute("src");
+        img.classList.remove("failed", "loaded");
+        watch();
+      },
+      destroy() {
+        io?.disconnect();
+      },
+    };
+  }
+  const isImageFile = (hit: SearchHit) => hit.modality === "image" && IMAGE_EXTS.has(hit.ext.toLowerCase());
+  const isPictureInDoc = (hit: SearchHit) => hit.modality === "image" && typeof hit.locator?.image === "string";
 
   // Explorer → "Search in this folder"
   let input: HTMLInputElement | undefined = $state();
@@ -159,11 +220,19 @@
       ondblclick={() => open(hit, false)}
       title={hit.path}
     >
-      <span class="badge {badge.tone}">{badge.label}</span>
+      {#if isImageFile(hit)}
+        <span class="thumb" aria-hidden="true">
+          <span class="thumb-label">{badge.label}</span>
+          <img use:lazyThumb={hit.path} alt="" onload={(e) => e.currentTarget.classList.add("loaded")} onerror={(e) => e.currentTarget.classList.add("failed")} />
+        </span>
+      {:else}
+        <span class="badge {badge.tone}">{badge.label}</span>
+      {/if}
       <span class="main">
         <span class="name">{hit.name || basename(hit.path)}{#if loc}<span class="loc"> · {loc}</span>{/if}</span>
         <span class="folder">{friendlyFolder(dirname(hit.path), settingsStore.value.workspaceFolders ?? [])}</span>
-        {#if hit.snippet}<span class="snippet">{@html sanitizeHtml(snippetHtml(hit.snippet))}</span>{/if}
+        {#if hit.snippet}<span class="snippet">{@html sanitizeHtml(snippetHtml(hit.snippet))}</span>
+        {:else if isPictureInDoc(hit)}<span class="snippet">{t("search.pictureInDoc")}</span>{/if}
       </span>
     </button>
   </li>
@@ -379,6 +448,39 @@
   .badge.slides {
     background: color-mix(in srgb, var(--warn) 30%, transparent);
     color: var(--fg);
+  }
+  .thumb {
+    flex: none;
+    position: relative;
+    width: 56px;
+    height: 56px;
+    border-radius: 4px;
+    background: var(--bg-3);
+    overflow: hidden;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    margin-top: 2px;
+  }
+  .thumb-label {
+    font-size: 0.62em;
+    font-weight: 700;
+    color: var(--fg-2);
+  }
+  .thumb img {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    opacity: 0;
+    transition: opacity 0.15s ease;
+  }
+  .thumb img:global(.loaded) {
+    opacity: 1;
+  }
+  .thumb img:global(.failed) {
+    display: none;
   }
   .main {
     flex: 1;

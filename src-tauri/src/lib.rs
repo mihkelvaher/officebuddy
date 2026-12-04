@@ -5,6 +5,7 @@ pub mod db;
 pub mod error;
 pub mod extract;
 pub mod fs_ops;
+pub mod imaging;
 pub mod indexer;
 pub mod lang;
 pub mod llm;
@@ -194,6 +195,10 @@ pub fn run() {
             llm::commands::install_runtime,
             llm::commands::set_runtime_backend,
             llm::commands::set_runtime_from_disk,
+            llm::commands::download_mmproj,
+            llm::commands::add_mmproj_from_disk,
+            llm::commands::set_active_mmproj,
+            llm::commands::image_thumbnail,
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application")
