@@ -25,6 +25,11 @@
 
   let { tab, active }: { tab: EditorTab; active: boolean } = $props();
 
+  // Bundled, open-licensed substitutes with Word's character widths (Calibri → Carlito, Cambria →
+  // Caladea, Arial/Times/Courier → Liberation, …), so line and page breaks match Word. Each face
+  // loads from the app bundle the first time a document uses it; nothing is downloaded.
+  const fonts = sharedFonts();
+
   let host = $state<HTMLDivElement>();
   let editor = $state.raw<DocxEditorInstance | null>(null);
   let loading = $state(true);
@@ -108,6 +113,7 @@
         author: "OfficeBuddy",
         locale: i18n.locale,
         zoomMode: "auto",
+        fonts,
         onFontError: (e) => console.warn("docx font", e),
       });
       editor = ed;
@@ -268,6 +274,17 @@
   $effect(() => {
     if (active && editor) queueMicrotask(() => reportSel());
   });
+
+</script>
+
+<script lang="ts" module>
+  import { packagedFonts } from "@docx-editor.dev/fonts";
+
+  let resolver: ReturnType<typeof packagedFonts> | null = null;
+  /** One resolver for all Word tabs, so a face loaded for one document is reused. */
+  function sharedFonts() {
+    return (resolver ??= packagedFonts());
+  }
 </script>
 
 <div class="docx">

@@ -42,6 +42,11 @@ export async function runSmoke(): Promise<void> {
         }
         if (inst.save) steps.push(`save: ${await inst.save()}`);
         const pages = document.querySelectorAll("[class*='page']").length;
+        const loaded = performance
+          .getEntriesByType("resource")
+          .map((e) => e.name.split("/").pop() ?? "")
+          .filter((n) => /\.(ttf|otf|woff2?|wasm)(\?|$)/.test(n));
+        steps.push(`fonts/wasm fetched: ${loaded.join(", ") || "none"}`);
         steps.push(`elements with 'page' class: ${pages}`);
       }
     } catch (e) {
