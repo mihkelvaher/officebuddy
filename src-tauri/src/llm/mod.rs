@@ -209,6 +209,8 @@ struct Inner {
     downloads: Mutex<HashMap<String, CancellationToken>>,
     qcache: Mutex<client::LruCache<Vec<f32>>>,
     idle_started: AtomicBool,
+    /// The automatic step down to the next engine build was started (once per run).
+    step_down_started: AtomicBool,
     /// Externally managed OpenAI-compatible servers (base URL, no trailing `/v1`) that replace the
     /// sidecar for a role: `OFFICEBUDDY_CHAT_URL` / `OFFICEBUDDY_EMBED_URL` or [`LlmManager::set_server_url`].
     chat_url: Mutex<Option<String>>,
@@ -282,7 +284,7 @@ impl Inner {
     fn status(&self) -> RuntimeStatus {
         let rt = runtime::find(&self.paths);
         let cfg = runtime::read_config(&self.paths);
-        let wanted = runtime::wanted_variant_if_ready(cfg.backend);
+        let wanted = runtime::wanted_variant_if_ready(&cfg);
         let gpu_variant = rt.as_ref().map(|r| r.variant.clone()).or_else(|| wanted.map(|w| w.variant.to_string()));
         let gpu_name = hardware::gpus_if_ready()
             .zip(gpu_variant)
@@ -610,6 +612,7 @@ impl LlmManager {
                 downloads: Mutex::new(HashMap::new()),
                 qcache: Mutex::new(client::LruCache::new(64)),
                 idle_started: AtomicBool::new(false),
+                step_down_started: AtomicBool::new(false),
                 chat_url: Mutex::new(env_url("OFFICEBUDDY_CHAT_URL")),
                 embed_url: Mutex::new(env_url("OFFICEBUDDY_EMBED_URL")),
                 image_error: Mutex::new(None),
@@ -852,7 +855,7 @@ impl LlmManager {
         // video memory, …): try once more on the processor with the same build. If that works the
         // choice is remembered (runtime.json `cpuFallback`), so later starts don't wait for the GPU
         // again; the user can retry the GPU in Settings → Models.
-        match res {
+        let res = match res {
             Err(gpu_err) if rt.can_fall_back_to_cpu() => {
                 log::warn!("{} server failed on the graphics card ({}), trying the processor: {gpu_err}", role.as_str(), rt.variant);
                 let cpu = runtime::RuntimeInfo { force_cpu: true, ..rt.clone() };
@@ -871,7 +874,41 @@ impl LlmManager {
                 }
             }
             r => r,
+        };
+        self.maybe_step_down();
+        res
+    }
+
+    /// Fallback ladder (CUDA → Vulkan → processor): when the installed build runs on the
+    /// processor after a failed GPU start and Automatic now wants another build (CUDA failed →
+    /// Vulkan), download that build in the background. The assistant keeps working on the
+    /// processor meanwhile; the new build takes over once installed. At most once per run, so an
+    /// offline computer retries on the next start.
+    fn maybe_step_down(&self) {
+        let inner = &self.inner;
+        let cfg = runtime::read_config(&inner.paths);
+        if cfg.backend != hardware::Backend::Auto {
+            return;
         }
+        let Some(rt) = runtime::find(&inner.paths) else { return };
+        if !rt.force_cpu {
+            return;
+        }
+        let Some(want) = runtime::wanted_variant_if_ready(&cfg) else { return };
+        if want.variant == rt.variant || inner.step_down_started.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let Some(app) = inner.app.lock().clone() else { return };
+        log::warn!("AI engine: {} failed on the graphics card, switching to {}", rt.variant, want.variant);
+        tauri::async_runtime::spawn(async move {
+            use tauri::Manager;
+            let Some(st) = app.try_state::<std::sync::Arc<crate::state::AppState>>().map(|s| s.inner().clone()) else {
+                return;
+            };
+            if let Err(e) = commands::start_runtime_install(app.clone(), st).await {
+                log::warn!("AI engine: could not start the switch: {e:?}");
+            }
+        });
     }
 
     /// POST JSON to a role's server, restarting it once if the connection fails (crash).

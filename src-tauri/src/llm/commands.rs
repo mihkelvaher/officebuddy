@@ -493,9 +493,17 @@ pub fn runtime_status(state: State<'_, Arc<AppState>>) -> RuntimeStatus {
 /// backend choice, see `hardware::choose_variant`). Returns the download id ("runtime").
 #[tauri::command]
 pub async fn install_runtime(app: AppHandle, state: State<'_, Arc<AppState>>) -> CmdResult<String> {
+    start_runtime_install(app, state.inner().clone()).await
+}
+
+/// Start downloading the engine build Automatic / the user's choice calls for (also used by the
+/// fallback ladder, see `LlmManager::maybe_step_down`). Progress goes out as download events
+/// with the id "runtime".
+pub async fn start_runtime_install(app: AppHandle, state: Arc<AppState>) -> CmdResult<String> {
     let id = "runtime".to_string();
-    let backend = runtime::read_config(&state.paths).backend;
-    let choice = tauri::async_runtime::spawn_blocking(move || runtime::wanted_variant(backend))
+    let cfg = runtime::read_config(&state.paths);
+    let backend = cfg.backend;
+    let choice = tauri::async_runtime::spawn_blocking(move || runtime::wanted_variant(&cfg))
         .await
         .map_err(|e| msg(e.to_string()))?;
     let variant = choice.variant;
@@ -514,7 +522,7 @@ pub async fn install_runtime(app: AppHandle, state: State<'_, Arc<AppState>>) ->
     let Some(token) = state.llm.register_download(&id) else {
         return Ok(id);
     };
-    let st: Arc<AppState> = state.inner().clone();
+    let st: Arc<AppState> = state.clone();
     let id2 = id.clone();
     tauri::async_runtime::spawn(async move {
         let label = "AI engine (llama.cpp)";

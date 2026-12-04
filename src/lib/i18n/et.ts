@@ -225,6 +225,7 @@ export const et: Record<string, string> = {
   "runtime.switch.noteAuto": "Selle arvuti jaoks on sobivam mootori versioon ({kind}, allalaadimine umbes {mb} MB).",
   "runtime.switch.button": "Laadi alla ja vaheta",
   "runtime.fallback.note": "Graafikakaart ei suutnud tehisintellekti käitada, seega lülitus OfficeBuddy protsessorile. Kõik töötab, lihtsalt veidi aeglasemalt.",
+  "runtime.fallback.switching": "Graafikakaart ei suutnud kiiret (CUDA) versiooni käivitada, seega töötab AI praegu protsessoril. OfficeBuddy laadib alla Vulkani versiooni (~33 MB), mis kasutab siis jälle graafikakaarti.",
   "runtime.fallback.retry": "Proovi graafikakaarti uuesti",
   "runtime.fallback.details": "Üksikasjad",
 

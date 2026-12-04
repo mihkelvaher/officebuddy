@@ -93,7 +93,7 @@
       </div>
     {/if}
     {#if rt.cpuFallback}
-      <div class="small warn">{t("runtime.fallback.note")}</div>
+      <div class="small warn">{t(installing ? "runtime.fallback.switching" : "runtime.fallback.note")}</div>
       {#if advanced}
         <details class="small muted"><summary>{t("runtime.fallback.details")}</summary><pre>{rt.cpuFallback.reason}</pre></details>
         <div class="actions"><button class="btn" onclick={retryGpu}>{t("runtime.fallback.retry")}</button></div>

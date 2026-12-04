@@ -541,6 +541,8 @@ pub enum ChoiceReason {
     UserCuda,
     /// Auto: NVIDIA card with a driver new enough for a CUDA build.
     NvidiaCuda,
+    /// Auto: the CUDA build failed on this computer, so the next rung (Vulkan) is used.
+    CudaFailed,
     Vulkan,
     NoGpu,
 }
@@ -599,6 +601,21 @@ pub fn choose_variant(os: &str, gpus: &[GpuAdapter], pref: Backend, vulkan_ok: b
             Backend::Auto => c(LINUX_CPU, ChoiceReason::NoGpu),
         },
     }
+}
+
+/// Fallback ladder for Automatic: CUDA → Vulkan → processor.
+///
+/// `failed`: builds whose graphics-card start failed on this computer (runtime.json `gpuFailed`).
+/// A failed CUDA build steps down to the Vulkan build, which runs on any NVIDIA card. The last
+/// rung needs no download: a Vulkan build that fails runs on the processor with the same files
+/// (`--device none`, see `RuntimeInfo::force_cpu`). Explicit choices in Settings are kept as they
+/// are; choosing again clears `failed` ("try the graphics card again").
+pub fn step_down(os: &str, choice: VariantChoice, pref: Backend, failed: &[String]) -> VariantChoice {
+    if pref != Backend::Auto || !choice.variant.contains("cuda") || !failed.iter().any(|f| f.contains("cuda")) {
+        return choice;
+    }
+    let vulkan = if os == "windows" { variants::WIN_VULKAN } else { variants::LINUX_VULKAN };
+    VariantChoice { variant: vulkan, reason: ChoiceReason::CudaFailed }
 }
 
 /// The adapter a variant would run on (for display).
@@ -759,6 +776,16 @@ mod tests {
         assert_eq!(auto(&[rtx5070_old_driver]).variant, WIN_VULKAN);
         let rtx5070_new = nv("NVIDIA GeForce RTX 5070", 12227, Some((13, 5)), Some((12, 0)));
         assert_eq!(auto(&[rtx5070_new]).variant, WIN_CUDA13);
+        // Ladder: a failed CUDA build (either one) steps down to Vulkan, only for Automatic.
+        let c = auto(&[rtx3060.clone()]);
+        let failed = vec![WIN_CUDA13.to_string()];
+        assert_eq!(step_down("windows", c, Backend::Auto, &failed), VariantChoice { variant: WIN_VULKAN, reason: ChoiceReason::CudaFailed });
+        assert_eq!(step_down("windows", c, Backend::Auto, &[]), c);
+        let forced = choose_variant("windows", &[rtx3060.clone()], Backend::Cuda, true);
+        assert_eq!(step_down("windows", forced, Backend::Cuda, &failed), forced);
+        // Vulkan failing stays on the Vulkan build (it then runs on the processor).
+        let vk = VariantChoice { variant: WIN_VULKAN, reason: ChoiceReason::Vulkan };
+        assert_eq!(step_down("windows", vk, Backend::Auto, &[WIN_VULKAN.to_string()]), vk);
         // A 2 GB NVIDIA card is below the memory floor: not CUDA.
         let tiny = nv("NVIDIA GeForce MX150", 2048, Some((12, 8)), Some((6, 1)));
         assert_ne!(auto(&[tiny]).reason, ChoiceReason::NvidiaCuda);

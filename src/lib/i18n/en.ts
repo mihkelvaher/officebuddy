@@ -225,6 +225,7 @@ export const en: Record<string, string> = {
   "runtime.switch.noteAuto": "A better-suited engine build is available for this computer ({kind}, about {mb} MB to download).",
   "runtime.switch.button": "Download and switch",
   "runtime.fallback.note": "The graphics card could not run the AI, so OfficeBuddy switched to the processor. Everything works, just a bit slower.",
+  "runtime.fallback.switching": "The graphics card could not run the fast (CUDA) version, so the AI runs on the processor for now. OfficeBuddy is downloading the Vulkan version (~33 MB), which then uses the graphics card again.",
   "runtime.fallback.retry": "Try the graphics card again",
   "runtime.fallback.details": "Details",
 

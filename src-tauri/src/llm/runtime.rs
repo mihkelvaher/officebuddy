@@ -162,14 +162,17 @@ pub fn release_url(name: &str) -> String {
 }
 
 /// The variant to install now: the user's preference + detected graphics cards.
-pub fn wanted_variant(pref: Backend) -> VariantChoice {
-    hardware::choose_variant(hardware::os_name(), hardware::gpus(), pref, hardware::vulkan_loader_present())
+pub fn wanted_variant(cfg: &RuntimeConfig) -> VariantChoice {
+    let c = hardware::choose_variant(hardware::os_name(), hardware::gpus(), cfg.backend, hardware::vulkan_loader_present());
+    hardware::step_down(hardware::os_name(), c, cfg.backend, &cfg.gpu_failed)
 }
 
 /// Like [`wanted_variant`] but never blocks on GPU detection (None until it finished).
-pub fn wanted_variant_if_ready(pref: Backend) -> Option<VariantChoice> {
-    hardware::gpus_if_ready()
-        .map(|g| hardware::choose_variant(hardware::os_name(), g, pref, hardware::vulkan_loader_present()))
+pub fn wanted_variant_if_ready(cfg: &RuntimeConfig) -> Option<VariantChoice> {
+    hardware::gpus_if_ready().map(|g| {
+        let c = hardware::choose_variant(hardware::os_name(), g, cfg.backend, hardware::vulkan_loader_present());
+        hardware::step_down(hardware::os_name(), c, cfg.backend, &cfg.gpu_failed)
+    })
 }
 
 pub fn binary_name() -> &'static str {
@@ -200,6 +203,10 @@ pub struct RuntimeConfig {
     pub backend: Backend,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cpu_fallback: Option<CpuFallback>,
+    /// Builds whose graphics-card start failed (fallback ladder, see `hardware::step_down`).
+    /// Kept across installs; cleared when the user picks an engine in Settings.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub gpu_failed: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -272,6 +279,7 @@ pub fn write_config(paths: &DataPaths, info: &RuntimeInfo) -> anyhow::Result<()>
         version: info.version.clone(),
         backend: old.backend,
         cpu_fallback: None,
+        gpu_failed: old.gpu_failed,
     };
     save_config(paths, &cfg)
 }
@@ -281,6 +289,7 @@ pub fn set_backend(paths: &DataPaths, backend: Backend) -> anyhow::Result<()> {
     let mut cfg = read_config(paths);
     cfg.backend = backend;
     cfg.cpu_fallback = None;
+    cfg.gpu_failed.clear();
     save_config(paths, &cfg)
 }
 
@@ -289,6 +298,9 @@ pub fn record_cpu_fallback(paths: &DataPaths, variant: &str, reason: &str) -> an
     let mut cfg = read_config(paths);
     let reason: String = reason.lines().take(6).collect::<Vec<_>>().join("\n").chars().take(600).collect();
     cfg.cpu_fallback = Some(CpuFallback { variant: variant.into(), reason, at: chrono::Utc::now().to_rfc3339() });
+    if !cfg.gpu_failed.iter().any(|f| f == variant) {
+        cfg.gpu_failed.push(variant.into());
+    }
     save_config(paths, &cfg)
 }
 
@@ -723,6 +735,11 @@ mod tests {
         record_cpu_fallback(&paths, VARIANT_WIN_VULKAN, "x").unwrap();
         write_config(&paths, &info).unwrap();
         assert!(read_config(&paths).cpu_fallback.is_none());
+        // ...but the ladder remembers which builds failed (so CUDA isn't picked again)...
+        assert_eq!(read_config(&paths).gpu_failed, vec![VARIANT_WIN_VULKAN.to_string()]);
+        // ...until the user picks an engine in Settings.
+        set_backend(&paths, Backend::Auto).unwrap();
+        assert!(read_config(&paths).gpu_failed.is_empty());
         std::fs::remove_dir_all(base).unwrap();
     }
 

@@ -298,7 +298,8 @@ class ModelsStore {
     const entry: DownloadEntry = {
       ...p,
       total,
-      key: prev?.key ?? null,
+      // "runtime" may also be started by the backend (fallback ladder: CUDA failed → Vulkan)
+      key: prev?.key ?? (p.id === RUNTIME_KEY ? RUNTIME_KEY : null),
       role: prev?.role ?? null,
       speed,
       eta,
@@ -306,6 +307,7 @@ class ModelsStore {
       lastReceived: moved ? p.received : prev!.lastReceived,
     };
     this.downloads[p.id] = entry;
+    if (entry.key && !this.byKey[entry.key]) this.byKey[entry.key] = p.id;
     if (p.state === "done" && prev?.state !== "done" && entry.key) this.onDone(entry);
   }
 
