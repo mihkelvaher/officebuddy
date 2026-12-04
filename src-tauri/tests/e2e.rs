@@ -118,6 +118,15 @@ fn watcher_picks_up_new_files() {
     // notify + 2 s debounce; no manual re-sync.
     e.wait_for(30, "watcher", |e| e.count("SELECT count(*) FROM files WHERE status = 'text'") == 2);
     assert_eq!(names(&e.search("kirsipuu")), vec!["b.txt"]);
+    // The start-up reconcile recorded when the folder was last checked.
+    e.wait_for(10, "last synced", |e| e.state.indexer.status().last_synced.is_some());
+    // A rename seen by the watcher keeps the file's text (same row, nothing re-read).
+    let id = e.count("SELECT id FROM files WHERE name = 'b.txt'");
+    std::fs::rename(e.docs.join("b.txt"), e.docs.join("c.txt")).unwrap();
+    e.wait_for(30, "rename", |e| e.count("SELECT count(*) FROM files WHERE name = 'c.txt'") == 1);
+    assert_eq!(e.count("SELECT id FROM files WHERE name = 'c.txt'"), id);
+    assert_eq!(e.count("SELECT count(*) FROM files WHERE status = 'text'"), 2);
+    assert_eq!(names(&e.search("kirsipuu")), vec!["c.txt"]);
 }
 
 // ───────────────────────────── (b) versions + fs_ops ─────────────────────────────

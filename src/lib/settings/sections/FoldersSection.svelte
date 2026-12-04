@@ -3,7 +3,7 @@
   import { addIndexRoot, estimateFolder, reindexAll, removeIndexRoot, setIndexPaused, type IndexRoot } from "$lib/api";
   import { indexing } from "../indexing.svelte";
   import { settingsStore } from "../settings.svelte";
-  import { t, tn, basename, formatNumber, formatDuration } from "$lib/i18n";
+  import { t, tn, basename, formatNumber, formatDuration, formatDate } from "$lib/i18n";
   import { askConfirm, friendlyError, pickFolders } from "../ui";
   import Icon from "$lib/chat/Icon.svelte";
 
@@ -123,6 +123,12 @@
               {tn("onb.folders.files", r.files)}
               {#if r.done < r.files} · <span class="muted">{t("folders.doneOf", { done: formatNumber(r.done), total: formatNumber(r.files) })}</span>{/if}
               {#if r.errors} · <span class="warn" title={t("folders.errorsTip")}>{tn("folders.errors", r.errors)}</span>{/if}
+              {#if r.cloudOnly} · <span class="muted" title={t("folders.cloudOnlyTip")}>{tn("folders.cloudOnly", r.cloudOnly)}</span>{/if}
+              {#if r.offline}
+                · <span class="warn" title={t("folders.offlineTip")}>{t("folders.offline")}</span>
+              {:else if r.lastSynced}
+                · <span class="muted">{t("folders.checked", { time: formatDate(r.lastSynced) })}</span>
+              {/if}
             </div>
           </div>
           <button class="btn danger" onclick={() => remove(r)}>{t("common.remove")}</button>

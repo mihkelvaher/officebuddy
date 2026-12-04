@@ -20,6 +20,12 @@ pub struct IndexRoot {
     pub files: i64,
     pub done: i64,
     pub errors: i64,
+    /// Folder not reachable right now (drive unplugged, VPN off, moved/deleted); its index is kept.
+    pub offline: bool,
+    /// Files whose content is only in the cloud (found by name only).
+    pub cloud_only: i64,
+    /// End of the last complete check of the folder (RFC 3339).
+    pub last_synced: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -32,8 +38,11 @@ pub struct FolderEstimate {
 
 const ROOT_SELECT: &str = "SELECT r.id, r.path, r.enabled,
         (SELECT count(*) FROM files f WHERE f.root_id = r.id),
-        (SELECT count(*) FROM files f WHERE f.root_id = r.id AND f.status IN ('text', 'embedded')),
-        (SELECT count(*) FROM files f WHERE f.root_id = r.id AND f.status = 'error')
+        (SELECT count(*) FROM files f WHERE f.root_id = r.id AND f.status IN ('text', 'embedded', 'cloud')),
+        (SELECT count(*) FROM files f WHERE f.root_id = r.id AND f.status = 'error'),
+        r.offline,
+        (SELECT count(*) FROM files f WHERE f.root_id = r.id AND f.status = 'cloud'),
+        r.last_sync
      FROM roots r";
 
 fn root_from_row(r: &rusqlite::Row) -> rusqlite::Result<IndexRoot> {
@@ -44,6 +53,9 @@ fn root_from_row(r: &rusqlite::Row) -> rusqlite::Result<IndexRoot> {
         files: r.get(3)?,
         done: r.get(4)?,
         errors: r.get(5)?,
+        offline: r.get::<_, i64>(6)? != 0,
+        cloud_only: r.get(7)?,
+        last_synced: r.get(8)?,
     })
 }
 

@@ -2,7 +2,7 @@
   import { onMount } from "svelte";
   import { indexing } from "./indexing.svelte";
   import { openSettings } from "./ui";
-  import { t, formatNumber } from "$lib/i18n";
+  import { t, tn, formatNumber, formatDate } from "$lib/i18n";
 
   onMount(() => indexing.ensure());
 
@@ -23,8 +23,12 @@
         return { text: t("badge.paused"), tone: "warn", tip: s.message ?? t("badge.pausedTip") };
       case "waiting-model":
         return { text: t("badge.wordsOnly"), tone: "ok", tip: t("search.status.waitingModel") };
-      default:
-        return { text: t("badge.ready"), tone: "ok", tip: s.semanticReady ? t("badge.readyTip") : t("search.status.wordsOnly") };
+      default: {
+        const tip = [s.semanticReady ? t("badge.readyTip") : t("search.status.wordsOnly")];
+        if (s.offlineRoots) tip.push(tn("badge.offline", s.offlineRoots));
+        if (s.lastSynced) tip.push(t("badge.checked", { time: formatDate(s.lastSynced) }));
+        return { text: t("badge.ready"), tone: s.offlineRoots ? "warn" : "ok", tip: tip.join("\n") };
+      }
     }
   });
 </script>

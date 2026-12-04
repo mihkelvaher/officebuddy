@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 pub type Db = Arc<Mutex<Connection>>;
 
-const SCHEMA_VERSION: i64 = 2;
+const SCHEMA_VERSION: i64 = 3;
 
 pub fn open(path: &Path) -> anyhow::Result<Db> {
     let conn = Connection::open(path)?;
@@ -44,6 +44,20 @@ mod tests {
         assert_eq!(r, 77);
         super::migrate(&c).unwrap(); // idempotent
     }
+
+    #[test]
+    fn migrates_v2_roots_to_freshness_columns() {
+        let c = rusqlite::Connection::open_in_memory().unwrap();
+        c.execute_batch(super::SCHEMA_V1).unwrap();
+        c.execute_batch(super::SCHEMA_V2).unwrap();
+        c.execute_batch("PRAGMA user_version=2; INSERT INTO roots (path, added_at) VALUES ('/r', 'x');").unwrap();
+        super::migrate(&c).unwrap();
+        let (off, last): (i64, Option<String>) =
+            c.query_row("SELECT offline, last_sync FROM roots", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+        assert_eq!((off, last), (0, None));
+        let v: i64 = c.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+        assert_eq!(v, 3);
+    }
 }
 
 fn migrate(conn: &Connection) -> anyhow::Result<()> {
@@ -56,6 +70,11 @@ fn migrate(conn: &Connection) -> anyhow::Result<()> {
         // UNINDEXED message_id / conversation_id columns.
         conn.execute_batch(SCHEMA_V2)?;
     }
+    if v < 3 {
+        // Index freshness: roots on unreachable drives keep their data and are marked offline;
+        // `last_sync` = end of the last complete reconcile walk (shown in the UI).
+        conn.execute_batch(SCHEMA_V3)?;
+    }
     conn.execute_batch(&format!("PRAGMA user_version={SCHEMA_VERSION}"))?;
     Ok(())
 }
@@ -63,6 +82,11 @@ fn migrate(conn: &Connection) -> anyhow::Result<()> {
 const SCHEMA_V2: &str = r#"
 ALTER TABLE messages ADD COLUMN fts_rowid INTEGER;
 UPDATE messages SET fts_rowid = (SELECT f.rowid FROM messages_fts f WHERE f.message_id = messages.id LIMIT 1);
+"#;
+
+const SCHEMA_V3: &str = r#"
+ALTER TABLE roots ADD COLUMN offline INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE roots ADD COLUMN last_sync TEXT;
 "#;
 
 const SCHEMA_V1: &str = r#"
@@ -84,7 +108,7 @@ CREATE TABLE IF NOT EXISTS files (
   size INTEGER NOT NULL,
   mtime INTEGER NOT NULL,
   content_hash TEXT,
-  status TEXT NOT NULL DEFAULT 'pending', -- pending|text|embedded|skipped|error
+  status TEXT NOT NULL DEFAULT 'pending', -- pending|text|embedded|skipped|error|cloud|locked (v3)
   error TEXT,
   indexed_at TEXT
 );

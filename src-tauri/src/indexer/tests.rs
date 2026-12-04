@@ -258,3 +258,263 @@ fn batch_commit_isolates_failures_and_waits_for_busy_db() {
     assert!(process::is_busy(&e));
     assert!(!process::is_busy(&anyhow::anyhow!("other")));
 }
+
+// ───────────────────────── keeping the index fresh ─────────────────────────
+
+fn status_of(f: &Fixture, name: &str) -> String {
+    f.db.lock().query_row("SELECT status FROM files WHERE name = ?1", [name], |r| r.get(0)).unwrap()
+}
+
+#[test]
+fn unreachable_root_keeps_its_index_and_resumes() {
+    let f = Fixture::new();
+    let id = f.add("drive/work");
+    f.write("drive/work/a.txt", "offline aardvark");
+    f.write("drive/work/b.txt", "second file");
+    f.sync(id, "drive/work");
+    f.index_all();
+    assert_eq!(f.search("aardvark").len(), 1);
+    // "Unplug" the drive: the root folder disappears.
+    std::fs::rename(f.dir.join("drive"), f.dir.join("drive-away")).unwrap();
+    let s = f.sync(id, "drive/work");
+    assert!(s.offline, "{s:?}");
+    assert_eq!(s.removed, 0);
+    assert_eq!(f.count("SELECT count(*) FROM files"), 2);
+    // The index (text included) is kept; search itself hides paths that don't exist right now.
+    assert_eq!(f.count("SELECT count(*) FROM chunks"), 2);
+    // Offline roots' pending files are not picked up for reading.
+    {
+        let conn = f.db.lock();
+        assert!(scan::set_root_offline(&conn, id, true).unwrap());
+        assert!(!scan::set_root_offline(&conn, id, true).unwrap(), "no change");
+        conn.execute("UPDATE files SET status = 'pending'", []).unwrap();
+        assert!(process::next_pending_batch(&conn, 10).unwrap().is_empty());
+        assert_eq!(list_roots(&conn).unwrap()[0].offline, true);
+    }
+    // Back again: reconcile, flag cleared, last sync recorded.
+    std::fs::rename(f.dir.join("drive-away"), f.dir.join("drive")).unwrap();
+    let s = f.sync(id, "drive/work");
+    assert!(!s.offline);
+    let conn = f.db.lock();
+    scan::set_root_synced(&conn, id).unwrap();
+    let r = &list_roots(&conn).unwrap()[0];
+    assert!(!r.offline && r.last_synced.is_some(), "{r:?}");
+    assert_eq!(process::next_pending_batch(&conn, 10).unwrap().len(), 2);
+}
+
+#[cfg(unix)]
+#[test]
+fn unreadable_subfolder_is_not_treated_as_deleted() {
+    use std::os::unix::fs::PermissionsExt;
+    let f = Fixture::new();
+    let id = f.add("u");
+    f.write("u/open/a.txt", "visible");
+    f.write("u/locked/b.txt", "hidden from us later");
+    assert_eq!(f.sync(id, "u").added, 2);
+    let locked = f.dir.join("u/locked");
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let can_read = std::fs::read_dir(&locked).is_ok(); // running as root ignores permissions
+    let s = f.sync(id, "u");
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+    if !can_read {
+        assert_eq!(s.removed, 0, "{s:?}");
+        assert_eq!(f.count("SELECT count(*) FROM files"), 2);
+    }
+}
+
+#[test]
+fn rename_and_move_keep_text_and_vectors() {
+    let f = Fixture::new();
+    let id = f.add("m");
+    f.write("m/old name.txt", "Quarterly zebra report for the board.");
+    f.write("m/a/moved.txt", "Giraffe inventory list for storage.");
+    f.sync(id, "m");
+    f.index_all();
+    let emb = |f: &Fixture| f.count("SELECT count(*) FROM chunks WHERE embed_model = 'm1'");
+    {
+        let conn = f.db.lock();
+        let ids: Vec<i64> = conn.prepare("SELECT id FROM chunks").unwrap().query_map([], |r| r.get(0)).unwrap().map(|r| r.unwrap()).collect();
+        let items: Vec<(i64, Option<Vec<f32>>)> = ids.iter().map(|i| (*i, Some(vec![0.5f32; 4]))).collect();
+        process::store_embeddings(&conn, "m1", &items).unwrap();
+    }
+    assert_eq!(emb(&f), 2);
+    let chunk_ids = |f: &Fixture| -> Vec<i64> {
+        f.db.lock().prepare("SELECT id FROM chunks ORDER BY id").unwrap().query_map([], |r| r.get(0)).unwrap().map(|r| r.unwrap()).collect()
+    };
+    let before = chunk_ids(&f);
+
+    // Rename in place + move to another folder (same name), seen in one full walk.
+    std::fs::rename(f.dir.join("m/old name.txt"), f.dir.join("m/new title.txt")).unwrap();
+    std::fs::create_dir_all(f.dir.join("m/b")).unwrap();
+    std::fs::rename(f.dir.join("m/a/moved.txt"), f.dir.join("m/b/moved.txt")).unwrap();
+    let s = f.sync(id, "m");
+    assert_eq!((s.moved, s.added, s.removed), (2, 0, 0), "{s:?}");
+    assert_eq!(chunk_ids(&f), before, "chunks kept");
+    assert_eq!(emb(&f), 2, "vectors kept");
+    assert_eq!(f.count("SELECT count(*) FROM files WHERE status = 'pending'"), 0, "nothing re-read");
+    // Name search uses the new name; content search still works; old name is gone.
+    assert_eq!(f.search("title").len(), 1);
+    assert!(f.search("old").is_empty());
+    assert_eq!(f.search("zebra").len(), 1);
+    let hits = f.search("giraffe");
+    assert_eq!(hits.len(), 1);
+    assert!(hits[0].path.replace('\\', "/").ends_with("/b/moved.txt"), "{}", hits[0].path);
+
+    // A move reported as two watcher paths (two scopes) in one batch.
+    std::fs::create_dir_all(f.dir.join("m/c")).unwrap();
+    std::fs::rename(f.dir.join("m/b/moved.txt"), f.dir.join("m/c/moved.txt")).unwrap();
+    let root = f.dir.join("m");
+    let conn = f.db.lock();
+    let s = scan::sync_scopes(&conn, &f.lang, id, &root, &[root.join("b/moved.txt"), root.join("c/moved.txt")], &f.data, &|| false).unwrap();
+    assert_eq!((s.moved, s.added, s.removed), (1, 0, 0), "{s:?}");
+    drop(conn);
+    assert_eq!(chunk_ids(&f), before);
+
+    // Two candidates with identical size/mtime/name → ambiguous → treated as new files.
+    let d = f.dir.join("m/d");
+    std::fs::create_dir_all(&d).unwrap();
+    f.write("m/x/same.txt", "same");
+    f.write("m/y/same.txt", "same");
+    let t = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+    for p in ["m/x/same.txt", "m/y/same.txt"] {
+        std::fs::File::options().write(true).open(f.dir.join(p)).unwrap().set_modified(t).unwrap();
+    }
+    f.sync(id, "m");
+    std::fs::remove_dir_all(f.dir.join("m/x")).unwrap();
+    std::fs::remove_dir_all(f.dir.join("m/y")).unwrap();
+    f.write("m/d/same.txt", "same");
+    std::fs::File::options().write(true).open(d.join("same.txt")).unwrap().set_modified(t).unwrap();
+    let s = f.sync(id, "m");
+    assert_eq!((s.moved, s.added, s.removed), (0, 1, 2), "{s:?}");
+}
+
+#[test]
+fn cloud_only_files_are_found_by_name_but_never_read() {
+    let f = Fixture::new();
+    let id = f.add("od");
+    let a = f.write("od/Contract draft.txt", "confidential clause");
+    f.write("od/local.txt", "local words");
+    let root = f.dir.join("od");
+    let found = |cloud_a: bool| scan::Walked {
+        found: scan::walk(&root, &f.data, &|| false)
+            .into_iter()
+            .map(|mut x| {
+                if x.name == "Contract draft.txt" {
+                    x.cloud = cloud_a;
+                }
+                x
+            })
+            .collect(),
+        unreadable: vec![],
+    };
+    let scope = vec![root.to_string_lossy().into_owned()];
+    {
+        let conn = f.db.lock();
+        let s = scan::apply_scopes(&conn, &f.lang, id, &root, &scope, &found(true)).unwrap();
+        assert_eq!(s.added, 2);
+        let pending = process::next_pending_batch(&conn, 10).unwrap();
+        assert_eq!(pending.len(), 1, "the cloud-only file is not queued for reading");
+        assert_eq!(pending[0].name, "local.txt");
+    }
+    assert_eq!(status_of(&f, "Contract draft.txt"), "cloud");
+    assert_eq!(f.search("contract").len(), 1, "found by name");
+    assert_eq!(list_roots(&f.db.lock()).unwrap()[0].cloud_only, 1);
+    // Downloaded ("always keep on this device"): same size/mtime, now readable → queued.
+    {
+        let conn = f.db.lock();
+        let s = scan::apply_scopes(&conn, &f.lang, id, &root, &scope, &found(false)).unwrap();
+        assert_eq!(s.changed, 1);
+    }
+    assert_eq!(status_of(&f, "Contract draft.txt"), "pending");
+    f.index_all();
+    assert_eq!(f.search("clause").len(), 1);
+    // "Free up space" makes it cloud-only again: the text already indexed stays.
+    {
+        let conn = f.db.lock();
+        let s = scan::apply_scopes(&conn, &f.lang, id, &root, &scope, &found(true)).unwrap();
+        assert_eq!(s, scan::SyncStats::default());
+    }
+    assert_eq!(status_of(&f, "Contract draft.txt"), "text");
+    assert_eq!(f.search("clause").len(), 1);
+    // Changed in the cloud while cloud-only: old text dropped, name only again.
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    std::fs::write(&a, "rewritten elsewhere, longer").unwrap();
+    {
+        let conn = f.db.lock();
+        let s = scan::apply_scopes(&conn, &f.lang, id, &root, &scope, &found(true)).unwrap();
+        assert_eq!(s.changed, 1);
+    }
+    assert_eq!(status_of(&f, "Contract draft.txt"), "cloud");
+    assert!(f.search("clause").is_empty());
+    // Real files on this disk are never reported as cloud-only.
+    assert!(!scan::is_cloud_only(&std::fs::metadata(&a).unwrap()));
+}
+
+#[test]
+fn temp_and_partial_files_are_skipped() {
+    for n in ["~$Budget.xlsx", "~WRL0001.tmp", "report.docx.crdownload", "big.pdf.part", "notes.txt~", "x.partial", "a.download", "Book1.tmp"] {
+        assert!(scan::is_temp_file(n), "{n}");
+        assert!(!scan::accept_file(n, Some(10)), "{n}");
+    }
+    for n in ["Budget.xlsx", "temperature.txt", "partner.docx"] {
+        assert!(!scan::is_temp_file(n), "{n}");
+    }
+}
+
+#[test]
+fn locked_files_are_retried_not_failed() {
+    let f = Fixture::new();
+    let id = f.add("l");
+    f.write("l/open.xlsx.txt", "busy");
+    f.sync(id, "l");
+    let conn = f.db.lock();
+    let p = process::next_pending(&conn).unwrap().unwrap();
+    process::set_status(&conn, p.id, "locked").unwrap();
+    assert!(process::next_pending(&conn).unwrap().is_none());
+    assert_eq!(process::retry_locked(&conn).unwrap(), 1);
+    assert!(process::next_pending(&conn).unwrap().is_some());
+    // Windows sharing/lock violations are recognized; other errors are not.
+    let other = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+    assert!(!process::is_lock_error(&other));
+    assert_eq!(process::is_lock_error(&std::io::Error::from_raw_os_error(32)), cfg!(windows));
+}
+
+#[test]
+fn freshness_schedule_helpers() {
+    use super::{reconcile_due, reconcile_interval, slept};
+    use std::time::Duration;
+    let now = chrono::Utc::now();
+    let ago = |m: i64| (now - chrono::Duration::minutes(m)).to_rfc3339();
+    assert!(reconcile_due(None, reconcile_interval(false), now), "never synced");
+    assert!(!reconcile_due(Some(&ago(5)), reconcile_interval(false), now));
+    assert!(reconcile_due(Some(&ago(50)), reconcile_interval(false), now));
+    assert!(reconcile_due(Some(&ago(11)), reconcile_interval(true), now), "remote roots more often");
+    assert!(!reconcile_due(Some(&ago(-5)), reconcile_interval(true), now), "clock moved back");
+    // A night of sleep: wall clock ran 8 h, the monotonic clock 1 s.
+    assert!(slept(Some(Duration::from_secs(8 * 3600)), Duration::from_secs(1)));
+    assert!(!slept(Some(Duration::from_secs(5)), Duration::from_secs(5)));
+    assert!(!slept(None, Duration::from_secs(1)), "wall clock went backwards");
+    if cfg!(windows) {
+        assert!(scan::likely_remote(Path::new(r"\\server\share\docs")));
+    } else {
+        assert!(scan::likely_remote(Path::new("/Volumes/Share/docs")));
+        assert!(!scan::likely_remote(Path::new("/Users/me/Documents")));
+    }
+}
+
+#[test]
+fn watcher_paths_group_per_root() {
+    let roots = vec![(1, PathBuf::from("/r")), (2, PathBuf::from("/s"))];
+    let dirty = vec![
+        PathBuf::from("/r/a/x.txt"),
+        PathBuf::from("/r/a"),
+        PathBuf::from("/r/b/y.txt"),
+        PathBuf::from("/r/node_modules/z.txt"),
+        PathBuf::from("/s/q.txt"),
+        PathBuf::from("/elsewhere/q.txt"),
+    ];
+    let g = super::group_dirty(&roots, dirty);
+    assert_eq!(g.len(), 2);
+    assert_eq!(g[0].2, vec![PathBuf::from("/r/a"), PathBuf::from("/r/b/y.txt")]);
+    assert_eq!(g[1].2, vec![PathBuf::from("/s/q.txt")]);
+}

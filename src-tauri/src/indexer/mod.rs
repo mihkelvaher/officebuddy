@@ -5,6 +5,11 @@
 //! 2. text phase: extract → chunks + FTS (keyword search works without any model);
 //! 3. embed phase: when an embedding model is configured, vectors for prose chunks.
 //! Roots are watched with `notify` (2 s debounce). Control via a channel; status via events.
+//!
+//! Freshness (docs/ARCHITECTURE.md "Keeping the index fresh"): a full reconcile walk at start,
+//! after watcher overflow/errors and after waking from sleep; a periodic stat-only reconcile
+//! per root (more often for network/external drives and roots that can't be watched);
+//! unreachable roots are marked offline and keep their index.
 
 pub mod commands;
 mod power;
@@ -12,14 +17,15 @@ pub mod process;
 pub mod scan;
 
 use crate::{lang::LangRegistry, llm::LlmManager, paths::DataPaths, settings::Settings};
+use rusqlite::OptionalExtension;
 use parking_lot::{Mutex, RwLock};
 use serde::Serialize;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 #[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
@@ -41,11 +47,28 @@ pub struct IndexStatus {
     pub current: Option<String>,
     pub semantic_ready: bool,
     pub message: Option<String>,
+    /// Indexed folders that can't be reached right now (drive unplugged, VPN off, moved).
+    pub offline_roots: u64,
+    /// Files whose content is only in the cloud (OneDrive / iCloud): found by name only.
+    pub cloud_only: u64,
+    /// Oldest "last checked" time (RFC 3339) of the reachable folders.
+    pub last_synced: Option<String>,
 }
 
 impl Default for IndexStatus {
     fn default() -> Self {
-        Self { state: IndexState::Idle, queued: 0, done: 0, total: 0, current: None, semantic_ready: false, message: None }
+        Self {
+            state: IndexState::Idle,
+            queued: 0,
+            done: 0,
+            total: 0,
+            current: None,
+            semantic_ready: false,
+            message: None,
+            offline_roots: 0,
+            cloud_only: 0,
+            last_synced: None,
+        }
     }
 }
 
@@ -140,6 +163,46 @@ const TEXT_BATCH: usize = 25;
 /// Stop filling a text batch after this much work (big files commit sooner / alone).
 const TEXT_BATCH_WORK: Duration = Duration::from_millis(250);
 const TEXT_BATCH_CHUNKS: usize = 2000;
+/// Safety reconcile (stat-only walk) of a local root: catches anything the watcher missed.
+const RECONCILE_LOCAL: Duration = Duration::from_secs(45 * 60);
+/// ... of a network/external root or one that can't be watched (watch events from other
+/// computers are not reported on network shares; Windows drops the watch silently when the
+/// share disconnects).
+const RECONCILE_REMOTE: Duration = Duration::from_secs(10 * 60);
+/// How often an offline root is checked for coming back.
+const OFFLINE_POLL: Duration = Duration::from_secs(2 * 60);
+/// How often files locked by another program are retried.
+const LOCKED_RETRY: Duration = Duration::from_secs(2 * 60);
+/// Wall clock ran this much further than the monotonic clock: the computer was asleep.
+const WAKE_GAP: Duration = Duration::from_secs(60);
+/// After waking up, give network drives / VPN / OneDrive a moment to reconnect.
+const WAKE_GRACE: Duration = Duration::from_secs(20);
+/// Watcher overflow/errors trigger at most one full rescan per this interval.
+const RESCAN_MIN_GAP: Duration = Duration::from_secs(30);
+/// More pending watcher paths than this (huge copy/unzip): rescan instead of tracking each.
+const DIRTY_MAX: usize = 20_000;
+/// How often the schedule (offline polling, locked retry, periodic reconcile) is evaluated.
+const SCHEDULE_EVERY: Duration = Duration::from_secs(15);
+
+/// Interval for the periodic reconcile of a root.
+pub(crate) fn reconcile_interval(remote: bool) -> Duration {
+    if remote { RECONCILE_REMOTE } else { RECONCILE_LOCAL }
+}
+
+/// Is a reconcile due, given the last complete walk (RFC 3339, wall clock so that time spent
+/// asleep counts)?
+pub(crate) fn reconcile_due(last_sync: Option<&str>, interval: Duration, now: chrono::DateTime<chrono::Utc>) -> bool {
+    match last_sync.and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok()) {
+        None => true,
+        Some(t) => (now - t.with_timezone(&chrono::Utc)).to_std().map_or(false, |d| d >= interval),
+    }
+}
+
+/// Did the computer sleep between two loop ticks? (`Instant` does not advance during sleep on
+/// macOS; wall-clock time does.)
+pub(crate) fn slept(wall_delta: Option<Duration>, mono_delta: Duration) -> bool {
+    wall_delta.is_some_and(|w| w > mono_delta + WAKE_GAP)
+}
 
 /// Pause after a piece of background work: about as long as the work took (≈50% duty cycle
 /// on this thread), at most [`GENTLE`], none for trivial work (< 1 ms).
@@ -172,6 +235,19 @@ struct Worker {
     embed_error: Option<String>,
     meta: IndexMeta,
     battery: power::BatteryCheck,
+    /// Full rescan requested (watcher overflow/error, wake) not before this time.
+    rescan_at: Option<Instant>,
+    last_full_sync: Option<Instant>,
+    /// Roots that couldn't be watched: polled with the short interval.
+    unwatched: HashSet<i64>,
+    /// Roots queued for a (gentle) reconcile walk.
+    reconcile: Vec<i64>,
+    last_schedule: Instant,
+    last_offline_poll: Instant,
+    last_locked_retry: Instant,
+    /// After waking from sleep: check remote/offline roots at this time.
+    wake_check_at: Option<Instant>,
+    clock: (SystemTime, Instant),
     last_emit: Instant,
     last_count: Option<Instant>,
     emitted_state: Option<IndexState>,
@@ -213,6 +289,15 @@ impl Worker {
             embed_error: None,
             meta,
             battery: power::BatteryCheck::new(),
+            rescan_at: None,
+            last_full_sync: None,
+            unwatched: HashSet::new(),
+            reconcile: Vec::new(),
+            last_schedule: Instant::now(),
+            last_offline_poll: Instant::now(),
+            last_locked_retry: Instant::now(),
+            wake_check_at: None,
+            clock: (SystemTime::now(), Instant::now()),
             last_emit: Instant::now() - EMIT_EVERY,
             last_count: None,
             emitted_state: None,
@@ -233,13 +318,18 @@ impl Worker {
             }
             Ctl::Fs(paths) => {
                 if paths.is_empty() {
-                    self.need_sync = true;
+                    self.request_rescan();
                 }
                 for p in paths {
                     if !p.starts_with(&self.data_dir) && !p.starts_with(&self.paths.root) {
                         self.dirty.insert(p);
                         self.last_fs = Instant::now();
                     }
+                }
+                if self.dirty.len() > DIRTY_MAX {
+                    log::info!("index: {} changed paths pending, rescanning instead", self.dirty.len());
+                    self.dirty = HashSet::new();
+                    self.request_rescan();
                 }
             }
             Ctl::SettingsChanged => {
@@ -253,13 +343,34 @@ impl Worker {
                 self.embed_retry_at = None; // a model may have been configured
             }
             Ctl::Reindex => {
-                let _ = self.conn.execute("UPDATE files SET status = 'pending', error = NULL", []);
+                // Cloud-only files stay name-only (re-checked by the sync below).
+                let _ = self.conn.execute("UPDATE files SET status = 'pending', error = NULL WHERE status != 'cloud'", []);
                 self.need_sync = true;
                 self.last_count = None;
             }
             Ctl::Wake => {}
         }
         self.status_dirty = true;
+    }
+
+    /// Full rescan soon (rate-limited: watcher errors can repeat).
+    fn request_rescan(&mut self) {
+        let now = Instant::now();
+        let earliest = self.last_full_sync.map_or(now, |t| (t + RESCAN_MIN_GAP).max(now));
+        self.rescan_at = Some(self.rescan_at.map_or(earliest, |t| t.min(earliest)));
+    }
+
+    /// Detect sleep/wake: re-create the watcher (network watches die across sleep) and check
+    /// remote / offline roots after a short grace period.
+    fn check_clock(&mut self) {
+        let (pw, pm) = self.clock;
+        let (wall, mono) = (SystemTime::now(), Instant::now());
+        if slept(wall.duration_since(pw).ok(), mono - pm) {
+            log::info!("index: woke from sleep, re-checking folders");
+            self.rewatch = true;
+            self.wake_check_at = Some(mono + WAKE_GRACE);
+        }
+        self.clock = (wall, mono);
     }
 
     fn drain(&mut self) {
@@ -283,6 +394,7 @@ impl Worker {
         loop {
             self.drain();
             crate::search::vectors::evict_idle();
+            self.check_clock();
             if self.rewatch {
                 drop(watcher.take());
                 watcher = self.make_watcher();
@@ -297,14 +409,20 @@ impl Worker {
                 self.wait(Duration::from_secs(5));
                 continue;
             }
+            if self.rescan_at.is_some_and(|t| Instant::now() >= t) {
+                self.rescan_at = None;
+                self.need_sync = true;
+            }
             if self.need_sync {
                 self.need_sync = false;
                 self.dirty.clear();
+                self.reconcile.clear();
                 self.set_state(IndexState::Scanning, None, None);
                 self.flush_status(true);
                 if let Err(e) = self.full_sync() {
                     log::warn!("index sync failed: {e:#}");
                 }
+                self.last_full_sync = Some(Instant::now());
                 self.last_count = None;
                 continue;
             }
@@ -312,6 +430,14 @@ impl Worker {
                 let dirty: Vec<PathBuf> = std::mem::take(&mut self.dirty).into_iter().collect();
                 if let Err(e) = self.sync_paths(dirty) {
                     log::warn!("index update failed: {e:#}");
+                }
+                self.last_count = None;
+                continue;
+            }
+            self.schedule();
+            if let Some(id) = self.reconcile.pop() {
+                if let Err(e) = self.reconcile_root(id, true) {
+                    log::warn!("index reconcile failed: {e:#}");
                 }
                 self.last_count = None;
                 continue;
@@ -350,14 +476,15 @@ impl Worker {
         }
     }
 
-    fn make_watcher(&self) -> Option<notify::RecommendedWatcher> {
+    fn make_watcher(&mut self) -> Option<notify::RecommendedWatcher> {
         use notify::{EventKind, RecursiveMode, Watcher};
+        self.unwatched.clear();
         let roots = enabled_roots(&self.conn).ok()?;
         if roots.is_empty() {
             return None;
         }
         let tx = self.tx.clone();
-        let mut w = notify::recommended_watcher(move |res: notify::Result<notify::Event>| match res {
+        let w = notify::recommended_watcher(move |res: notify::Result<notify::Event>| match res {
             Ok(ev) => {
                 if matches!(ev.kind, EventKind::Access(_)) {
                     return;
@@ -368,17 +495,117 @@ impl Worker {
                     let _ = tx.send(Ctl::Fs(ev.paths));
                 }
             }
-            Err(_) => {
+            Err(e) => {
+                // Watch broke (folder gone, share disconnected, queue overflow): reconcile.
+                log::info!("index watcher: {e}");
                 let _ = tx.send(Ctl::Fs(vec![]));
             }
-        })
-        .ok()?;
-        for (_, r) in roots {
+        });
+        let mut w = match w {
+            Ok(w) => w,
+            Err(e) => {
+                log::warn!("no file watcher ({e}); folders are checked periodically");
+                self.unwatched.extend(roots.iter().map(|(id, _)| *id));
+                return None;
+            }
+        };
+        for (id, r) in roots {
             if let Err(e) = w.watch(Path::new(&r), RecursiveMode::Recursive) {
-                log::warn!("can't watch {r}: {e}");
+                // e.g. a network drive or an unplugged disk: fall back to polling.
+                log::warn!("can't watch {r}: {e}; checking it periodically instead");
+                self.unwatched.insert(id);
             }
         }
         Some(w)
+    }
+
+    /// Offline polling, retry of locked files and the periodic safety reconcile.
+    fn schedule(&mut self) {
+        let now = Instant::now();
+        let wake = self.wake_check_at.is_some_and(|t| now >= t);
+        if !wake && now.duration_since(self.last_schedule) < SCHEDULE_EVERY {
+            return;
+        }
+        self.last_schedule = now;
+        if wake {
+            self.wake_check_at = None;
+        }
+        if now.duration_since(self.last_locked_retry) >= LOCKED_RETRY {
+            self.last_locked_retry = now;
+            let _ = process::retry_locked(&self.conn);
+        }
+        let Ok(roots) = root_freshness(&self.conn) else { return };
+        let poll_offline = wake || now.duration_since(self.last_offline_poll) >= OFFLINE_POLL;
+        if poll_offline {
+            self.last_offline_poll = now;
+        }
+        let mut on_battery: Option<bool> = None; // asked only when a reconcile is due
+        let wall = chrono::Utc::now();
+        for r in roots {
+            if self.reconcile.contains(&r.id) {
+                continue;
+            }
+            let path = Path::new(&r.path);
+            if r.offline {
+                if poll_offline && path.is_dir() {
+                    log::info!("index: {} is reachable again", r.path);
+                    let _ = scan::set_root_offline(&self.conn, r.id, false);
+                    self.rewatch = true;
+                    self.reconcile.push(r.id);
+                    self.status_dirty = true;
+                }
+                continue;
+            }
+            let remote = self.unwatched.contains(&r.id) || scan::likely_remote(path);
+            let due = (wake && remote)
+                || (reconcile_due(r.last_sync.as_deref(), reconcile_interval(remote), wall)
+                    && !*on_battery.get_or_insert_with(|| self.battery.on_battery()));
+            if due {
+                if remote {
+                    self.rewatch = true; // revive a watch the OS may have dropped silently
+                }
+                self.reconcile.push(r.id);
+            }
+        }
+    }
+
+    /// Stat-only walk of one root (diff by size + mtime). `gentle` paces the walk.
+    fn reconcile_root(&mut self, id: i64, gentle: bool) -> anyhow::Result<()> {
+        let Some(root) = self
+            .conn
+            .query_row("SELECT path FROM roots WHERE id = ?1 AND enabled = 1", [id], |r| r.get::<_, String>(0))
+            .optional()?
+        else {
+            return Ok(());
+        };
+        let lang = self.lang();
+        let root = PathBuf::from(root);
+        let inner = self.inner.clone();
+        let stop = move || {
+            if gentle {
+                std::thread::sleep(Duration::from_millis(2)); // ≈ every 256 entries
+            }
+            inner.paused.load(Ordering::Relaxed)
+        };
+        let stats = scan::sync_scope(&self.conn, &lang, id, &root, &root, &self.data_dir, &stop)?;
+        self.after_sync(id, &root, stats);
+        Ok(())
+    }
+
+    /// Record the outcome of a complete walk of a root.
+    fn after_sync(&mut self, id: i64, root: &Path, stats: scan::SyncStats) {
+        if stats.offline {
+            if process::retry_busy(|| Ok(scan::set_root_offline(&self.conn, id, true)?)).unwrap_or(false) {
+                log::info!("index: {} is not reachable; keeping its index", root.display());
+                self.status_dirty = true;
+            }
+        } else if !self.stop_flag() {
+            let _ = process::retry_busy(|| Ok(scan::set_root_synced(&self.conn, id)?));
+            self.status_dirty = true;
+        }
+        if stats != scan::SyncStats::default() {
+            log::info!("index sync {}: {stats:?}", root.display());
+        }
     }
 
     fn stop_flag(&self) -> bool {
@@ -386,39 +613,24 @@ impl Worker {
         self.inner.paused.load(Ordering::Relaxed)
     }
 
+    /// Reconcile every enabled root (start, rescan after watcher overflow / wake).
     fn full_sync(&mut self) -> anyhow::Result<()> {
-        let lang = self.lang();
-        for (id, root) in enabled_roots(&self.conn)? {
-            let root = PathBuf::from(root);
-            let inner = self.inner.clone();
-            let stop = move || inner.paused.load(Ordering::Relaxed);
-            scan::sync_scope(&self.conn, &lang, id, &root, &root, &self.data_dir, &stop)?;
+        for (id, _) in enabled_roots(&self.conn)? {
+            self.reconcile_root(id, false)?;
             self.drain();
         }
         Ok(())
     }
 
-    fn sync_paths(&mut self, mut dirty: Vec<PathBuf>) -> anyhow::Result<()> {
+    fn sync_paths(&mut self, dirty: Vec<PathBuf>) -> anyhow::Result<()> {
         let lang = self.lang();
         let roots: Vec<(i64, PathBuf)> = enabled_roots(&self.conn)?.into_iter().map(|(i, p)| (i, PathBuf::from(p))).collect();
-        // Shortest first so a changed folder covers changes inside it.
-        dirty.sort_by_key(|p| p.components().count());
-        let mut done: Vec<PathBuf> = Vec::new();
-        for p in dirty {
-            if done.iter().any(|d| p.starts_with(d)) {
-                continue;
-            }
-            let Some((id, root)) = roots.iter().filter(|(_, r)| p.starts_with(r)).max_by_key(|(_, r)| r.as_os_str().len())
-            else {
-                continue;
-            };
-            if p != *root && scan::excluded_under(root, &p) {
-                continue;
-            }
+        let groups = group_dirty(&roots, dirty);
+        for (id, root, scopes) in groups {
             let stop = || self.stop_flag();
-            scan::sync_scope(&self.conn, &lang, *id, root, &p, &self.data_dir, &stop)?;
-            if p.is_dir() || !p.exists() {
-                done.push(p);
+            let stats = scan::sync_scopes(&self.conn, &lang, id, &root, &scopes, &self.data_dir, &stop)?;
+            if stats.offline {
+                self.after_sync(id, &root, stats);
             }
         }
         Ok(())
@@ -432,18 +644,41 @@ impl Worker {
         let started = Instant::now();
         let mut items: Vec<(process::Pending, process::Prepared)> = Vec::new();
         let mut chunks_total = 0usize;
+        let mut lost_roots: HashSet<i64> = HashSet::new();
         for p in batch {
+            if lost_roots.contains(&p.root_id) {
+                continue; // stays pending until the folder is reachable again
+            }
             if !items.is_empty() && (started.elapsed() >= TEXT_BATCH_WORK || chunks_total >= TEXT_BATCH_CHUNKS || self.stop_flag()) {
                 break; // the rest stays pending for the next round
             }
             let path = PathBuf::from(&p.path);
             // The file may have changed since it was queued: re-check before reading.
             match std::fs::metadata(&path) {
-                Ok(md) if md.len() as i64 == p.size && scan::mtime_ms(&md) == p.mtime => {}
+                Ok(md) if md.len() as i64 == p.size && scan::mtime_ms(&md) == p.mtime => {
+                    if scan::is_cloud_only(&md) {
+                        // Reading would download it: keep it findable by name only.
+                        let _ = process::retry_busy(|| Ok(process::set_status(&self.conn, p.id, "cloud")?));
+                        continue;
+                    }
+                    if let Err(e) = std::fs::File::open(&path) {
+                        if process::is_lock_error(&e) {
+                            let _ = process::retry_busy(|| Ok(process::set_status(&self.conn, p.id, "locked")?));
+                            continue;
+                        }
+                    }
+                }
                 Ok(_) => {
                     self.dirty.insert(path);
                     self.last_fs = Instant::now() - DEBOUNCE;
                     let _ = self.conn.execute("UPDATE files SET status = 'error', error = 'changed while reading' WHERE id = ?1 AND status = 'pending'", [p.id]);
+                    continue;
+                }
+                Err(_) if !Path::new(&p.root).is_dir() => {
+                    // The whole folder is unreachable (drive unplugged, VPN off): keep its
+                    // index; its files stay pending until it is back.
+                    self.after_sync(p.root_id, Path::new(&p.root), scan::SyncStats { offline: true, ..Default::default() });
+                    lost_roots.insert(p.root_id);
                     continue;
                 }
                 Err(_) => {
@@ -456,6 +691,16 @@ impl Worker {
                 Ok(Ok(chunks)) => {
                     chunks_total += chunks.len();
                     process::Prepared::Chunks(chunks)
+                }
+                Ok(Err(e)) if process::chain_is_lock_error(&e) => {
+                    let _ = process::retry_busy(|| Ok(process::set_status(&self.conn, p.id, "locked")?));
+                    continue;
+                }
+                Ok(Err(_)) if !Path::new(&p.root).is_dir() => {
+                    // Lost the drive while reading: not the file's fault.
+                    self.after_sync(p.root_id, Path::new(&p.root), scan::SyncStats { offline: true, ..Default::default() });
+                    lost_roots.insert(p.root_id);
+                    continue;
                 }
                 Ok(Err(e)) => process::Prepared::Failed(format!("{e:#}")),
                 Err(_) => process::Prepared::Failed("This file couldn’t be read.".into()),
@@ -588,22 +833,37 @@ impl Worker {
         }
         self.last_count = Some(Instant::now());
         let fp = self.llm.embed_fingerprint();
+        // Pending files of offline roots can't be read now: not counted as queued.
         let counts = self.conn.query_row(
-            "SELECT count(*), coalesce(sum(status = 'pending'), 0), coalesce(sum(status = 'text'), 0),
-                    coalesce(sum(status = 'embedded'), 0)
+            "SELECT count(*), coalesce(sum(f.status = 'pending' AND r.offline = 0), 0), coalesce(sum(f.status = 'text'), 0),
+                    coalesce(sum(f.status = 'embedded'), 0), coalesce(sum(f.status = 'cloud'), 0)
              FROM files f JOIN roots r ON r.id = f.root_id WHERE r.enabled = 1",
             [],
-            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?, r.get::<_, i64>(3)?)),
+            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?, r.get::<_, i64>(3)?, r.get::<_, i64>(4)?)),
         );
-        if let Ok((total, pending, text, embedded)) = counts {
+        let roots = self.conn.query_row(
+            "SELECT coalesce(sum(offline), 0), min(CASE WHEN offline = 0 THEN last_sync END) FROM roots WHERE enabled = 1",
+            [],
+            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Option<String>>(1)?)),
+        );
+        if let (Ok((total, pending, text, embedded, cloud)), Ok((offline, last_synced))) = (counts, roots) {
             let queued = pending + if fp.is_some() && self.embed_retry_at.is_none() { text } else { 0 };
             let mut s = self.inner.status.write();
             let semantic = fp.is_some() && embedded > 0;
-            if s.total != total as u64 || s.queued != queued as u64 || s.semantic_ready != semantic {
+            if s.total != total as u64
+                || s.queued != queued as u64
+                || s.semantic_ready != semantic
+                || s.cloud_only != cloud as u64
+                || s.offline_roots != offline as u64
+                || s.last_synced != last_synced
+            {
                 s.total = total as u64;
                 s.queued = queued as u64;
                 s.done = (total - queued).max(0) as u64;
                 s.semantic_ready = semantic;
+                s.cloud_only = cloud as u64;
+                s.offline_roots = offline as u64;
+                s.last_synced = last_synced;
                 self.status_dirty = true;
             }
         }
@@ -635,6 +895,42 @@ impl Worker {
 
 fn meta_path(paths: &DataPaths) -> PathBuf {
     paths.root.join("index-meta.json")
+}
+
+pub(crate) struct RootFreshness {
+    pub id: i64,
+    pub path: String,
+    pub offline: bool,
+    pub last_sync: Option<String>,
+}
+
+pub(crate) fn root_freshness(conn: &rusqlite::Connection) -> rusqlite::Result<Vec<RootFreshness>> {
+    conn.prepare("SELECT id, path, offline, last_sync FROM roots WHERE enabled = 1")?
+        .query_map([], |r| Ok(RootFreshness { id: r.get(0)?, path: r.get(1)?, offline: r.get::<_, i64>(2)? != 0, last_sync: r.get(3)? }))?
+        .collect()
+}
+
+/// Watcher paths → per root, the scopes to re-walk (most specific root wins; a changed folder
+/// covers changes inside it; excluded paths are dropped).
+pub(crate) fn group_dirty(roots: &[(i64, PathBuf)], mut dirty: Vec<PathBuf>) -> Vec<(i64, PathBuf, Vec<PathBuf>)> {
+    dirty.sort_by_key(|p| p.components().count());
+    let mut groups: HashMap<i64, (PathBuf, Vec<PathBuf>)> = HashMap::new();
+    for p in dirty {
+        let Some((id, root)) = roots.iter().filter(|(_, r)| p.starts_with(r)).max_by_key(|(_, r)| r.as_os_str().len()) else {
+            continue;
+        };
+        if p != *root && scan::excluded_under(root, &p) {
+            continue;
+        }
+        let g = groups.entry(*id).or_insert_with(|| (root.clone(), Vec::new()));
+        if g.1.iter().any(|s| p.starts_with(s)) {
+            continue;
+        }
+        g.1.push(p);
+    }
+    let mut out: Vec<_> = groups.into_iter().map(|(id, (root, scopes))| (id, root, scopes)).collect();
+    out.sort_by_key(|g| g.0);
+    out
 }
 
 pub(crate) fn enabled_roots(conn: &rusqlite::Connection) -> rusqlite::Result<Vec<(i64, String)>> {

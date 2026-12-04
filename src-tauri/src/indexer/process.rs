@@ -52,6 +52,9 @@ pub struct Pending {
     pub name: String,
     pub size: i64,
     pub mtime: i64,
+    pub root_id: i64,
+    /// The indexed folder this file belongs to.
+    pub root: String,
 }
 
 pub struct PreparedChunk {
@@ -66,11 +69,47 @@ pub fn next_pending(conn: &Connection) -> rusqlite::Result<Option<Pending>> {
     Ok(next_pending_batch(conn, 1)?.into_iter().next())
 }
 
-/// Up to `n` pending files, newest-modified first.
+/// Up to `n` pending files of reachable, enabled roots, newest-modified first (so a file the
+/// user just saved is read before an old backlog).
 pub fn next_pending_batch(conn: &Connection, n: usize) -> rusqlite::Result<Vec<Pending>> {
-    conn.prepare_cached("SELECT id, path, name, size, mtime FROM files WHERE status = 'pending' ORDER BY mtime DESC LIMIT ?1")?
-        .query_map([n as i64], |r| Ok(Pending { id: r.get(0)?, path: r.get(1)?, name: r.get(2)?, size: r.get(3)?, mtime: r.get(4)? }))?
-        .collect()
+    conn.prepare_cached(
+        "SELECT f.id, f.path, f.name, f.size, f.mtime, f.root_id, r.path FROM files f JOIN roots r ON r.id = f.root_id
+         WHERE f.status = 'pending' AND r.enabled = 1 AND r.offline = 0 ORDER BY f.mtime DESC LIMIT ?1",
+    )?
+    .query_map([n as i64], |r| {
+        Ok(Pending {
+            id: r.get(0)?,
+            path: r.get(1)?,
+            name: r.get(2)?,
+            size: r.get(3)?,
+            mtime: r.get(4)?,
+            root_id: r.get(5)?,
+            root: r.get(6)?,
+        })
+    })?
+    .collect()
+}
+
+/// Set a file's status (e.g. 'cloud', 'locked') without touching its chunks.
+pub fn set_status(conn: &Connection, id: i64, status: &str) -> rusqlite::Result<()> {
+    conn.execute("UPDATE files SET status = ?2, error = NULL WHERE id = ?1", params![id, status])?;
+    Ok(())
+}
+
+/// Files that were open/locked by another program get another try.
+pub fn retry_locked(conn: &Connection) -> rusqlite::Result<usize> {
+    conn.execute("UPDATE files SET status = 'pending' WHERE status = 'locked'", [])
+}
+
+/// Is this error "another program has the file open exclusively" (Windows sharing / lock
+/// violation)? Such files are retried later instead of being marked unreadable.
+pub fn is_lock_error(e: &std::io::Error) -> bool {
+    cfg!(windows) && matches!(e.raw_os_error(), Some(32 | 33))
+}
+
+/// [`is_lock_error`] anywhere in an error chain.
+pub fn chain_is_lock_error(e: &anyhow::Error) -> bool {
+    e.chain().any(|c| c.downcast_ref::<std::io::Error>().is_some_and(is_lock_error))
 }
 
 /// Segments → chunk texts. Extract already chunks long text; oversize segments are split again.

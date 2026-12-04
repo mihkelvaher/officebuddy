@@ -57,9 +57,19 @@ pub fn is_secret_file(name: &str) -> bool {
         || EXTS.iter().any(|e| n.ends_with(e))
 }
 
+/// Files that are being written or are scratch copies: Office owner/lock files (`~$x.docx`),
+/// Word temp files (`~WRL0001.tmp`), editor backups (`x.txt~`), partial downloads
+/// (`.crdownload`, `.part`, `.partial`, `.download`) and `.tmp` files. (Most are also caught by
+/// the supported-type list; this keeps the rule explicit.)
+pub fn is_temp_file(name: &str) -> bool {
+    let n = name.to_ascii_lowercase();
+    const EXTS: &[&str] = &[".tmp", ".temp", ".crdownload", ".part", ".partial", ".download", ".opdownload", ".!ut"];
+    n.starts_with("~$") || n.starts_with("~wrl") || n.ends_with('~') || EXTS.iter().any(|e| n.ends_with(e))
+}
+
 /// Name/type/size rules for a file (size `None` = unknown, not checked).
 pub fn accept_file(name: &str, size: Option<u64>) -> bool {
-    if name.starts_with('.') || name.starts_with("~$") || is_secret_file(name) {
+    if name.starts_with('.') || is_temp_file(name) || is_secret_file(name) {
         return false;
     }
     let ext = ext_of(Path::new(name));
@@ -91,6 +101,53 @@ pub struct Found {
     pub ext: String,
     pub size: i64,
     pub mtime: i64,
+    /// Cloud-only placeholder (OneDrive Files On-Demand, iCloud/File Provider dataless file):
+    /// the name is indexed, the content is never read (reading would download it).
+    pub cloud: bool,
+}
+
+/// Windows file attributes that mark a cloud placeholder whose data is not on this disk.
+#[cfg_attr(not(windows), allow(dead_code))]
+const WIN_CLOUD_ATTRS: u32 = 0x0040_0000 /* RECALL_ON_DATA_ACCESS */ | 0x0004_0000 /* RECALL_ON_OPEN */ | 0x1000 /* OFFLINE */;
+/// macOS `st_flags` bit of a "dataless" file (File Provider / iCloud Drive evicted file).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+const SF_DATALESS: u32 = 0x4000_0000;
+
+/// Is this file's content only in the cloud (opening/reading it would start a download)?
+/// Uses metadata only; never opens the file.
+pub fn is_cloud_only(md: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        return md.file_attributes() & WIN_CLOUD_ATTRS != 0;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        #[allow(deprecated)]
+        use std::os::macos::fs::MetadataExt;
+        return md.st_flags() & SF_DATALESS != 0;
+    }
+    #[allow(unreachable_code)]
+    {
+        let _ = md;
+        false
+    }
+}
+
+/// Root on a network share or external/removable drive (heuristic, no OS calls): changes made
+/// by other computers are often not reported by the file watcher there, and the drive can go
+/// away, so it is reconciled more often. Windows: UNC paths and drive letters other than the
+/// system drive; macOS: anything under /Volumes.
+pub fn likely_remote(root: &Path) -> bool {
+    let s = root.to_string_lossy();
+    if cfg!(windows) {
+        if s.starts_with(r"\\") || s.starts_with("//") {
+            return true;
+        }
+        let sys = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".into());
+        return s.len() >= 2 && s.as_bytes()[1] == b':' && !s[..2].eq_ignore_ascii_case(&sys[..sys.len().min(2)]);
+    }
+    s.starts_with("/Volumes/")
 }
 
 pub fn mtime_ms(md: &std::fs::Metadata) -> i64 {
@@ -101,10 +158,25 @@ pub fn mtime_ms(md: &std::fs::Metadata) -> i64 {
         .unwrap_or(0)
 }
 
+/// Result of walking a scope.
+#[derive(Debug, Default)]
+pub struct Walked {
+    pub found: Vec<Found>,
+    /// Folders (or the scope itself) that could not be read (permissions, a network hiccup):
+    /// indexed files below them are kept as they are instead of being treated as deleted.
+    pub unreadable: Vec<PathBuf>,
+}
+
 /// Walk `scope` (a folder or a single file) applying the skip rules.
 /// `stop` is polled so a long walk can be abandoned.
 pub fn walk(scope: &Path, data_dir: &Path, stop: &dyn Fn() -> bool) -> Vec<Found> {
-    let mut out = Vec::new();
+    walk_full(scope, data_dir, stop).found
+}
+
+/// Like [`walk`], also reporting unreadable folders. Symbolic links / junctions are not
+/// followed (no loops, no double indexing); only file metadata is read (stat-only).
+pub fn walk_full(scope: &Path, data_dir: &Path, stop: &dyn Fn() -> bool) -> Walked {
+    let mut out = Walked::default();
     let it = walkdir::WalkDir::new(scope).follow_links(false).into_iter().filter_entry(|e| {
         if e.path().starts_with(data_dir) {
             return false;
@@ -118,7 +190,17 @@ pub fn walk(scope: &Path, data_dir: &Path, stop: &dyn Fn() -> bool) -> Vec<Found
         if n % 256 == 0 && stop() {
             break;
         }
-        let Ok(e) = e else { continue };
+        let e = match e {
+            Ok(e) => e,
+            Err(err) => {
+                // A folder we can't list: keep what we know about it.
+                let gone = err.io_error().is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound);
+                if let (Some(p), false) = (err.path(), gone) {
+                    out.unreadable.push(p.to_path_buf());
+                }
+                continue;
+            }
+        };
         if !e.file_type().is_file() {
             continue;
         }
@@ -127,12 +209,13 @@ pub fn walk(scope: &Path, data_dir: &Path, stop: &dyn Fn() -> bool) -> Vec<Found
         if !accept_file(&name, Some(md.len())) {
             continue;
         }
-        out.push(Found {
+        out.found.push(Found {
             path: e.path().to_string_lossy().into_owned(),
             ext: ext_of(e.path()),
             name,
             size: md.len() as i64,
             mtime: mtime_ms(&md),
+            cloud: is_cloud_only(&md),
         });
     }
     out
@@ -182,8 +265,8 @@ pub fn delete_root_files(conn: &Connection, root_id: i64) -> rusqlite::Result<()
 
 pub fn insert_file(conn: &Connection, lang: &LangRegistry, root_id: i64, root: &Path, f: &Found) -> rusqlite::Result<i64> {
     conn.execute(
-        "INSERT INTO files (root_id, path, name, ext, size, mtime, status) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'pending')",
-        params![root_id, f.path, f.name, f.ext, f.size, f.mtime],
+        "INSERT INTO files (root_id, path, name, ext, size, mtime, status) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        params![root_id, f.path, f.name, f.ext, f.size, f.mtime, if f.cloud { "cloud" } else { "pending" }],
     )?;
     let id = conn.last_insert_rowid();
     conn.execute(
@@ -193,17 +276,54 @@ pub fn insert_file(conn: &Connection, lang: &LangRegistry, root_id: i64, root: &
     Ok(id)
 }
 
+/// A file was renamed or moved: point its row at the new path and keep its text and vectors
+/// (nothing is read or embedded again). The name row is rebuilt; if the file name changed,
+/// the chunks' FTS rows are rebuilt too (their `name` column holds the file name).
+pub fn move_file(conn: &Connection, lang: &LangRegistry, id: i64, root_id: i64, root: &Path, f: &Found) -> rusqlite::Result<()> {
+    let (old_name, status): (String, String) =
+        conn.query_row("SELECT name, status FROM files WHERE id = ?1", [id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    let status = if status == "cloud" && !f.cloud { "pending".to_string() } else { status };
+    conn.execute(
+        "UPDATE files SET root_id = ?2, path = ?3, name = ?4, ext = ?5, status = ?6 WHERE id = ?1",
+        params![id, root_id, f.path, f.name, f.ext, status],
+    )?;
+    conn.execute("DELETE FROM chunks_fts WHERE rowid = ?1", [-id])?;
+    conn.execute(
+        "INSERT INTO chunks_fts (rowid, text, norm, name) VALUES (?1, '', '', ?2)",
+        params![-id, name_row_text(lang, root, Path::new(&f.path))],
+    )?;
+    if old_name != f.name {
+        let rows: Vec<(i64, String)> = conn
+            .prepare_cached("SELECT id, text FROM chunks WHERE file_id = ?1")?
+            .query_map([id], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<Result<_, _>>()?;
+        let name = crate::lang::fold(&f.name);
+        for (cid, text) in rows {
+            conn.execute("DELETE FROM chunks_fts WHERE rowid = ?1", [cid])?;
+            conn.execute(
+                "INSERT INTO chunks_fts (rowid, text, norm, name) VALUES (?1, ?2, ?3, ?4)",
+                params![cid, text, lang.normalize(&text), name],
+            )?;
+        }
+    }
+    Ok(())
+}
+
 #[derive(Debug, Default, Clone, Copy, PartialEq)]
 pub struct SyncStats {
     pub added: usize,
     pub changed: usize,
     pub removed: usize,
+    /// Renamed/moved files whose text and vectors were kept.
+    pub moved: usize,
+    /// The root folder is not reachable (unplugged drive, VPN off, deleted): nothing changed.
+    pub offline: bool,
 }
 
 /// Bring the DB in line with disk for everything at or below `scope` inside root `root_id`.
 /// Diff by path + size + mtime: new → insert (pending, name searchable at once), changed →
-/// chunks cleared and re-queued, vanished → deleted. If the root folder itself is gone
-/// (unplugged drive) nothing is deleted.
+/// chunks cleared and re-queued, vanished → deleted, renamed/moved → row re-pointed. If the
+/// root folder itself is gone (unplugged drive) nothing is deleted and `offline` is set.
 pub fn sync_scope(
     conn: &Connection,
     lang: &LangRegistry,
@@ -213,63 +333,161 @@ pub fn sync_scope(
     data_dir: &Path,
     stop: &dyn Fn() -> bool,
 ) -> anyhow::Result<SyncStats> {
-    let stats = SyncStats::default();
-    if !root.is_dir() {
-        return Ok(stats);
-    }
-    let found = if scope.exists() && !excluded_under(root, scope) { walk(scope, data_dir, stop) } else { vec![] };
-    if stop() {
-        return Ok(stats);
-    }
-    let scope_s = scope.to_string_lossy().into_owned();
-    // Retried as a whole while the database is busy (the walk above is not repeated).
-    crate::indexer::process::retry_busy(|| apply_scope(conn, lang, root_id, root, &scope_s, &found))
+    sync_scopes(conn, lang, root_id, root, &[scope.to_path_buf()], data_dir, stop)
 }
 
-fn apply_scope(conn: &Connection, lang: &LangRegistry, root_id: i64, root: &Path, scope_s: &str, found: &[Found]) -> anyhow::Result<SyncStats> {
+/// [`sync_scope`] for several scopes of one root in one transaction, so a file moved from one
+/// scope to another (two watcher events) is recognized as a move.
+pub fn sync_scopes(
+    conn: &Connection,
+    lang: &LangRegistry,
+    root_id: i64,
+    root: &Path,
+    scopes: &[PathBuf],
+    data_dir: &Path,
+    stop: &dyn Fn() -> bool,
+) -> anyhow::Result<SyncStats> {
+    if !root.is_dir() {
+        return Ok(SyncStats { offline: true, ..Default::default() });
+    }
+    let mut walked = Walked::default();
+    for scope in scopes {
+        // A vanished or excluded scope counts as empty: its rows are removed.
+        if scope.exists() && !excluded_under(root, scope) {
+            let w = walk_full(scope, data_dir, stop);
+            walked.found.extend(w.found);
+            walked.unreadable.extend(w.unreadable);
+        }
+        if stop() {
+            return Ok(SyncStats::default());
+        }
+    }
+    // The drive went away during the walk: missing files are not deletions.
+    if !root.is_dir() {
+        return Ok(SyncStats { offline: true, ..Default::default() });
+    }
+    let scopes_s: Vec<String> = scopes.iter().map(|s| s.to_string_lossy().into_owned()).collect();
+    // Retried as a whole while the database is busy (the walk above is not repeated).
+    crate::indexer::process::retry_busy(|| apply_scopes(conn, lang, root_id, root, &scopes_s, &walked))
+}
+
+fn under(path: &str, dir: &str) -> bool {
+    path == dir
+        || path.strip_prefix(dir.trim_end_matches(['/', '\\'])).is_some_and(|r| r.starts_with(['/', '\\']))
+}
+
+struct Existing {
+    id: i64,
+    size: i64,
+    mtime: i64,
+    status: String,
+}
+
+pub(crate) fn apply_scopes(conn: &Connection, lang: &LangRegistry, root_id: i64, root: &Path, scopes: &[String], walked: &Walked) -> anyhow::Result<SyncStats> {
     let mut stats = SyncStats::default();
-    let prefix = format!("{}{}", scope_s.trim_end_matches(['/', '\\']), std::path::MAIN_SEPARATOR);
     let tx = crate::indexer::process::write_tx(conn)?;
-    let mut existing: HashMap<String, (i64, i64, i64)> = HashMap::new();
+    let mut existing: HashMap<String, Existing> = HashMap::new();
     {
         let mut st = tx.prepare(
-            "SELECT id, path, size, mtime FROM files
+            "SELECT id, path, size, mtime, status FROM files
              WHERE root_id = ?1 AND (path = ?2 OR substr(path, 1, ?3) = ?4)",
         )?;
-        let mut rows = st.query(params![root_id, scope_s, prefix.chars().count() as i64, prefix])?;
-        while let Some(r) = rows.next()? {
-            existing.insert(r.get(1)?, (r.get(0)?, r.get(2)?, r.get(3)?));
+        for scope_s in scopes {
+            let prefix = format!("{}{}", scope_s.trim_end_matches(['/', '\\']), std::path::MAIN_SEPARATOR);
+            let mut rows = st.query(params![root_id, scope_s, prefix.chars().count() as i64, prefix])?;
+            while let Some(r) = rows.next()? {
+                existing.insert(r.get(1)?, Existing { id: r.get(0)?, size: r.get(2)?, mtime: r.get(3)?, status: r.get(4)? });
+            }
         }
     }
-    for f in found {
+    // Files below folders we couldn't read are left alone.
+    let unreadable: Vec<String> = walked.unreadable.iter().map(|p| p.to_string_lossy().into_owned()).collect();
+    if !unreadable.is_empty() {
+        existing.retain(|path, _| !unreadable.iter().any(|u| under(path, u)));
+    }
+    let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    let mut new_files: Vec<&Found> = Vec::new();
+    for f in &walked.found {
+        if !seen.insert(f.path.as_str()) {
+            continue;
+        }
         match existing.remove(&f.path) {
-            Some((id, size, mtime)) => {
-                if size != f.size || mtime != f.mtime {
-                    clear_chunks(&tx, id)?;
+            Some(e) => {
+                if e.size != f.size || e.mtime != f.mtime {
+                    clear_chunks(&tx, e.id)?;
                     tx.execute(
-                        "UPDATE files SET size = ?2, mtime = ?3, status = 'pending', error = NULL WHERE id = ?1",
-                        params![id, f.size, f.mtime],
+                        "UPDATE files SET size = ?2, mtime = ?3, status = ?4, error = NULL WHERE id = ?1",
+                        params![e.id, f.size, f.mtime, if f.cloud { "cloud" } else { "pending" }],
                     )?;
                     stats.changed += 1;
+                } else if e.status == "cloud" && !f.cloud {
+                    // Downloaded ("always keep on this device"): now its text can be read.
+                    tx.execute("UPDATE files SET status = 'pending', error = NULL WHERE id = ?1", [e.id])?;
+                    stats.changed += 1;
                 }
+                // Indexed earlier and now cloud-only ("free up space"): the text stays valid.
             }
-            None => {
-                // The same path might belong to another root row (shouldn't, roots don't nest).
-                let other: Option<i64> =
-                    tx.query_row("SELECT id FROM files WHERE path = ?1", [&f.path], |r| r.get(0)).optional()?;
-                if other.is_none() {
-                    insert_file(&tx, lang, root_id, root, f)?;
-                    stats.added += 1;
-                }
-            }
+            None => new_files.push(f),
         }
     }
-    for (_, (id, _, _)) in existing {
-        delete_file(&tx, id)?;
+    // Renames/moves: a vanished file and a new one with the same size, mtime and type, and the
+    // same name or the same folder (renaming/moving keeps the modification time).
+    let mut vanished: HashMap<(i64, i64), Vec<String>> = HashMap::new();
+    for (path, e) in &existing {
+        vanished.entry((e.size, e.mtime)).or_default().push(path.clone());
+    }
+    for f in new_files {
+        let other: Option<i64> = tx.query_row("SELECT id FROM files WHERE path = ?1", [&f.path], |r| r.get(0)).optional()?;
+        if other.is_some() {
+            continue; // belongs to another root row (roots don't nest)
+        }
+        let fp = Path::new(&f.path);
+        let candidates: Vec<String> = vanished
+            .get(&(f.size, f.mtime))
+            .map(|v| {
+                v.iter()
+                    .filter(|old| {
+                        let op = Path::new(old.as_str());
+                        ext_of(op) == f.ext && (op.file_name() == fp.file_name() || op.parent() == fp.parent())
+                    })
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        if candidates.len() == 1 {
+            let old = &candidates[0];
+            if let Some(e) = existing.remove(old) {
+                if let Some(v) = vanished.get_mut(&(f.size, f.mtime)) {
+                    v.retain(|p| p != old);
+                }
+                move_file(&tx, lang, e.id, root_id, root, f)?;
+                stats.moved += 1;
+                continue;
+            }
+        }
+        insert_file(&tx, lang, root_id, root, f)?;
+        stats.added += 1;
+    }
+    for (_, e) in existing {
+        delete_file(&tx, e.id)?;
         stats.removed += 1;
     }
     tx.commit()?;
     Ok(stats)
+}
+
+/// Mark a root reachable / unreachable. Returns true if the flag changed.
+pub fn set_root_offline(conn: &Connection, root_id: i64, offline: bool) -> rusqlite::Result<bool> {
+    Ok(conn.execute("UPDATE roots SET offline = ?2 WHERE id = ?1 AND offline != ?2", params![root_id, offline as i64])? > 0)
+}
+
+/// A complete reconcile walk of the root finished now.
+pub fn set_root_synced(conn: &Connection, root_id: i64) -> rusqlite::Result<()> {
+    conn.execute(
+        "UPDATE roots SET last_sync = ?2, offline = 0 WHERE id = ?1",
+        params![root_id, chrono::Utc::now().to_rfc3339()],
+    )?;
+    Ok(())
 }
 
 /// Make an absolute, canonical path string (no `\\?\` prefix on Windows).

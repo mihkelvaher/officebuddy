@@ -56,6 +56,32 @@ runtime status reports it as ready.
 | `versions` | snapshot on save / before AI edits, list, restore, prune |
 | `docs` | office document load/save models for the editor (docx paragraphs, xlsx cells) |
 
+## Keeping the index fresh
+
+The indexer (`src-tauri/src/indexer`) keeps the index in step with disk without user action.
+Everything is diffed by path + size + mtime (stat only; nothing is read unless it changed).
+
+| Situation | Behavior |
+|---|---|
+| Changes while the app was closed | Full reconcile walk of every root at start: new files added, changed ones re-queued, vanished ones removed. |
+| Normal edits | `notify` recursive watcher per root, 2 s debounce; changed paths are re-walked per root in one transaction. |
+| Watcher overflow / errors | `need_rescan()` (macOS FSEvents dropped events) or a watcher error → full rescan, at most once per 30 s. >20 000 queued paths (huge copy/unzip) → one rescan instead of tracking each path. Note: on Windows `notify` silently drops a ReadDirectoryChangesW buffer overflow and silently stops watching a share that disconnects, which is why the periodic reconcile below exists. |
+| Missed events in general | Periodic stat-only reconcile per root: every 45 min for local folders, every 10 min for network/external drives (UNC paths and non-system drive letters on Windows, `/Volumes/*` on macOS) and roots whose watch failed. Paced, invisible in the UI, skipped while on battery (macOS detection only). Due times use wall-clock `roots.last_sync`, so time asleep counts. |
+| Sleep / wake | A jump of wall clock vs. monotonic clock (> 60 s) means the machine slept: the watcher is re-created and, after a 20 s grace for Wi-Fi/VPN/OneDrive, network roots are reconciled and offline roots re-checked. |
+| Root unreachable (USB unplugged, VPN off, root moved/deleted) | Nothing is deleted. The root is marked `offline` (schema v3), its pending files are not read, the index is kept; checked every 2 min and reconciled when back. A drive lost in the middle of a walk or a read is detected the same way. Folders inside a root that can't be listed (permissions, network hiccup) keep their entries. The UI shows "Not reachable" with a hint to remove/re-add a moved folder. |
+| Cloud-only files (OneDrive Files On-Demand, iCloud/File Provider) | Detected from metadata only (Windows attributes `RECALL_ON_DATA_ACCESS`/`RECALL_ON_OPEN`/`OFFLINE`; macOS `SF_DATALESS`). Status `cloud`: found by name, content never read (that would download it). Re-checked before every read. Downloaded later → read; made cloud-only after indexing → existing text kept. |
+| Files being written | Office `~$` owner files, `~WRL*.tmp`, `*.tmp`, `*~`, `.crdownload`/`.part`/`.partial`/`.download` are never indexed. A file that changes between queueing and reading is re-queued. |
+| Locked files (Windows sharing/lock violation) | Status `locked`, retried every 2 min instead of being marked unreadable. Other read failures are `error` and retried when the file changes or on "Rebuild". |
+| Renames / moves | A vanished and a new file in the same batch with equal size + mtime + type and the same name or folder are treated as a move: the row is re-pointed, text and vectors are kept (only FTS name rows are rebuilt). Ambiguous matches and moves between two roots are re-read. No content hash is computed. |
+| Nested / overlapping roots, links | Adding a folder inside a root returns that root; adding a parent absorbs the child roots' files. Paths are canonicalized; symlinks/junctions inside roots are not followed (no loops, no duplicates). |
+| Embedding model installed later / changed | `text` files are embedded in the background once a model is configured; a different model fingerprint clears all vectors and re-embeds (no stale vectors of other dimensions are used). |
+| Priority | Pending files are read newest-mtime first, so files just saved are read before an old backlog; watcher changes are handled before the backlog. |
+| Very large folders | Startup walk is stat-only; one watcher per root (macOS FSEvents and Windows handle one root recursively). On Linux a recursive inotify watch needs one watch per folder (`fs.inotify.max_user_watches`) — not a target platform. |
+
+Status: `IndexStatus` carries `offlineRoots`, `cloudOnly` and `lastSynced` (least recently
+checked reachable root); `IndexRoot` carries `offline`, `cloudOnly`, `lastSynced`. Shown in the
+status-bar badge tooltip and in Settings → Folders.
+
 ## Chat assistant tools (no shell, no script execution)
 
 Read-only:
