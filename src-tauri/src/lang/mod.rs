@@ -154,6 +154,21 @@ pub fn list_languages(state: tauri::State<'_, Arc<AppState>>) -> CmdResult<Vec<L
         .collect())
 }
 
+/// Install a language module (e.g. Vabamorf for Estonian) from a .zip or folder the user
+/// picked. Takes effect after a restart; returns the language code.
+#[tauri::command]
+pub async fn install_language_module(
+    path: String,
+    state: tauri::State<'_, Arc<AppState>>,
+) -> CmdResult<String> {
+    let paths = state.paths.clone();
+    let codes: Vec<&'static str> = builtins().iter().map(|m| m.code()).collect();
+    tauri::async_runtime::spawn_blocking(move || external::install(&paths, std::path::Path::new(&path), &codes))
+        .await
+        .map_err(|e| anyhow::anyhow!("{e}"))?
+        .map_err(Into::into)
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AnalyzedToken {

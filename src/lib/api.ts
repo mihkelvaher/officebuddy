@@ -317,6 +317,8 @@ export const deleteGlossary = (id: number) => invoke<void>("delete_glossary", { 
 // ───────────────────────────── lang/ ─────────────────────────────
 export interface LanguageInfo { code: string; name: string; description: string; enabled: boolean; quality: "basic" | "full"; available: boolean }
 export const listLanguages = () => invoke<LanguageInfo[]>("list_languages");
+/** Install a language module (.zip or folder); takes effect after restart. Returns its code. */
+export const installLanguageModule = (path: string) => invoke<string>("install_language_module", { path });
 /** Debug helper for the settings page: shows how a text is normalized for search. */
 export const analyzeText = (text: string) => invoke<{ token: string; terms: string[] }[]>("analyze_text", { text });
 

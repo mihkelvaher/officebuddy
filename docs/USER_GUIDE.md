@@ -38,7 +38,9 @@ Ava vasakul **Otsing** ja kirjuta, mida otsid – kas täpsed sõnad või lihtsa
 failitüübi või kausta järgi. Paremklõpsa otsitaval kaustal ja vali **„Otsi selles kaustas“**.
 
 Eesti keele jaoks on olemas **täielik grammatikamoodul** (Vabamorf), mis leiab sõnade algvormid ja liitsõnade
-osad. **Seaded › Keeled** näitab, kas see on kasutusel.
+osad. **Seaded › Keeled** näitab, kas see on kasutusel. Moodul on tasuta lisa, mida ei ole rakendusse
+sisse pandud: laadi alla moodul oma arvuti jaoks (Mac või Windows, .zip-fail), vali **Seaded › Keeled ›
+Paigalda .zip-failist…**, käivita OfficeBuddy uuesti ja vajuta **Ehita indeks uuesti**.
 
 ## 4. Failide avamine ja muutmine
 
@@ -87,8 +89,10 @@ Mõlemat saab vaadata ja muuta: **ajuikoon** vestluse päises või **Seaded › 
 ## 9. Kus andmed asuvad ja rakenduse teisaldamine
 
 Kõik – seaded, otsinguindeks, vestlused, mälu, sõnastik, failide ajalugu ja mudelid – on ühes kaustas
-**`officebuddy_data`** rakenduse kõrval. Täpse asukoha näed: **Seaded › Üldine › Sinu andmed** (nupp avab
-kausta). Teise arvutisse või mälupulgale viimiseks kopeeri **rakendus koos selle kaustaga**. Sinu dokumendid
+kaustas. Macis on see `~/Library/Application Support/OfficeBuddy`, Windowsis rakenduse kõrval kaustas
+**`officebuddy_data`**. Täpse asukoha näed: **Seaded › Üldine › Sinu andmed** (nupp avab kausta).
+**Kaasaskantav kasutus:** kui rakenduse kõrval on kaust `officebuddy_data`, kasutatakse alati seda – nii
+saab rakenduse koos andmetega mälupulgale kopeerida. Sinu dokumendid
 jäävad sinna, kus nad olid – kui teises arvutis on need mujal, lisa kaustad uuesti.
 
 ## 10. Privaatsus
@@ -138,7 +142,9 @@ lease"). Search also finds other word forms ("invoices" → "invoice"). Narrow r
 right-click a searchable folder and choose **"Search in this folder"**.
 
 For Estonian there is a **full grammar module** (Vabamorf) that finds dictionary forms and compound-word parts.
-**Settings › Languages** shows whether it is in use.
+**Settings › Languages** shows whether it is in use. The module is a free add-on that is not built into the
+app: download the module for your computer (Mac or Windows, a .zip file), choose **Settings › Languages ›
+Install from .zip…**, restart OfficeBuddy and press **Rebuild index**.
 
 ## 4. Opening and editing files
 
@@ -187,8 +193,10 @@ View and edit both via the **brain icon** in the chat header or **Settings › M
 ## 9. Where your data lives / moving the app
 
 Everything – settings, search index, chats, memory, glossary, file history and models – is in one folder,
-**`officebuddy_data`**, next to the app. **Settings › General › Your data** shows the exact place (the button
-opens it). To move to another computer or a USB stick, copy **the app together with this folder**. Your
+On a Mac that is `~/Library/Application Support/OfficeBuddy`; on Windows it is the **`officebuddy_data`**
+folder next to the app. **Settings › General › Your data** shows the exact place (the button opens it).
+**Portable use:** if an `officebuddy_data` folder sits next to the app, it is always used – so you can copy
+the app together with that folder to a USB stick. Your
 documents stay where they are – if they live elsewhere on the other computer, add the folders again.
 
 ## 10. Privacy

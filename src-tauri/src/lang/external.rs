@@ -269,6 +269,126 @@ pub(super) fn load(
     Err(builtin)
 }
 
+
+const MAX_MODULE_BYTES: u64 = 512 * 1024 * 1024;
+
+/// Copy a module the user picked (a `.zip` or a folder containing `module.json`, at the top
+/// or one folder down) into `modules/`, check that it loads, and retire older modules for
+/// the same language. Returns the language code. The user restarts OfficeBuddy to use it.
+pub(super) fn install(paths: &DataPaths, src: &Path, known_codes: &[&str]) -> anyhow::Result<String> {
+    let modules = paths.modules();
+    std::fs::create_dir_all(&modules)?;
+    let staging = modules.join(format!(".import-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&staging)?;
+    let result = (|| -> anyhow::Result<String> {
+        if src.is_dir() {
+            copy_tree(src, &staging, 0, &mut 0)?;
+        } else {
+            unzip(src, &staging)?;
+        }
+        let root = find_manifest_dir(&staging)
+            .ok_or_else(|| anyhow::anyhow!("module.json not found in the chosen file or folder"))?;
+        let manifest: Manifest = serde_json::from_slice(&std::fs::read(root.join("module.json"))?)?;
+        anyhow::ensure!(
+            known_codes.contains(&manifest.code.as_str()),
+            "unknown language code {:?}",
+            manifest.code
+        );
+        let lib = root.join(&manifest.library);
+        anyhow::ensure!(lib.is_file(), "the module's library file {} is missing", manifest.library);
+        #[cfg(target_os = "macos")]
+        {
+            // The user chose this module explicitly; un-quarantine only our own copy of it.
+            let _ = std::process::Command::new("xattr")
+                .args(["-d", "com.apple.quarantine"])
+                .arg(&lib)
+                .output();
+        }
+        let dest = modules.join(format!("{}-{}", manifest.code, &uuid::Uuid::new_v4().simple().to_string()[..8]));
+        std::fs::rename(&root, &dest)?;
+        if let Err(e) = Plugin::load(&dest) {
+            let _ = std::fs::remove_dir_all(&dest);
+            anyhow::bail!("the module does not work on this computer: {e:#}");
+        }
+        // Retire other modules for this language; a loaded library may be locked (Windows),
+        // so at least rename its manifest so it is never picked again.
+        for entry in std::fs::read_dir(&modules)?.flatten() {
+            let dir = entry.path();
+            if dir == dest || !dir.is_dir() {
+                continue;
+            }
+            let same = std::fs::read(dir.join("module.json"))
+                .ok()
+                .and_then(|j| serde_json::from_slice::<serde_json::Value>(&j).ok())
+                .is_some_and(|m| m.get("code").and_then(|c| c.as_str()) == Some(manifest.code.as_str()));
+            if same && std::fs::remove_dir_all(&dir).is_err() {
+                let _ = std::fs::rename(dir.join("module.json"), dir.join("module.json.old"));
+            }
+        }
+        Ok(manifest.code)
+    })();
+    let _ = std::fs::remove_dir_all(&staging);
+    result
+}
+
+fn find_manifest_dir(dir: &Path) -> Option<PathBuf> {
+    if dir.join("module.json").is_file() {
+        return Some(dir.to_path_buf());
+    }
+    let subdirs: Vec<PathBuf> = std::fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_dir() && !p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("__MACOSX")))
+        .collect();
+    subdirs.into_iter().find(|d| d.join("module.json").is_file())
+}
+
+fn copy_tree(src: &Path, dst: &Path, depth: usize, total: &mut u64) -> anyhow::Result<()> {
+    anyhow::ensure!(depth < 4, "the folder is nested too deeply");
+    std::fs::create_dir_all(dst)?;
+    for entry in std::fs::read_dir(src)?.flatten() {
+        let ft = entry.file_type()?;
+        let to = dst.join(entry.file_name());
+        if ft.is_dir() {
+            copy_tree(&entry.path(), &to, depth + 1, total)?;
+        } else if ft.is_file() {
+            *total += entry.metadata()?.len();
+            anyhow::ensure!(*total <= MAX_MODULE_BYTES, "the module is too large");
+            std::fs::copy(entry.path(), to)?;
+        } // symlinks are skipped
+    }
+    Ok(())
+}
+
+fn unzip(zip_path: &Path, dst: &Path) -> anyhow::Result<()> {
+    let mut archive = zip::ZipArchive::new(std::fs::File::open(zip_path)?)
+        .map_err(|_| anyhow::anyhow!("choose the module's .zip file or its folder"))?;
+    let mut total = 0u64;
+    for i in 0..archive.len() {
+        let mut f = archive.by_index(i)?;
+        let Some(rel) = f.enclosed_name() else { continue };
+        anyhow::ensure!(rel.components().count() <= 4, "the archive is nested too deeply");
+        let out = dst.join(rel);
+        if f.is_dir() {
+            std::fs::create_dir_all(&out)?;
+            continue;
+        }
+        if f.is_symlink() {
+            continue;
+        }
+        total += f.size();
+        anyhow::ensure!(total <= MAX_MODULE_BYTES, "the module is too large");
+        if let Some(parent) = out.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let mut w = std::fs::File::create(&out)?;
+        let n = std::io::copy(&mut std::io::Read::take(&mut f, MAX_MODULE_BYTES), &mut w)?;
+        anyhow::ensure!(n == f.size(), "damaged archive entry");
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

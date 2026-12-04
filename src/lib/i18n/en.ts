@@ -333,7 +333,7 @@ export const en: Record<string, string> = {
   "general.wizardButton": "Open the welcome guide",
   "general.data": "Your data",
   "general.dataFolder": "Data folder",
-  "general.dataHint": "Settings, search index, chats, memory, file history and AI models are all kept in this one folder next to the app. Move or copy the app together with this folder and everything comes along.",
+  "general.dataHint": "Settings, search index, chats, memory, file history and AI models are all kept in this one folder. To carry OfficeBuddy on a USB stick, put a folder named officebuddy_data next to the app and it will be used instead.",
 
   "folders.intro": "These folders are searchable and the assistant can look in them. Files are only read, never changed.",
   "folders.pickTitle": "Choose folders",
@@ -370,7 +370,12 @@ export const en: Record<string, string> = {
   "lang.etFull": "Full grammar module (Vabamorf): finds the dictionary form and compound-word parts, e.g. “koosolekul” → “koosolek”, “raamatupidamisaruanne” → “aruanne”.",
   "lang.etFullActive": "✓ The full Estonian grammar module is in use.",
   "lang.etFullInstalled": "The full Estonian grammar module is installed. Turn Estonian on to use it.",
-  "lang.etGetFull": "The full Estonian grammar module (Vabamorf) is not installed. It finds base forms much better. To add it, copy the module into this folder and restart OfficeBuddy:",
+  "lang.etGetFull": "The full Estonian grammar module (Vabamorf) is not installed. It finds base forms much better. It is a free add-on you download separately (see the user guide); then choose it here.",
+  "lang.installZip": "Install from .zip…",
+  "lang.installFolder": "Install from folder…",
+  "lang.moduleZip": "Language module",
+  "lang.moduleInstalled": "✓ Installed. Restart OfficeBuddy, then rebuild the search index.",
+  "lang.orCopyTo": "Or copy the module folder here yourself:",
   "lang.changedNote": "Saved. Search is being updated in the background.",
   "lang.afterChange": "After a change",
 

@@ -1,9 +1,9 @@
 <script lang="ts">
   import { onMount } from "svelte";
-  import { analyzeText, dataDir, listLanguages, reindexAll, type LanguageInfo } from "$lib/api";
+  import { analyzeText, dataDir, installLanguageModule, listLanguages, reindexAll, type LanguageInfo } from "$lib/api";
   import { settingsStore } from "../settings.svelte";
   import { t } from "$lib/i18n";
-  import { askConfirm, friendlyError } from "../ui";
+  import { askConfirm, friendlyError, pickFile, pickFolders } from "../ui";
 
   let langs = $state<LanguageInfo[]>([]);
   let error = $state<string | null>(null);
@@ -13,6 +13,23 @@
   let changed = $state(false);
   let rebuilt = $state(false);
   let modulesDir = $state("");
+  let installing = $state(false);
+  let installed = $state(false);
+
+  async function installModule(folder: boolean) {
+    const path = folder ? (await pickFolders(false))[0] : await pickFile(t("lang.moduleZip"), ["zip"]);
+    if (!path) return;
+    installing = true;
+    try {
+      await installLanguageModule(path);
+      installed = true;
+      error = null;
+    } catch (e) {
+      error = friendlyError(e);
+    } finally {
+      installing = false;
+    }
+  }
   let timer: ReturnType<typeof setTimeout> | null = null;
 
   async function load() {
@@ -100,7 +117,16 @@
               {#if l.quality === "full"}
                 <div class="ok small">{l.enabled ? t("lang.etFullActive") : t("lang.etFullInstalled")}</div>
               {:else}
-                <div class="small hint">{t("lang.etGetFull")}{#if modulesDir} <code title={modulesDir}>{modulesDir}</code>{/if}</div>
+                <div class="small hint">{t("lang.etGetFull")}</div>
+                {#if installed}
+                  <div class="ok small">{t("lang.moduleInstalled")}</div>
+                {:else}
+                  <div class="small install-row">
+                    <button class="btn" disabled={installing} onclick={() => installModule(false)}>{installing ? t("common.loading") : t("lang.installZip")}</button>
+                    <button class="btn" disabled={installing} onclick={() => installModule(true)}>{t("lang.installFolder")}</button>
+                  </div>
+                  {#if modulesDir}<div class="muted small">{t("lang.orCopyTo")} <code title={modulesDir}>{modulesDir}</code></div>{/if}
+                {/if}
               {/if}
             {/if}
             {#if !l.available}<div class="warn small">{t("lang.unavailable")}</div>{/if}
@@ -164,7 +190,7 @@
     color: var(--fg-2);
     margin-top: 2px;
   }
-  .hint code {
+  .muted code {
     font-family: var(--font-mono);
     font-size: 0.92em;
     word-break: break-all;
@@ -189,4 +215,5 @@
     font-family: var(--font-mono);
     font-size: 0.92em;
   }
+  .install-row { display: flex; gap: 6px; margin-top: 6px; flex-wrap: wrap; }
 </style>

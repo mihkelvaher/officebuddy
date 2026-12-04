@@ -155,6 +155,7 @@ pub fn run() {
             office::docx::read_docx_paragraphs,
             office::docx::write_docx_text,
             lang::list_languages,
+            lang::install_language_module,
             lang::analyze_text,
             indexer::commands::list_index_roots,
             indexer::commands::add_index_root,

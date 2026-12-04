@@ -15,7 +15,7 @@ Targets: macOS (Apple Silicon) and Windows 10/11 x64. Goal: runs well on a regul
 
 ## Storage (portable)
 
-Everything in `officebuddy_data/` next to the app (`paths.rs`):
+Everything in one data folder (`paths.rs`): `~/Library/Application Support/OfficeBuddy` on macOS, `officebuddy_data/` next to the .exe on Windows (falls back to `%LOCALAPPDATA%\OfficeBuddy` if not writable); an existing `officebuddy_data/` or `portable` marker next to the app forces portable mode:
 
 | Path | Content |
 |---|---|

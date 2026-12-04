@@ -7,7 +7,7 @@ documents, and chat with a small on-device AI that can find things and propose e
 - **Middle:** open files (text, Markdown, Word, Excel/CSV, PDF, PowerPoint text, images)
 - **Right:** chat tabs, history with search, edit proposals with Keep / Undo
 
-Everything is stored in `officebuddy_data/` next to the app (portable). Nothing leaves the computer
+Everything is stored in one data folder (macOS: `~/Library/Application Support/OfficeBuddy`; Windows: `officebuddy_data/` next to the app; portable when that folder exists next to the app). Nothing leaves the computer
 except model / AI-engine downloads you start yourself.
 
 ## Develop

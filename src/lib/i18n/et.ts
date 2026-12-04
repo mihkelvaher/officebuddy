@@ -333,7 +333,7 @@ export const et: Record<string, string> = {
   "general.wizardButton": "Ava tervitusjuhend",
   "general.data": "Sinu andmed",
   "general.dataFolder": "Andmekaust",
-  "general.dataHint": "Seaded, otsinguindeks, vestlused, mälu, failide ajalugu ja tehisaru mudelid on kõik ühes kaustas rakenduse kõrval. Kui teisaldad või kopeerid rakenduse koos selle kaustaga, tuleb kõik kaasa.",
+  "general.dataHint": "Seaded, otsinguindeks, vestlused, mälu, failide ajalugu ja tehisaru mudelid on kõik selles ühes kaustas. OfficeBuddy mälupulgal kaasas kandmiseks pane rakenduse kõrvale kaust nimega officebuddy_data – siis kasutatakse seda.",
 
   "folders.intro": "Nendest kaustadest saab otsida ja assistent saab neisse vaadata. Faile ainult loetakse, neid ei muudeta.",
   "folders.pickTitle": "Vali kaustad",
@@ -370,7 +370,12 @@ export const et: Record<string, string> = {
   "lang.etFull": "Täielik grammatikamoodul (Vabamorf): leiab sõna algvormi ja liitsõna osad, nt „koosolekul“ → „koosolek“, „raamatupidamisaruanne“ → „aruanne“.",
   "lang.etFullActive": "✓ Eesti keele täielik grammatikamoodul on kasutusel.",
   "lang.etFullInstalled": "Eesti keele täielik grammatikamoodul on paigaldatud. Lülita eesti keel sisse, et seda kasutada.",
-  "lang.etGetFull": "Eesti keele täielikku grammatikamoodulit (Vabamorf) pole paigaldatud. See leiab sõnade algvorme palju paremini. Lisamiseks kopeeri moodul sellesse kausta ja käivita OfficeBuddy uuesti:",
+  "lang.etGetFull": "Eesti keele täielikku grammatikamoodulit (Vabamorf) pole paigaldatud. See leiab sõnade algvorme palju paremini. See on tasuta lisamoodul, mille laadid eraldi alla (vaata kasutusjuhendit), seejärel vali see siin.",
+  "lang.installZip": "Paigalda .zip-failist…",
+  "lang.installFolder": "Paigalda kaustast…",
+  "lang.moduleZip": "Keelemoodul",
+  "lang.moduleInstalled": "✓ Paigaldatud. Käivita OfficeBuddy uuesti ja ehita otsinguindeks uuesti.",
+  "lang.orCopyTo": "Või kopeeri moodulikaust ise siia:",
   "lang.changedNote": "Salvestatud. Otsing uueneb taustal.",
   "lang.afterChange": "Pärast muudatust",
 

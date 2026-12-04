@@ -849,6 +849,7 @@ const handlers: Record<string, (a: Args) => unknown> = {
   },
 
   // lang
+  install_language_module: async () => { await new Promise((r) => setTimeout(r, 400)); return "et"; },
   list_languages: () =>
     languages.map((l) => ({ ...l, enabled: settings.languages.includes(l.code) })),
   analyze_text: (a) =>
