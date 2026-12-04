@@ -205,6 +205,11 @@ class Workspace {
   async closeAll() {
     for (const t of [...this.tabs]) if (!(await this.closeTab(t.path))) return;
   }
+  /** Before the app quits: ask Save / Don't save / Cancel for every tab with unsaved changes. false = stay open. */
+  async confirmQuit(): Promise<boolean> {
+    for (const t of this.tabs.filter((x) => x.dirty)) if (!(await this.closeTab(t.path))) return false;
+    return true;
+  }
 
   async save(path = this.activePath): Promise<boolean> {
     if (!path) return false;

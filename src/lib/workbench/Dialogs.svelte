@@ -15,7 +15,8 @@
     if (!ui.dialog) return;
     if (e.key === "Escape") {
       e.preventDefault();
-      e.stopPropagation();
+      // stop other window-level Escape handlers too (e.g. the File history view would close as well)
+      e.stopImmediatePropagation();
       ui.closeDialog(ui.dialog.cancelId);
     }
   }

@@ -9,19 +9,23 @@
 
   let {
     text = $bindable(""),
+    attached = $bindable([]),
     busy = false,
+    waiting = false,
     onsend,
     onstop,
   }: {
     text?: string;
+    /** explicit attachments: pinned selections and added files */
+    attached?: ContextItem[];
     busy?: boolean;
+    /** the conversation is still loading: sending now would race with the loaded messages */
+    waiting?: boolean;
     onsend: (text: string, context: ContextItem[]) => void;
     onstop: () => void;
   } = $props();
 
   let textarea: HTMLTextAreaElement | undefined = $state();
-  /** explicit attachments: pinned selections and added files */
-  let attached = $state<ContextItem[]>([]);
   let selectionEnabled = $state(true);
   let activeFileEnabled = $state(true);
   let pickerOpen = $state(false);
@@ -122,7 +126,7 @@
   }
 
   function submit() {
-    if (busy || !text.trim()) return;
+    if (busy || waiting || !text.trim()) return;
     onsend(text, buildContext());
     text = "";
     attached = [];
@@ -218,7 +222,7 @@
     {#if busy}
       <button class="send stop" onclick={onstop} title={t("chat.stop")} aria-label={t("chat.stop")}><Icon name="stop" size={14} /></button>
     {:else}
-      <button class="send" onclick={submit} disabled={!text.trim()} title={t("chat.send")} aria-label={t("chat.send")}><Icon name="send" size={14} /></button>
+      <button class="send" onclick={submit} disabled={waiting || !text.trim()} title={t("chat.send")} aria-label={t("chat.send")}><Icon name="send" size={14} /></button>
     {/if}
   </div>
   <div class="hint">{t("chat.enterHint")}</div>

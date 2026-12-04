@@ -321,7 +321,14 @@
 
   onMount(() => {
     let unregister: (() => void) | null = null;
+    let disposed = false;
     load().then(() => {
+      if (disposed) {
+        // tab closed while the file was loading: the view was created after the cleanup below ran
+        view?.destroy();
+        view = null;
+        return;
+      }
       if (!view) return;
       unregister = workspace.register(tab.id, {
         getText: () => view?.state.doc.toString() ?? "",
@@ -348,6 +355,7 @@
       if (pending.length) view.dispatch({ effects: setProposals.of(buildProposalDecos(view.state.doc, pending)) });
     });
     return () => {
+      disposed = true;
       unregister?.();
       view?.destroy();
       view = null;

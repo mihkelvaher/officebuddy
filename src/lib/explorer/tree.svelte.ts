@@ -46,7 +46,8 @@ class Tree {
   indexRoots = $state<IndexRoot[]>([]);
   dropTarget = $state<string | null>(null);
 
-  private loadingSet = new Set<string>();
+  private loading = new Map<string, Promise<void>>();
+  private reloads = new Map<string, Promise<void>>();
   private watchTimer: ReturnType<typeof setTimeout> | null = null;
   private lastWatch = "";
 
@@ -140,18 +141,34 @@ class Tree {
 
   // ── loading ──
   async load(dir: string): Promise<void> {
-    if (this.loadingSet.has(dir)) return;
-    this.loadingSet.add(dir);
-    try {
-      const list = await listDir(dir, appSettings.value.showHidden);
-      this.children.set(dir, list);
-      this.errors.delete(dir);
-    } catch (e) {
-      this.errors.set(dir, String(e));
-      if (!this.children.has(dir)) this.children.set(dir, []);
-    } finally {
-      this.loadingSet.delete(dir);
+    // A listing already in flight may predate a change we just made (rename, move, new file):
+    // wait for it and list once more, so callers always see the folder as it is now.
+    const inFlight = this.loading.get(dir);
+    if (inFlight) {
+      let again = this.reloads.get(dir);
+      if (!again) {
+        again = inFlight.then(() => {
+          this.reloads.delete(dir);
+          return this.load(dir);
+        });
+        this.reloads.set(dir, again);
+      }
+      return again;
     }
+    const run = (async () => {
+      try {
+        const list = await listDir(dir, appSettings.value.showHidden);
+        this.children.set(dir, list);
+        this.errors.delete(dir);
+      } catch (e) {
+        this.errors.set(dir, String(e));
+        if (!this.children.has(dir)) this.children.set(dir, []);
+      } finally {
+        this.loading.delete(dir);
+      }
+    })();
+    this.loading.set(dir, run);
+    return run;
   }
   async expand(dir: string) {
     this.expanded.add(dir);

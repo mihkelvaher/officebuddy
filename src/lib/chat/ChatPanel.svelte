@@ -217,7 +217,7 @@
   <footer class="foot">
     <ReviewBar />
     {#if session}
-      <Composer bind:this={composer} bind:text={session.draftText} busy={session.busy} onsend={send} onstop={() => chat.stop()} />
+      <Composer bind:this={composer} bind:text={session.draftText} bind:attached={session.attachments} busy={session.busy} waiting={session.loading} onsend={send} onstop={() => chat.stop()} />
     {/if}
   </footer>
   <Toasts />

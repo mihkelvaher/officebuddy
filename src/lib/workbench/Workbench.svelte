@@ -8,6 +8,7 @@
   import Splitter from "./Splitter.svelte";
   import StatusBar from "./StatusBar.svelte";
   import Explorer from "$lib/explorer/Explorer.svelte";
+  import { tree } from "$lib/explorer/tree.svelte";
   import EditorArea from "$lib/editors/EditorArea.svelte";
   import VersionsView from "$lib/editors/VersionsView.svelte";
   import { modKey } from "./paths";
@@ -27,6 +28,35 @@
       if (typeof s.rightCollapsed === "boolean") ui.rightCollapsed = s.rightCollapsed;
       if (s.leftView === "search" || s.leftView === "explorer") ui.leftView = s.leftView;
     } catch {}
+  });
+
+  // Closing the window with unsaved documents: ask first instead of silently dropping the changes.
+  // (needs the core:window:allow-destroy permission: with a close listener the window only closes via destroy())
+  onMount(() => {
+    let disposed = false;
+    let unlisten: (() => void) | null = null;
+    let asking = false;
+    import("@tauri-apps/api/window")
+      .then(({ getCurrentWindow }) => {
+        const win = getCurrentWindow();
+        return win.onCloseRequested(async (e) => {
+          if (!workspace.tabs.some((x) => x.dirty)) return;
+          e.preventDefault();
+          if (asking) return;
+          asking = true;
+          try {
+            if (await workspace.confirmQuit()) await win.destroy();
+          } finally {
+            asking = false;
+          }
+        });
+      })
+      .then((u) => (disposed ? u() : (unlisten = u)))
+      .catch(() => {});
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
   });
 
   $effect(() => {
@@ -76,7 +106,8 @@
   }
 
   function onKey(e: KeyboardEvent) {
-    if (ui.dialog) return;
+    // not behind a modal (confirm dialog, Settings, File history): e.g. Ctrl+W would close a document out of sight
+    if (ui.dialog || ui.settingsOpen || ui.historyPath) return;
     if (!modKey(e)) return;
     const code = e.code;
     if (code === "KeyB" && !e.shiftKey) {
@@ -111,6 +142,8 @@
 
   async function settingsClosed() {
     ui.settingsOpen = false;
+    // folders may have been made searchable / removed in Settings: refresh the explorer's markers too
+    void tree.loadIndexRoots();
     await appSettings.load();
   }
 </script>

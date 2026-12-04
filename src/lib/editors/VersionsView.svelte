@@ -64,10 +64,12 @@
     versionText = null;
     lines = [];
     try {
-      versionText = await readVersionText(v.id);
+      const text = await readVersionText(v.id);
+      if (sel?.id !== v.id) return; // another version was clicked meanwhile
+      versionText = text;
       await computeDiff();
     } catch (e) {
-      versionText = t("versions.err.read", { error: String(e) });
+      if (sel?.id === v.id) versionText = t("versions.err.read", { error: String(e) });
     }
   }
 
@@ -159,7 +161,7 @@
   });
 
   function onKey(e: KeyboardEvent) {
-    if (e.key === "Escape" && !ui.dialog) {
+    if (e.key === "Escape" && !ui.dialog && !e.defaultPrevented) {
       e.preventDefault();
       onClose();
     }

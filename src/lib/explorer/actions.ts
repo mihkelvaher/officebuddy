@@ -120,8 +120,8 @@ export async function commitEdit(): Promise<boolean> {
     const created = ed.mode === "new-file" ? await createFile(target) : await createDir(target);
     // an empty .docx is not a valid Word document: write a blank one
     if (ed.mode === "new-file" && extOf(created) === "docx") {
-      const { buildDocx } = await import("$lib/editors/docxExport");
-      await writeBinaryFile(created, await buildDocx({ type: "doc", content: [{ type: "paragraph" }] }));
+      const { blankDocumentBytes } = await import("@docx-editor.dev/core");
+      await writeBinaryFile(created, blankDocumentBytes());
     }
     await tree.load(ed.path);
     tree.select(created);
@@ -173,7 +173,8 @@ export async function paste(dir = tree.targetDir()) {
 
 /** Move or copy paths into dir (drag&drop, paste). */
 export async function transfer(sources: string[], dir: string, copy: boolean, confirmMove = true): Promise<void> {
-  const valid = sources.filter((s) => !isWithin(dir, s) && (copy || dirname(s) !== dir));
+  // a workspace folder itself is never moved (it can be in a multi-selection that is dragged)
+  const valid = sources.filter((s) => !isWithin(dir, s) && (copy || (dirname(s) !== dir && !tree.roots.includes(s))));
   if (!valid.length) return;
   if (!copy && confirmMove) {
     const what = valid.length === 1 ? `“${basename(valid[0])}”` : tn("explorer.items", valid.length);

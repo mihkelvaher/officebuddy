@@ -49,6 +49,8 @@ export interface Session {
   error: ChatError | null;
   suggestions: MemorySuggestion[];
   draftText: string;
+  /** files / pinned selections attached in the composer (per tab, so they never go to another conversation) */
+  attachments: ContextItem[];
 }
 
 interface StoredTab {
@@ -103,7 +105,8 @@ class ChatStore {
     }
     if (!this.tabs.length) this.newChat();
     else this.activate(active && this.tabs.includes(active) ? active : this.tabs[0]);
-    this.refreshConversations().then((ok) => {
+    // include archived ones: an archived conversation can still be open in a tab and must not be closed as "deleted"
+    this.refreshConversations(true).then((ok) => {
       if (!ok) return;
       // drop tabs whose conversation was deleted elsewhere; sync titles
       for (const id of [...this.tabs]) {
@@ -116,7 +119,7 @@ class ChatStore {
   }
 
   private blankSession(id: string, title: string): Session {
-    return { id, title, messages: [], loaded: isDraftId(id), loading: false, busy: false, error: null, suggestions: [], draftText: "" };
+    return { id, title, messages: [], loaded: isDraftId(id), loading: false, busy: false, error: null, suggestions: [], draftText: "", attachments: [] };
   }
 
   private persist() {

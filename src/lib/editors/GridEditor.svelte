@@ -129,7 +129,13 @@
       return false;
     }
     if (editing) commitEdit(0, 0);
+    // a value typed in the formula bar that was not confirmed yet (Ctrl+S straight from the bar)
+    if (formulaDraft !== null && formulaDraft !== focusInput) setCell(si, focus.r, focus.c, formulaDraft);
+    formulaDraft = null;
     let write: (exp: number | null) => Promise<number>;
+    // what this save writes: edits made while it runs stay unsaved (and the tab dirty)
+    const savedVersion = version;
+    const saving = new Map(changes);
     if (isCsv) {
       const text = serializeCsv(sheets[0].rows, delim, eol);
       write = (exp) => writeTextFile(tab.path, text, exp);
@@ -147,8 +153,8 @@
       return false;
     }
     mtime = r.mtime;
-    changes = new Map();
-    workspace.setDirty(tab.id, false);
+    for (const [k, v] of saving) if (changes.get(k) === v) changes.delete(k);
+    workspace.setDirty(tab.id, isCsv ? version !== savedVersion : changes.size > 0);
     return true;
   }
 
@@ -347,6 +353,11 @@
     node.setSelectionRange(n, n);
   }
   function editKey(e: KeyboardEvent) {
+    // app shortcuts (Ctrl+S save, Ctrl+W close, …) take the typed value first instead of being swallowed
+    if (modKey(e) && e.key.length === 1 && !["a", "c", "v", "x", "y", "z"].includes(e.key.toLowerCase())) {
+      commitEdit(0, 0);
+      return;
+    }
     e.stopPropagation();
     if (e.key === "Enter") {
       e.preventDefault();
@@ -423,8 +434,9 @@
         viewH = scroller.clientHeight;
       }
     });
+    let disposed = false;
     load().then(() => {
-      if (error) return;
+      if (error || disposed) return; // tab closed while loading
       unregister = workspace.register(tab.id, {
         getText,
         applyCell(ch) {
@@ -464,6 +476,7 @@
       tick().then(() => scroller && ro.observe(scroller));
     });
     return () => {
+      disposed = true;
       unregister?.();
       ro.disconnect();
     };
