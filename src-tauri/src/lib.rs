@@ -57,6 +57,15 @@ fn smoke_enabled() -> bool {
     cfg!(debug_assertions) && std::env::var("OFFICEBUDDY_SMOKE").is_ok()
 }
 
+/// Dev-only: a file the smoke run opens, edits and saves (`OFFICEBUDDY_SMOKE_OPEN`).
+#[tauri::command]
+fn smoke_open_path() -> Option<String> {
+    if !smoke_enabled() {
+        return None;
+    }
+    std::env::var("OFFICEBUDDY_SMOKE_OPEN").ok().filter(|v| !v.is_empty())
+}
+
 #[tauri::command]
 fn smoke_report(state: tauri::State<'_, Arc<AppState>>, report: String) {
     if cfg!(debug_assertions) {
@@ -154,6 +163,7 @@ pub fn run() {
             data_dir,
             smoke_report,
             smoke_enabled,
+            smoke_open_path,
             set_open_files,
             fs_ops::list_dir,
             fs_ops::create_file,

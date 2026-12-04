@@ -25,6 +25,7 @@ import {
 } from "$lib/api";
 import { settingsStore } from "$lib/settings/settings.svelte";
 import { friendlyError } from "$lib/settings/ui";
+import { t } from "$lib/i18n";
 
 export interface DownloadEntry extends DownloadProgress {
   /** catalog id, "runtime" for the AI engine, or "mmproj:<catalogId>" for an image projector */
@@ -224,6 +225,10 @@ class ModelsStore {
     this.ensureListening();
     const id = await downloadModel(model.id);
     this.register(id, model.id, model.role, model.name, model.sizeBytes);
+    // One step for the user: a model is useless without the engine, so fetch that too.
+    if (this.runtime && !this.runtime.installed && !this.isDownloading(RUNTIME_KEY)) {
+      await this.startRuntimeInstall(t("runtime.name")).catch((e) => console.warn("engine install", e));
+    }
   }
 
   async startRuntimeInstall(label: string): Promise<void> {
