@@ -2,6 +2,7 @@
 //! discovery, user-provided binary, and command-line construction.
 
 use super::download::{self, DlError, DownloadProgress, DownloadSpec};
+use super::hardware::{self, Backend, VariantChoice};
 use crate::paths::DataPaths;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -11,16 +12,16 @@ use tokio_util::sync::CancellationToken;
 /// Pinned llama.cpp release. EmbeddingGemma 2 needs >= b11452.
 pub const LLAMA_CPP_TAG: &str = "b11461";
 
-pub const VARIANT_MACOS_ARM64: &str = "macos-arm64-metal";
-pub const VARIANT_MACOS_X64: &str = "macos-x64-cpu";
-pub const VARIANT_WIN_CPU: &str = "win-x64-cpu";
-/// Opt-in GPU build for Windows (not the default yet).
-pub const VARIANT_WIN_VULKAN: &str = "win-x64-vulkan";
-pub const VARIANT_LINUX_CPU: &str = "linux-x64-cpu";
+pub use super::hardware::variants::{
+    LINUX_CPU as VARIANT_LINUX_CPU, LINUX_VULKAN as VARIANT_LINUX_VULKAN, MACOS_ARM64 as VARIANT_MACOS_ARM64,
+    MACOS_X64 as VARIANT_MACOS_X64, WIN_CPU as VARIANT_WIN_CPU, WIN_CUDA12 as VARIANT_WIN_CUDA12,
+    WIN_CUDA13 as VARIANT_WIN_CUDA13, WIN_VULKAN as VARIANT_WIN_VULKAN,
+};
 pub const VARIANT_CUSTOM: &str = "custom";
 
 const CONFIG_FILE: &str = "runtime.json";
 
+/// The CPU-only build for this platform (where `find` looks when runtime.json is missing).
 pub fn default_variant() -> &'static str {
     if cfg!(target_os = "macos") {
         if cfg!(target_arch = "aarch64") { VARIANT_MACOS_ARM64 } else { VARIANT_MACOS_X64 }
@@ -31,25 +32,113 @@ pub fn default_variant() -> &'static str {
     }
 }
 
+/// An extra archive unpacked into the same folder (e.g. the CUDA runtime DLLs).
+#[derive(Debug, Clone, Copy)]
+pub struct ExtraAsset {
+    /// Full asset file name in the release.
+    pub name: &'static str,
+    pub sha256: &'static str,
+    pub size: u64,
+}
+
 /// A prebuilt llama.cpp release asset for one variant.
 #[derive(Debug, Clone, Copy)]
 pub struct RuntimeAsset {
     pub variant: &'static str,
-    /// Platform part of the asset name: `llama-<tag>-bin-<platform>.zip`.
+    /// Platform part of the asset name: `llama-<tag>-bin-<platform>.<ext>`.
     pub platform: &'static str,
-    /// SHA-256 of the `.zip` asset for [`LLAMA_CPP_TAG`]. When Some, the download is verified
-    /// and only the .zip is accepted.
+    /// "zip" (Windows) or "tar.gz" (macOS / Linux; b11461 ships no .zip for them).
+    pub ext: &'static str,
+    /// SHA-256 of the archive for [`LLAMA_CPP_TAG`] (GitHub release asset `digest`). When Some,
+    /// the download is verified.
     pub sha256: Option<&'static str>,
+    /// Archive size in bytes (for the disk-space check and progress).
+    pub size: u64,
+    pub extra: Option<ExtraAsset>,
 }
 
-// TODO: fill in the SHA-256 of each pinned asset (from the GitHub release page / `shasum -a 256`)
-// whenever LLAMA_CPP_TAG changes. They were left None because this build had no network access.
+impl RuntimeAsset {
+    /// Total bytes to download.
+    pub fn download_size(&self) -> u64 {
+        self.size + self.extra.map(|e| e.size).unwrap_or(0)
+    }
+}
+
+// SHA-256 and sizes from https://api.github.com/repos/ggml-org/llama.cpp/releases/tags/b11461
+// (asset `digest` / `size`). Update all of them whenever LLAMA_CPP_TAG changes.
 pub const RUNTIME_ASSETS: &[RuntimeAsset] = &[
-    RuntimeAsset { variant: VARIANT_MACOS_ARM64, platform: "macos-arm64", sha256: None },
-    RuntimeAsset { variant: VARIANT_MACOS_X64, platform: "macos-x64", sha256: None },
-    RuntimeAsset { variant: VARIANT_WIN_CPU, platform: "win-cpu-x64", sha256: None },
-    RuntimeAsset { variant: VARIANT_WIN_VULKAN, platform: "win-vulkan-x64", sha256: None },
-    RuntimeAsset { variant: VARIANT_LINUX_CPU, platform: "ubuntu-x64", sha256: None },
+    RuntimeAsset {
+        variant: VARIANT_MACOS_ARM64,
+        platform: "macos-arm64",
+        ext: "tar.gz",
+        sha256: Some("6cbf2bcbfe616e9e14f1e326fe34d15fbe127846ad4275f076b36694101ff2c1"),
+        size: 12_007_683,
+        extra: None,
+    },
+    RuntimeAsset {
+        variant: VARIANT_MACOS_X64,
+        platform: "macos-x64",
+        ext: "tar.gz",
+        sha256: Some("a7a535031f6d54418ff8f34f29cdc53d5aa3bce3a5225ed19088b136a74ee1d5"),
+        size: 11_525_318,
+        extra: None,
+    },
+    RuntimeAsset {
+        variant: VARIANT_WIN_CPU,
+        platform: "win-cpu-x64",
+        ext: "zip",
+        sha256: Some("e283199134e74405a3684cfaa3911708ca7d051a8c2a8dcb10b3dfa1678913c3"),
+        size: 19_437_105,
+        extra: None,
+    },
+    RuntimeAsset {
+        variant: VARIANT_WIN_VULKAN,
+        platform: "win-vulkan-x64",
+        ext: "zip",
+        sha256: Some("6b9ca8ad3e43ac3e166d1997875709e4547214bb5bf1c2ebfdd17a2350a8380c"),
+        size: 33_377_638,
+        extra: None,
+    },
+    RuntimeAsset {
+        variant: VARIANT_WIN_CUDA12,
+        platform: "win-cuda-12.4-x64",
+        ext: "zip",
+        sha256: Some("bce20c3417ffe3f4d81b837c3c0b0a77f409d43afe0012870b89ad6a0c79b021"),
+        size: 264_528_471,
+        extra: Some(ExtraAsset {
+            name: "cudart-llama-bin-win-cuda-12.4-x64.zip",
+            sha256: "8c79a9b226de4b3cacfd1f83d24f962d0773be79f1e7b75c6af4ded7e32ae1d6",
+            size: 391_443_627,
+        }),
+    },
+    RuntimeAsset {
+        variant: VARIANT_WIN_CUDA13,
+        platform: "win-cuda-13.4-x64",
+        ext: "zip",
+        sha256: Some("62c91b76abe5a704304eb1d2a5041944953d438c1b1d9f6b56261ea36b0461cf"),
+        size: 153_137_923,
+        extra: Some(ExtraAsset {
+            name: "cudart-llama-bin-win-cuda-13.4-x64.zip",
+            sha256: "738f8c251ac22b70c3ae6f83a10cf222725df0395246a2cf58f32bdb85fbe668",
+            size: 423_535_356,
+        }),
+    },
+    RuntimeAsset {
+        variant: VARIANT_LINUX_CPU,
+        platform: "ubuntu-x64",
+        ext: "tar.gz",
+        sha256: Some("9462d9b8243df6de8b6bf1baded7008a97e57d9f88611705a535b64d0682d87a"),
+        size: 17_732_768,
+        extra: None,
+    },
+    RuntimeAsset {
+        variant: VARIANT_LINUX_VULKAN,
+        platform: "ubuntu-vulkan-x64",
+        ext: "tar.gz",
+        sha256: Some("6e1e169c5b045cf2ce83bb017448f11929ef40a02e028b5e7bdda9835fdc80fe"),
+        size: 31_678_968,
+        extra: None,
+    },
 ];
 
 pub fn asset(variant: &str) -> Option<&'static RuntimeAsset> {
@@ -62,20 +151,53 @@ pub fn asset_stem(variant: &str, tag: &str) -> Option<String> {
 }
 
 pub fn asset_url(stem: &str, ext: &str) -> String {
-    format!("https://github.com/ggml-org/llama.cpp/releases/download/{LLAMA_CPP_TAG}/{stem}.{ext}")
+    release_url(&format!("{stem}.{ext}"))
+}
+
+/// Download URL of a release asset by full file name.
+pub fn release_url(name: &str) -> String {
+    format!("https://github.com/ggml-org/llama.cpp/releases/download/{LLAMA_CPP_TAG}/{name}")
+}
+
+/// The variant to install now: the user's preference + detected graphics cards.
+pub fn wanted_variant(pref: Backend) -> VariantChoice {
+    hardware::choose_variant(hardware::os_name(), hardware::gpus(), pref, hardware::vulkan_loader_present())
+}
+
+/// Like [`wanted_variant`] but never blocks on GPU detection (None until it finished).
+pub fn wanted_variant_if_ready(pref: Backend) -> Option<VariantChoice> {
+    hardware::gpus_if_ready()
+        .map(|g| hardware::choose_variant(hardware::os_name(), g, pref, hardware::vulkan_loader_present()))
 }
 
 pub fn binary_name() -> &'static str {
     if cfg!(windows) { "llama-server.exe" } else { "llama-server" }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+/// A GPU build that failed to start and now runs CPU-only (sticky until the user retries).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
+pub struct CpuFallback {
+    /// The variant whose GPU start failed.
+    pub variant: String,
+    /// First lines of the error.
+    pub reason: String,
+    /// RFC 3339 time.
+    pub at: String,
+}
+
+/// `runtime/runtime.json`.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default, rename_all = "camelCase")]
 pub struct RuntimeConfig {
-    /// Absolute, or relative to the data dir.
+    /// Absolute, or relative to the data dir. Empty when only the preference was saved.
     pub binary: String,
     pub variant: String,
     pub version: Option<String>,
+    /// User choice: auto | cpu | vulkan | cuda.
+    pub backend: Backend,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cpu_fallback: Option<CpuFallback>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -83,12 +205,39 @@ pub struct RuntimeInfo {
     pub binary: PathBuf,
     pub variant: String,
     pub version: Option<String>,
+    /// A GPU build that is run CPU-only after its GPU start failed (see [`CpuFallback`]).
+    pub force_cpu: bool,
 }
 
 impl RuntimeInfo {
-    /// GPU offload: everything for GPU builds, nothing for CPU builds.
+    pub fn new(binary: PathBuf, variant: &str, version: Option<String>) -> Self {
+        Self { binary, variant: variant.into(), version, force_cpu: false }
+    }
+
+    /// GPU offload: everything for GPU builds, nothing for CPU builds or CPU fallback.
     pub fn gpu_layers(&self) -> u32 {
-        if self.variant.contains("cpu") { 0 } else { 999 }
+        if self.force_cpu || self.variant.contains("cpu") { 0 } else { 999 }
+    }
+
+    /// A downloaded Vulkan / CUDA build that may fall back to CPU-only when its GPU start fails.
+    pub fn can_fall_back_to_cpu(&self) -> bool {
+        !self.force_cpu && (self.variant.contains("vulkan") || self.variant.contains("cuda"))
+    }
+
+    /// Extra arguments for a CPU-only start of a GPU build.
+    pub fn extra_args(&self) -> Vec<String> {
+        if self.force_cpu { vec!["--device".into(), "none".into()] } else { vec![] }
+    }
+
+    /// Environment for a CPU-only start of a GPU build: hide the devices so the CUDA / Vulkan
+    /// backend reserves no video memory (Unsloth does the same for its CPU fallback).
+    pub fn extra_env(&self) -> Vec<(&'static str, &'static str)> {
+        if self.force_cpu { vec![("CUDA_VISIBLE_DEVICES", ""), ("GGML_VK_VISIBLE_DEVICES", "")] } else { vec![] }
+    }
+
+    /// Acceleration this runtime actually gives.
+    pub fn acceleration(&self) -> hardware::Acceleration {
+        hardware::acceleration_for(&self.variant, self.force_cpu)
     }
 }
 
@@ -96,34 +245,64 @@ fn config_path(paths: &DataPaths) -> PathBuf {
     paths.runtime().join(CONFIG_FILE)
 }
 
-pub fn write_config(paths: &DataPaths, info: &RuntimeInfo) -> anyhow::Result<()> {
-    let cfg = RuntimeConfig {
-        binary: super::relativize(&paths.root, &info.binary),
-        variant: info.variant.clone(),
-        version: info.version.clone(),
-    };
+pub fn read_config(paths: &DataPaths) -> RuntimeConfig {
+    std::fs::read_to_string(config_path(paths))
+        .ok()
+        .and_then(|s| serde_json::from_str::<RuntimeConfig>(&s).ok())
+        .unwrap_or_default()
+}
+
+fn save_config(paths: &DataPaths, cfg: &RuntimeConfig) -> anyhow::Result<()> {
     std::fs::create_dir_all(paths.runtime())?;
     let p = config_path(paths);
     let tmp = p.with_extension("json.tmp");
-    std::fs::write(&tmp, serde_json::to_vec_pretty(&cfg)?)?;
+    std::fs::write(&tmp, serde_json::to_vec_pretty(cfg)?)?;
     std::fs::rename(tmp, p)?;
     Ok(())
 }
 
+/// Record a newly installed runtime (keeps the backend preference, clears any CPU fallback).
+pub fn write_config(paths: &DataPaths, info: &RuntimeInfo) -> anyhow::Result<()> {
+    let old = read_config(paths);
+    let cfg = RuntimeConfig {
+        binary: super::relativize(&paths.root, &info.binary),
+        variant: info.variant.clone(),
+        version: info.version.clone(),
+        backend: old.backend,
+        cpu_fallback: None,
+    };
+    save_config(paths, &cfg)
+}
+
+/// Save the user's backend choice; also clears the CPU fallback so the GPU is tried again.
+pub fn set_backend(paths: &DataPaths, backend: Backend) -> anyhow::Result<()> {
+    let mut cfg = read_config(paths);
+    cfg.backend = backend;
+    cfg.cpu_fallback = None;
+    save_config(paths, &cfg)
+}
+
+/// Remember that the GPU build failed and runs CPU-only from now on.
+pub fn record_cpu_fallback(paths: &DataPaths, variant: &str, reason: &str) -> anyhow::Result<()> {
+    let mut cfg = read_config(paths);
+    let reason: String = reason.lines().take(6).collect::<Vec<_>>().join("\n").chars().take(600).collect();
+    cfg.cpu_fallback = Some(CpuFallback { variant: variant.into(), reason, at: chrono::Utc::now().to_rfc3339() });
+    save_config(paths, &cfg)
+}
+
 /// Find the configured (or default-variant) llama-server.
 pub fn find(paths: &DataPaths) -> Option<RuntimeInfo> {
-    if let Some(cfg) = std::fs::read_to_string(config_path(paths))
-        .ok()
-        .and_then(|s| serde_json::from_str::<RuntimeConfig>(&s).ok())
-    {
+    let cfg = read_config(paths);
+    if !cfg.binary.trim().is_empty() {
         let bin = super::resolve_model_path(&paths.root, &cfg.binary);
         if bin.is_file() {
-            return Some(RuntimeInfo { binary: bin, variant: cfg.variant, version: cfg.version });
+            let force_cpu = cfg.cpu_fallback.as_ref().is_some_and(|f| f.variant == cfg.variant);
+            return Some(RuntimeInfo { binary: bin, variant: cfg.variant, version: cfg.version, force_cpu });
         }
     }
     let v = default_variant();
     let bin = find_server_binary(&paths.runtime().join(v))?;
-    Some(RuntimeInfo { binary: bin, variant: v.into(), version: None })
+    Some(RuntimeInfo::new(bin, v, None))
 }
 
 /// Search a directory tree for the llama-server binary (shallowest match).
@@ -296,7 +475,9 @@ fn extract_tar_gz(archive: &Path, dest: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Download + unpack the pinned build for `variant`; writes runtime.json.
+/// Download + unpack the pinned build for `variant` (plus its extra archive, e.g. the CUDA
+/// runtime DLLs, into the same folder); writes runtime.json. Progress is reported as one
+/// download over all archives.
 pub async fn install(
     paths: &DataPaths,
     http: &reqwest::Client,
@@ -305,36 +486,42 @@ pub async fn install(
     cancel: &CancellationToken,
     report: &(dyn Fn(DownloadProgress) + Send + Sync),
 ) -> Result<RuntimeInfo, DlError> {
-    let stem = asset_stem(variant, LLAMA_CPP_TAG)
+    let a = asset(variant)
         .ok_or_else(|| DlError::Failed(format!("No AI engine build is available for this computer ({variant}).")))?;
+    let stem = format!("llama-{LLAMA_CPP_TAG}-bin-{}", a.platform);
     let rt_dir = paths.runtime();
     let label = "AI engine (llama.cpp)".to_string();
-    let sha256 = asset(variant).and_then(|a| a.sha256);
-    // Releases ship .zip; newer macOS/Linux builds may be .tar.gz — try both (only the
-    // verified .zip when a checksum is pinned).
-    let exts: &[&str] = if sha256.is_some() { &["zip"] } else { &["zip", "tar.gz"] };
-    let mut archive = None;
-    let mut last_err = None;
-    for &ext in exts {
+    let mut parts: Vec<(String, Option<&str>, u64)> = vec![(format!("{stem}.{}", a.ext), a.sha256, a.size)];
+    if let Some(x) = a.extra {
+        parts.push((x.name.to_string(), Some(x.sha256), x.size));
+    }
+    let total = a.download_size();
+    let mut offset = 0u64;
+    let mut archives = Vec::new();
+    for (i, (name, sha, size)) in parts.iter().enumerate() {
+        let last = i + 1 == parts.len();
         let spec = DownloadSpec {
             id: id.into(),
             label: label.clone(),
-            url: asset_url(&stem, ext),
-            dest: rt_dir.join(format!("{stem}.{ext}")),
-            size: None,
-            exact_size: false,
-            sha256: if ext == "zip" { sha256.map(String::from) } else { None },
+            url: release_url(name),
+            dest: rt_dir.join(name),
+            size: Some(*size),
+            exact_size: sha.is_some(),
+            sha256: sha.map(String::from),
         };
-        match download::download(http, &spec, cancel, report).await {
-            Ok(p) => {
-                archive = Some((p, ext));
-                break;
+        let off = offset;
+        let combined = move |mut p: DownloadProgress| {
+            p.received += off;
+            p.total = total;
+            if !last && p.state == download::DlState::Done {
+                p.state = download::DlState::Running;
             }
-            Err(DlError::Cancelled) => return Err(DlError::Cancelled),
-            Err(e) => last_err = Some(e),
-        }
+            report(p);
+        };
+        let path = download::download(http, &spec, cancel, &combined).await?;
+        archives.push(path);
+        offset += size;
     }
-    let (archive, ext) = archive.ok_or_else(|| last_err.unwrap_or(DlError::Failed("download failed".into())))?;
     report(DownloadProgress {
         id: id.into(),
         label: label.clone(),
@@ -344,26 +531,64 @@ pub async fn install(
         error: None,
     });
     let dest = rt_dir.join(variant);
-    let (a2, d2) = (archive.clone(), dest.clone());
+    let (a2, d2) = (archives.clone(), dest.clone());
     let res = tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
         if d2.exists() {
             std::fs::remove_dir_all(&d2)?;
         }
         std::fs::create_dir_all(&d2)?;
-        if ext == "zip" { extract_zip(&a2, &d2) } else { extract_tar_gz(&a2, &d2) }
+        for archive in &a2 {
+            if archive.to_string_lossy().ends_with(".zip") { extract_zip(archive, &d2)? } else { extract_tar_gz(archive, &d2)? }
+        }
+        Ok(())
     })
     .await
     .map_err(|e| DlError::Failed(e.to_string()))?;
-    let _ = std::fs::remove_file(&archive);
+    for archive in &archives {
+        let _ = std::fs::remove_file(archive);
+    }
     res.map_err(|e| DlError::Failed(format!("Could not unpack the AI engine: {e}")))?;
     let binary = find_server_binary(&dest)
         .ok_or_else(|| DlError::Failed("The AI engine package did not contain llama-server.".into()))?;
+    if a.extra.is_some() {
+        // The runtime DLLs must sit next to llama-server.exe (Windows DLL search order).
+        if let Some(bin_dir) = binary.parent().filter(|d| *d != dest.as_path()) {
+            move_libs_next_to(&dest, bin_dir);
+        }
+    }
     let libs = sibling_libs(&binary);
     prepare_binary(&binary, &libs).await;
     let version = probe_version(&binary).await.or_else(|| Some(LLAMA_CPP_TAG.into()));
-    let info = RuntimeInfo { binary, variant: variant.into(), version };
+    let info = RuntimeInfo::new(binary, variant, version);
     write_config(paths, &info).map_err(|e| DlError::Failed(e.to_string()))?;
+    // Other variants' folders are no longer used: free the disk space (best effort).
+    remove_other_variants(paths, variant);
     Ok(info)
+}
+
+/// Move shared libraries from the top of `root` into `bin_dir` (an archive with a sub-folder).
+fn move_libs_next_to(root: &Path, bin_dir: &Path) {
+    let Ok(rd) = std::fs::read_dir(root) else { return };
+    for e in rd.flatten() {
+        let name = e.file_name();
+        if e.path().is_file() && is_runtime_lib(&name.to_string_lossy()) {
+            let _ = std::fs::rename(e.path(), bin_dir.join(&name));
+        }
+    }
+}
+
+/// Delete runtime folders of other downloaded variants (never `custom`).
+fn remove_other_variants(paths: &DataPaths, keep: &str) {
+    for a in RUNTIME_ASSETS {
+        if a.variant != keep {
+            let d = paths.runtime().join(a.variant);
+            if d.is_dir() {
+                if let Err(e) = std::fs::remove_dir_all(&d) {
+                    log::warn!("could not remove old AI engine folder {}: {e}", d.display());
+                }
+            }
+        }
+    }
 }
 
 /// Free localhost TCP port.
@@ -416,17 +641,70 @@ mod tests {
 
     #[test]
     fn assets() {
+        let a = asset(VARIANT_MACOS_ARM64).unwrap();
         assert_eq!(
-            asset_url(&asset_stem(VARIANT_MACOS_ARM64, LLAMA_CPP_TAG).unwrap(), "zip"),
-            "https://github.com/ggml-org/llama.cpp/releases/download/b11461/llama-b11461-bin-macos-arm64.zip"
+            asset_url(&asset_stem(VARIANT_MACOS_ARM64, LLAMA_CPP_TAG).unwrap(), a.ext),
+            "https://github.com/ggml-org/llama.cpp/releases/download/b11461/llama-b11461-bin-macos-arm64.tar.gz"
         );
         assert_eq!(asset_stem(VARIANT_WIN_CPU, "b1").unwrap(), "llama-b1-bin-win-cpu-x64");
         assert_eq!(asset_stem(VARIANT_WIN_VULKAN, "b1").unwrap(), "llama-b1-bin-win-vulkan-x64");
+        assert_eq!(asset_stem(VARIANT_WIN_CUDA12, "b11461").unwrap(), "llama-b11461-bin-win-cuda-12.4-x64");
+        let cuda = asset(VARIANT_WIN_CUDA12).unwrap();
+        assert_eq!(
+            release_url(cuda.extra.unwrap().name),
+            "https://github.com/ggml-org/llama.cpp/releases/download/b11461/cudart-llama-bin-win-cuda-12.4-x64.zip"
+        );
+        assert_eq!(cuda.download_size(), 264_528_471 + 391_443_627);
         assert!(asset_stem("custom", "b1").is_none());
+        let hex = |h: &str| h.len() == 64 && h.chars().all(|c| c.is_ascii_hexdigit());
         for a in RUNTIME_ASSETS {
-            assert!(a.sha256.is_none_or(|h| h.len() == 64 && h.chars().all(|c| c.is_ascii_hexdigit())), "{}", a.variant);
+            assert!(a.sha256.is_some_and(hex), "{}", a.variant);
+            assert!(a.extra.is_none_or(|x| hex(x.sha256) && x.size > 0), "{}", a.variant);
+            assert!(a.size > 1_000_000);
+            assert_eq!(a.ext == "zip", a.variant.starts_with("win-"), "{}", a.variant);
         }
         assert!(asset(default_variant()).is_some());
+        // every variant the chooser can return has an asset
+        use crate::llm::hardware::{choose_variant, Backend, GpuAdapter};
+        for os in ["windows", "linux", "macos"] {
+            for b in [Backend::Auto, Backend::Cpu, Backend::Vulkan, Backend::Cuda] {
+                let none: &[GpuAdapter] = &[];
+                assert!(asset(choose_variant(os, none, b, true).variant).is_some(), "{os} {b:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn config_keeps_preference_and_fallback() {
+        let base = std::env::temp_dir().join(format!("ob-rtcfg-{}", uuid::Uuid::new_v4()));
+        let paths = DataPaths { root: base.clone() };
+        let dir = paths.runtime().join(VARIANT_WIN_VULKAN);
+        std::fs::create_dir_all(&dir).unwrap();
+        let bin = dir.join(binary_name());
+        std::fs::write(&bin, "bin").unwrap();
+        set_backend(&paths, Backend::Vulkan).unwrap();
+        assert!(find(&paths).is_none() || find(&paths).unwrap().variant == default_variant());
+        let info = RuntimeInfo::new(bin.clone(), VARIANT_WIN_VULKAN, Some("b11461".into()));
+        write_config(&paths, &info).unwrap();
+        assert_eq!(read_config(&paths).backend, Backend::Vulkan, "install keeps the preference");
+        let rt = find(&paths).unwrap();
+        assert!(!rt.force_cpu && rt.gpu_layers() == 999 && rt.can_fall_back_to_cpu());
+        record_cpu_fallback(&paths, VARIANT_WIN_VULKAN, "line1\nline2").unwrap();
+        let rt = find(&paths).unwrap();
+        assert!(rt.force_cpu);
+        assert_eq!(rt.gpu_layers(), 0);
+        assert!(!rt.can_fall_back_to_cpu());
+        assert_eq!(rt.extra_args(), vec!["--device", "none"]);
+        assert_eq!(rt.acceleration(), crate::llm::hardware::Acceleration::Cpu);
+        assert_eq!(read_config(&paths).cpu_fallback.unwrap().reason, "line1\nline2");
+        // choosing again (even the same backend) retries the GPU
+        set_backend(&paths, Backend::Vulkan).unwrap();
+        assert!(!find(&paths).unwrap().force_cpu);
+        // a fresh install also clears it
+        record_cpu_fallback(&paths, VARIANT_WIN_VULKAN, "x").unwrap();
+        write_config(&paths, &info).unwrap();
+        assert!(read_config(&paths).cpu_fallback.is_none());
+        std::fs::remove_dir_all(base).unwrap();
     }
 
     #[test]
@@ -465,10 +743,13 @@ mod tests {
         assert!(j.contains("--jinja") && j.contains("-c 8192") && j.contains("-ngl 0") && j.contains("--port 5000"));
         let e = embed_args(Path::new("/m/e.gguf"), 5001, 16, 999).join(" ");
         assert!(e.contains("--embedding --pooling mean") && e.contains("--threads 8") && e.contains("-ngl 999"));
-        let gpu = RuntimeInfo { binary: "x".into(), variant: VARIANT_MACOS_ARM64.into(), version: None };
+        let gpu = RuntimeInfo::new("x".into(), VARIANT_MACOS_ARM64, None);
         assert_eq!(gpu.gpu_layers(), 999);
-        let cpu = RuntimeInfo { binary: "x".into(), variant: VARIANT_WIN_CPU.into(), version: None };
+        assert!(!gpu.can_fall_back_to_cpu() && gpu.extra_args().is_empty());
+        let cpu = RuntimeInfo::new("x".into(), VARIANT_WIN_CPU, None);
         assert_eq!(cpu.gpu_layers(), 0);
+        assert!(!cpu.can_fall_back_to_cpu());
+        assert!(RuntimeInfo::new("x".into(), VARIANT_WIN_CUDA12, None).can_fall_back_to_cpu());
     }
 
     /// Flags checked against llama.cpp's server (`llama-server --help`, b6xxx+ syntax): every

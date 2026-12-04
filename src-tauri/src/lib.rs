@@ -192,6 +192,7 @@ pub fn run() {
             llm::commands::cancel_download,
             llm::commands::runtime_status,
             llm::commands::install_runtime,
+            llm::commands::set_runtime_backend,
             llm::commands::set_runtime_from_disk,
         ])
         .build(tauri::generate_context!())

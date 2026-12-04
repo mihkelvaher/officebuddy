@@ -276,6 +276,7 @@ mod tests {
             ram_gb: 8.0,
             free_ram_gb: 4.0,
             gpu: None,
+            gpus: vec![],
             acceleration: crate::llm::hardware::Acceleration::Cpu,
             free_disk_gb: 32.0,
             summary: String::new(),

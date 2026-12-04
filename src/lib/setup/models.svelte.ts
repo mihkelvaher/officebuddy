@@ -10,11 +10,13 @@ import {
   onRuntimeStatus,
   runtimeStatus,
   setActiveModel,
+  setRuntimeBackend,
   type CatalogModel,
   type DownloadProgress,
   type Hardware,
   type LocalModel,
   type ModelRole,
+  type RuntimeBackend,
   type RuntimeStatus,
 } from "$lib/api";
 import { settingsStore } from "$lib/settings/settings.svelte";
@@ -56,8 +58,8 @@ class ModelsStore {
     onRuntimeStatus((s) => (this.runtime = s)).catch(() => {});
   }
 
-  async loadHardware(): Promise<void> {
-    if (this.hardware || this.hardwareLoading) return;
+  async loadHardware(force = false): Promise<void> {
+    if ((this.hardware && !force) || this.hardwareLoading) return;
     this.hardwareLoading = true;
     try {
       this.hardware = await hardwareInfo();
@@ -97,7 +99,8 @@ class ModelsStore {
 
   async refreshAll(): Promise<void> {
     this.ensureListening();
-    await Promise.all([this.loadHardware(), this.refreshRuntime(), this.refreshCatalog(), this.refreshLocal()]);
+    // Runtime status names the build for the detected graphics card, so ask after detection.
+    await Promise.all([this.loadHardware().then(() => this.refreshRuntime()), this.refreshCatalog(), this.refreshLocal()]);
   }
 
   /** Best catalog pick for a role: recommended first, then best fit, never "too-big" if avoidable. */
@@ -148,6 +151,12 @@ class ModelsStore {
     this.ensureListening();
     const id = await installRuntime();
     this.register(id, RUNTIME_KEY, null, label, 0);
+  }
+
+  /** Save the AI engine choice (auto / cpu / vulkan / cuda); also retries the graphics card after a fallback. */
+  async setBackend(backend: RuntimeBackend): Promise<void> {
+    this.runtime = await setRuntimeBackend(backend);
+    await this.loadHardware(true);
   }
 
   async cancel(key: string): Promise<void> {
@@ -218,7 +227,8 @@ class ModelsStore {
 
   private async onDone(d: DownloadEntry) {
     if (d.key === RUNTIME_KEY) {
-      await this.refreshRuntime();
+      // A different build changes the acceleration (and so the model fit labels).
+      await Promise.all([this.refreshRuntime(), this.loadHardware(true).then(() => this.refreshCatalog())]);
       return;
     }
     await Promise.all([this.refreshLocal(), this.refreshCatalog()]);

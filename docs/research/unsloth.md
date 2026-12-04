@@ -338,3 +338,77 @@ partial/ram -> "Will run slowly", oom -> "Too large for this computer"; show "Do
 - Embeddings/RAG: `backend/core/rag/{config.py,embed_llama_server.py,embeddings.py}`, `backend/utils/embedding_model_settings.py`
 - Chat UI: `frontend/src/features/chat/` (thread-sidebar.tsx, chat-settings-sheet.tsx, components/), `frontend/src/features/model-picker/`
 - Copy: `frontend/src/i18n/locales/en.ts` (sections `onboarding` L6036, `desktopStartup` L6131, `picker` L930, `modelMemory` L4984, `welcome` L910)
+
+## 8. GPU autodetect (how Studio picks a llama.cpp prebuilt)
+
+Sources: `install_llama_prebuilt.py` (`detect_host` ~L2901, `resolve_upstream_asset_choice` ~L3882,
+`pick_windows_cuda_runtime` ~L3263, `windows_cuda_upstream_asset_names` ~L751,
+`windows_*_gpu_in_registry` ~L2805), `prebuilt_core.py` (`driver_below_cuda_prebuilt_floor`),
+`setup.ps1` (`Invoke-BoundedVideoControllerScan` ~L2491, `Get-NvidiaSmiCandidatePaths` ~L3690),
+`nvidia_probe.py`, `backend/core/rag/embed_llama_server.py` (`_spawn`, `_build_env`: runtime GPU→CPU fallback).
+
+### 8.1 Detection (`detect_host`)
+
+- NVIDIA: `nvidia-smi -L` must list a `GPU n:` row (a driverless nvidia-smi still prints the banner and exits 0).
+  CUDA version the driver supports comes from the plain `nvidia-smi` banner, regex
+  `CUDA(?: UMD)? Version:\s*(\d+)\.(\d+)` (new drivers print "CUDA UMD Version"). Compute capability via
+  `--query-gpu=index,uuid,compute_cap --format=csv,noheader`. Every call has a 20 s timeout. setup.ps1 also searches
+  System32 / SysNative / DriverStore for `nvidia-smi.exe`, because PATH can be missing it or point to a stale copy.
+  Fallbacks when nvidia-smi is absent or wedged: NVML/driver library probe (`nvidia_probe.py`), and on Linux
+  `/proc/driver/nvidia/gpus` + `/proc/driver/nvidia/version`.
+- AMD ROCm: `rocminfo` / `amd-smi list` (Linux), `hipinfo` (Windows). Never `amd-smi` on Windows (it elevates and
+  pops UAC).
+- Intel / AMD without ROCm (only probed when there is no usable NVIDIA): Linux reads
+  `/sys/class/drm/card*/device/vendor` (0x8086 Intel, 0x1002 AMD). Windows reads the display-adapter class key
+  `HKLM\SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}\NNNN` (`MatchingDeviceId`
+  `ven_8086`/`ven_1002`, or `DriverDesc` containing intel/amd/radeon) first, because a cold PowerShell +
+  `Get-CimInstance Win32_VideoController` "routinely exceeds the 15 s budget" on machines with slow AV or a broken WMI
+  repository (their issue #4452: an Arc A770 ended on the CPU build). CIM is only the fallback, run out of process
+  with a wall-clock kill (`-OperationTimeoutSec` is not enforced locally). Caveat they note: registry keys can outlive
+  removed hardware; harmless because a Vulkan build runs on the CPU when no Vulkan device exists.
+
+### 8.2 Choice (upstream ggml-org assets)
+
+| Host | Rule | Asset |
+|---|---|---|
+| Windows x64, usable NVIDIA | driver CUDA ≥ 13 → 13.x build, ≥ 12.4 → 12.4 build; highest build ≤ driver version (no minor-version guarantee assumed); Blackwell (sm_120) is dropped from cuda-12.4 | `llama-<tag>-bin-win-cuda-<rt>-x64.zip` **plus** `cudart-llama-bin-win-cuda-<rt>-x64.zip` (cudart/cuBLAS DLLs, unpacked into the same folder) |
+| any, driver CUDA < 12.4 | "kernels fail with *device kernel image is invalid*; update to R550+" → no CUDA prebuilt | — |
+| Windows x64, AMD with ROCm | `win-hip` / `win-rocm` build if the gfx target is in their allowlist, else Vulkan | `llama-<tag>-bin-win-hip-*.zip` |
+| Windows x64, Intel or AMD w/o ROCm, no physical NVIDIA | Vulkan (any Intel adapter, incl. iGPU) | `llama-<tag>-bin-win-vulkan-x64.zip` |
+| Linux x64 | ROCm tarball ≤ host ROCm, else Vulkan for Intel/AMD, else CPU; NVIDIA uses their own published CUDA bundles | `llama-<tag>-bin-ubuntu-{rocm-*,vulkan-x64,x64}.tar.gz` |
+| macOS | arm64 / x64 build | `llama-<tag>-bin-macos-{arm64,x64}.tar.gz` |
+| else | CPU | `llama-<tag>-bin-win-cpu-x64.zip` |
+
+User override: `UNSLOTH_LLAMA_CPP_BACKEND=auto|cpu|cuda|vulkan|hip|rocm`; a concrete value is persisted across updates.
+Integrity: they read the GitHub release asset `digest` (`sha256:…`, `github_release_asset_digests`) and verify downloads;
+an optional llama-server smoke test (`validate_server`) is off by default (Blackwell CUDA JIT stalls installs).
+
+### 8.3 Runtime fallback
+
+`embed_llama_server._spawn`: if the GPU start raises, log "GPU start failed; falling back to CPU", set a sticky
+`_force_cpu` and start again with `-ngl 0` and the devices hidden (`CUDA_VISIBLE_DEVICES=""`, `HIP_VISIBLE_DEVICES=-1`,
+clear `LLAMA_ARG_DEVICE`) — same binary, no second download. "A sticky CPU fallback overrides auto, so a restart
+does not pay the GPU startup timeout again." Auto also stays on CPU when free VRAM < 1 GiB.
+
+### 8.4 What OfficeBuddy took (b11461, `src-tauri/src/llm/{hardware,runtime}.rs`)
+
+- Detection without extra crates: `nvidia-smi` (banner → CUDA version; `--query-gpu=name,memory.total,driver_version,compute_cap`,
+  retried without `compute_cap` for old drivers), 10 s timeout each. Windows: ONE hidden PowerShell call (15 s wall-clock
+  kill) that returns `Win32_VideoController` (name, AdapterRAM, driver, PNPDeviceID) and the class-key
+  `HardwareInformation.qwMemorySize` (64-bit VRAM; AdapterRAM caps at 4 GB) as JSON. Linux: sysfs vendor ids +
+  `mem_info_vram_total`, Vulkan only if `libvulkan.so.1` exists. Basic/remote/virtual adapters ignored. Cached for the
+  process; started in the background at app start so status calls never block.
+- `choose_variant(os, adapters, preference, vulkan_ok)` (pure, unit-tested):
+  Windows Auto: NVIDIA with ≥ 3.5 GB → `win-x64-cuda-13.4` if driver CUDA ≥ 13.4 and compute cap ≥ 7.5, else
+  `win-x64-cuda-12.4` if driver ≥ 12.4 and not Blackwell, else Vulkan. AMD/Intel with ≥ 3.5 GB VRAM, Intel Arc, or
+  RDNA2+ APUs (680M/780M/880M/890M/8060S) → `win-x64-vulkan`. Everything else (UHD, Iris Xe, Vega iGPU, MX 2 GB) → CPU.
+  Linux: any capable GPU (incl. NVIDIA) → `linux-x64-vulkan`, else CPU (no Linux CUDA build: cudart is ~600 MB).
+  User override in Settings → Models → AI engine: Automatic / Processor only / Graphics card (Vulkan) / NVIDIA (CUDA),
+  stored in `runtime/runtime.json` (`backend`).
+- CUDA download sizes (b11461): 12.4 = 265 MB + 391 MB cudart; 13.4 = 153 MB + 424 MB cudart. Vulkan 33 MB, CPU 19 MB.
+- Fallback like Studio's: a Vulkan/CUDA server that fails to start (after the existing one retry) is started again with
+  `-ngl 0 --device none` and `CUDA_VISIBLE_DEVICES=""`, `GGML_VK_VISIBLE_DEVICES=""`. Only if that works, the fallback is
+  recorded (`runtime.json` `cpuFallback {variant, reason, at}`, log warning) and shown in the UI with a
+  "Try the graphics card again" button (re-saving the preference clears it; a new install clears it too).
+- All pinned assets now carry the release `digest` SHA-256 and size; macOS/Linux assets are `.tar.gz` in b11461
+  (there is no `.zip` for them), so the asset table has an `ext` per variant.

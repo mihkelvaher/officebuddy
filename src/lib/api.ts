@@ -103,7 +103,20 @@ export const readVersionText = (id: number) => invoke<string>("read_version_text
 export const deleteVersion = (id: number) => invoke<void>("delete_version", { id });
 
 // ───────────────────────────── indexer.rs ─────────────────────────────
-export interface IndexRoot { id: number; path: string; enabled: boolean; files: number; done: number; errors: number }
+export interface IndexRoot {
+  id: number;
+  path: string;
+  enabled: boolean;
+  files: number;
+  done: number;
+  errors: number;
+  /** folder not reachable right now (drive unplugged, VPN off, moved); its index is kept */
+  offline: boolean;
+  /** files whose content is only in the cloud (OneDrive/iCloud): found by name only */
+  cloudOnly: number;
+  /** ISO time of the last complete check of the folder */
+  lastSynced: string | null;
+}
 export const listIndexRoots = () => invoke<IndexRoot[]>("list_index_roots");
 export const addIndexRoot = (path: string) => invoke<IndexRoot>("add_index_root", { path });
 export const removeIndexRoot = (id: number) => invoke<void>("remove_index_root", { id });
@@ -116,6 +129,12 @@ export interface IndexStatus {
   /** keyword search works without the embedding model; meaning search needs it */
   semanticReady: boolean;
   message: string | null;
+  /** indexed folders that can't be reached right now */
+  offlineRoots: number;
+  /** files found by name only because their content is only in the cloud */
+  cloudOnly: number;
+  /** ISO time: the least recently checked reachable folder */
+  lastSynced: string | null;
 }
 export const indexStatus = () => invoke<IndexStatus>("index_status");
 export const setIndexPaused = (paused: boolean) => invoke<void>("set_index_paused", { paused });
@@ -148,12 +167,22 @@ export interface Hardware {
   cores: number;
   ramGb: number;
   freeRamGb: number;
-  gpu: string | null; // "Apple M2 (Metal)", "NVIDIA RTX 3050 (Vulkan)" ...
-  acceleration: "metal" | "vulkan" | "cuda" | "cpu";
+  gpu: string | null; // "Apple M2 (Metal)", "NVIDIA GeForce RTX 3060 (12 GB)" ... (the card the engine uses / would use)
+  gpus: GpuAdapter[]; // all graphics adapters found (virtual / basic display adapters left out)
+  acceleration: Acceleration; // of the installed engine, or of the one that would be installed
   freeDiskGb: number; // on the drive holding officebuddy_data
   summary: string; // plain language: "Apple Silicon, accelerated with Metal · 16 GB memory"
 }
 export const hardwareInfo = () => invoke<Hardware>("hardware_info");
+export type Acceleration = "metal" | "vulkan" | "cuda" | "cpu";
+export interface GpuAdapter {
+  name: string;
+  vendor: "nvidia" | "amd" | "intel" | "apple" | "other";
+  vramMb: number | null;
+  driverVersion: string | null;
+  cudaVersion: [number, number] | null; // NVIDIA: highest CUDA version the driver supports
+  computeCap: [number, number] | null; // NVIDIA compute capability
+}
 
 export type ModelRole = "chat" | "embed";
 export type Fit = "great" | "ok" | "slow" | "too-big";
@@ -190,18 +219,31 @@ export const onDownloadProgress = (cb: (p: DownloadProgress) => void) => listen<
 export interface RuntimeStatus {
   installed: boolean; // llama-server binary present
   version: string | null;
-  variant: string | null; // "macos-arm64-metal" | "win-x64-cpu" | "win-x64-vulkan"
+  variant: string | null; // "macos-arm64-metal" | "win-x64-cpu" | "win-x64-vulkan" | "win-x64-cuda-12.4" | "win-x64-cuda-13.4" | "linux-x64-cpu" | "linux-x64-vulkan" | "custom"
   chat: "stopped" | "starting" | "ready" | "error";
   embed: "stopped" | "starting" | "ready" | "error";
   chatModel: string | null;
   embedModel: string | null;
   error: string | null;
+  /** User choice for the engine build. */
+  backend: RuntimeBackend;
+  /** Build that fits this computer + choice; null while graphics cards are being detected. */
+  wantedVariant: string | null;
+  wantedDownloadBytes: number | null;
+  /** Graphics card the engine uses / would use. */
+  gpuName: string | null;
+  acceleration: Acceleration | null;
+  /** Set when the graphics card failed to start the AI and the engine switched to the processor. */
+  cpuFallback: { variant: string; reason: string; at: string } | null;
 }
+export type RuntimeBackend = "auto" | "cpu" | "vulkan" | "cuda";
 export const runtimeStatus = () => invoke<RuntimeStatus>("runtime_status");
-/** Downloads the pinned llama.cpp server build for this platform into officebuddy_data/runtime. Progress via "download-progress". */
+/** Downloads the llama.cpp server build chosen for this computer (status.wantedVariant) into officebuddy_data/runtime. Progress via "download-progress". */
 export const installRuntime = () => invoke<string>("install_runtime");
 /** Use a llama-server binary already on disk. */
 export const setRuntimeFromDisk = (path: string) => invoke<RuntimeStatus>("set_runtime_from_disk", { path });
+/** Save the engine choice; also clears cpuFallback (same value = "try the graphics card again"). Never downloads. */
+export const setRuntimeBackend = (backend: RuntimeBackend) => invoke<RuntimeStatus>("set_runtime_backend", { backend });
 export const onRuntimeStatus = (cb: (s: RuntimeStatus) => void) => listen<RuntimeStatus>("runtime-status", (e) => cb(e.payload));
 
 // ───────────────────────────── chat/ ─────────────────────────────

@@ -88,28 +88,28 @@ fn final_progress(id: &str, label: &str, received: u64, state: DlState, error: O
     DownloadProgress { id: id.into(), label: label.into(), received, total: received, state, error }
 }
 
+/// Hardware for the installed runtime (or, before install, for the build that would be chosen).
+fn detect_hardware(paths: &crate::paths::DataPaths) -> Hardware {
+    let rt = runtime::find(paths);
+    let backend = runtime::read_config(paths).backend;
+    hardware::detect(&paths.root, rt.as_ref().map(|r| (r.variant.as_str(), r.force_cpu)), backend)
+}
+
 #[tauri::command]
 pub async fn hardware_info(state: State<'_, Arc<AppState>>) -> CmdResult<Hardware> {
     let paths = state.paths.clone();
-    let hw = tauri::async_runtime::spawn_blocking(move || {
-        let variant = runtime::find(&paths).map(|r| r.variant);
-        hardware::detect(&paths.root, variant.as_deref())
-    })
-    .await
-    .map_err(|e| msg(e.to_string()))?;
+    let hw = tauri::async_runtime::spawn_blocking(move || detect_hardware(&paths))
+        .await
+        .map_err(|e| msg(e.to_string()))?;
     Ok(hw)
 }
 
 #[tauri::command]
 pub async fn model_catalog(state: State<'_, Arc<AppState>>) -> CmdResult<Vec<CatalogModel>> {
     let paths = state.paths.clone();
-    let list = tauri::async_runtime::spawn_blocking(move || {
-        let variant = runtime::find(&paths).map(|r| r.variant);
-        let hw = hardware::detect(&paths.root, variant.as_deref());
-        catalog::build(&hw, &paths.models())
-    })
-    .await
-    .map_err(|e| msg(e.to_string()))?;
+    let list = tauri::async_runtime::spawn_blocking(move || catalog::build(&detect_hardware(&paths), &paths.models()))
+        .await
+        .map_err(|e| msg(e.to_string()))?;
     Ok(list)
 }
 
@@ -328,13 +328,26 @@ pub fn runtime_status(state: State<'_, Arc<AppState>>) -> RuntimeStatus {
     state.llm.status()
 }
 
-/// Downloads the pinned llama.cpp build for this platform. Returns the download id ("runtime").
+/// Downloads the pinned llama.cpp build chosen for this computer (graphics card + the user's
+/// backend choice, see `hardware::choose_variant`). Returns the download id ("runtime").
 #[tauri::command]
 pub async fn install_runtime(app: AppHandle, state: State<'_, Arc<AppState>>) -> CmdResult<String> {
     let id = "runtime".to_string();
+    let backend = runtime::read_config(&state.paths).backend;
+    let choice = tauri::async_runtime::spawn_blocking(move || runtime::wanted_variant(backend))
+        .await
+        .map_err(|e| msg(e.to_string()))?;
+    let variant = choice.variant;
+    log::info!("AI engine: installing {variant} ({:?}, preference {backend:?})", choice.reason);
+    // archive(s) + unpacked files + 200 MB slack
+    let need = runtime::asset(variant).map(|a| a.download_size() * 3).unwrap_or(GIB) + 200 * 1024 * 1024;
     if let Some(free) = hardware::free_disk_bytes(&state.paths.runtime()) {
-        if free < GIB {
-            return Err(msg(format!("Not enough free disk space: needs about 1 GB, {} GB free.", gb(free))));
+        if free < need {
+            return Err(msg(format!(
+                "Not enough free disk space: needs about {} GB, {} GB free.",
+                gb(need),
+                gb(free)
+            )));
         }
     }
     let Some(token) = state.llm.register_download(&id) else {
@@ -350,7 +363,6 @@ pub async fn install_runtime(app: AppHandle, state: State<'_, Arc<AppState>>) ->
                 emit_progress(&app2, p);
             }
         };
-        let variant = runtime::default_variant();
         // Servers must not hold the old binary while it is replaced.
         st.llm.stop_all();
         let res = runtime::install(&st.paths, &st.llm.net_client(), variant, &id2, &token, &report).await;
@@ -360,10 +372,26 @@ pub async fn install_runtime(app: AppHandle, state: State<'_, Arc<AppState>>) ->
             Err(DlError::Cancelled) => final_progress(&id2, label, 0, DlState::Cancelled, None),
             Err(DlError::Failed(m)) => final_progress(&id2, label, 0, DlState::Error, Some(m)),
         };
+        st.llm.stop_all();
         st.llm.emit_status();
         emit_progress(&app, ev);
     });
     Ok(id)
+}
+
+/// Save the AI engine choice ("auto" | "cpu" | "vulkan" | "cuda"). Also clears a CPU fallback,
+/// so calling it with the current value means "try the graphics card again". Does not download:
+/// when `wantedVariant` differs from the installed variant the UI offers `install_runtime`.
+#[tauri::command]
+pub async fn set_runtime_backend(state: State<'_, Arc<AppState>>, backend: String) -> CmdResult<RuntimeStatus> {
+    let b = hardware::Backend::parse(&backend).ok_or_else(|| msg(format!("Unknown AI engine choice: {backend}")))?;
+    runtime::set_backend(&state.paths, b)?;
+    log::info!("AI engine choice set to {b:?}");
+    // GPU detection may still be running; don't block the UI thread on it.
+    let _ = tauri::async_runtime::spawn_blocking(hardware::gpus).await;
+    state.llm.stop_all();
+    state.llm.emit_status();
+    Ok(state.llm.status())
 }
 
 /// Use a llama-server binary already on disk (stored in runtime/runtime.json).
@@ -388,7 +416,7 @@ pub async fn set_runtime_from_disk(state: State<'_, Arc<AppState>>, path: String
     let version = runtime::probe_version(&bin)
         .await
         .ok_or_else(|| msg("That program did not start correctly. Is it a llama-server build for this computer?"))?;
-    let info = runtime::RuntimeInfo { binary: bin, variant: runtime::VARIANT_CUSTOM.into(), version: Some(version) };
+    let info = runtime::RuntimeInfo::new(bin, runtime::VARIANT_CUSTOM, Some(version));
     runtime::write_config(&state.paths, &info)?;
     state.llm.stop_all();
     state.llm.emit_status();

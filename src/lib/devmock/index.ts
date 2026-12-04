@@ -64,7 +64,7 @@ let settings: Settings = {
 let openFiles: string[] = [];
 
 let rootSeq = 2;
-const roots: IndexRoot[] = [{ id: 1, path: `${HOME}/Work`, enabled: true, files: 8, done: 8, errors: 0 }];
+const roots: IndexRoot[] = [{ id: 1, path: `${HOME}/Work`, enabled: true, files: 8, done: 8, errors: 0, offline: false, cloudOnly: 0, lastSynced: new Date().toISOString() }];
 
 const localModels: LocalModel[] = [];
 const catalog = CATALOG.map((m) => ({ ...m }));
@@ -83,6 +83,12 @@ let runtime: RuntimeStatus = {
   chatModel: null,
   embedModel: null,
   error: null,
+  backend: "auto",
+  wantedVariant: "macos-arm64-metal",
+  wantedDownloadBytes: 12_007_683,
+  gpuName: "Apple GPU (Metal)",
+  acceleration: PRE_ONBOARDED ? "metal" : null,
+  cpuFallback: null,
 };
 if (PRE_ONBOARDED) {
   installModel("gemma-4-e2b-qat-q4");
@@ -97,6 +103,9 @@ let status: IndexStatus = {
   current: null,
   semanticReady: !!settings.embedModel,
   message: null,
+  offlineRoots: 0,
+  cloudOnly: 0,
+  lastSynced: new Date().toISOString(),
 };
 
 let versionSeq = 10;
@@ -697,7 +706,7 @@ const handlers: Record<string, (a: Args) => unknown> = {
     need(a.path);
     if (roots.some((r) => r.path === a.path)) throw "This folder is already searchable";
     const files = descendants(a.path).filter((k) => !fs.get(k)!.isDir).length;
-    const r: IndexRoot = { id: rootSeq++, path: a.path, enabled: true, files, done: 0, errors: 0 };
+    const r: IndexRoot = { id: rootSeq++, path: a.path, enabled: true, files, done: 0, errors: 0, offline: false, cloudOnly: 0, lastSynced: null };
     roots.push(r);
     runIndexing(files);
     fsChanged(parentOf(a.path), a.path);
@@ -771,9 +780,14 @@ const handlers: Record<string, (a: Args) => unknown> = {
   runtime_status: () => ({ ...runtime }),
   install_runtime: () =>
     runDownload("AI engine (llama.cpp)", 48_000_000, () => {
-      runtime = { ...runtime, installed: true, version: "b6123", variant: "macos-arm64-metal" };
+      runtime = { ...runtime, installed: true, version: "b11461", variant: "macos-arm64-metal", acceleration: "metal", cpuFallback: null };
       void emit("runtime-status", runtime);
     }),
+  set_runtime_backend: (a) => {
+    runtime = { ...runtime, backend: a.backend, cpuFallback: null };
+    void emit("runtime-status", runtime);
+    return { ...runtime };
+  },
   set_runtime_from_disk: (a) => {
     runtime = { ...runtime, installed: true, version: "custom", variant: nameOf(a.path) };
     return { ...runtime };

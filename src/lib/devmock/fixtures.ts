@@ -240,6 +240,7 @@ export const HARDWARE: Hardware = {
   ramGb: 16,
   freeRamGb: 7.4,
   gpu: "Apple M2 (Metal)",
+  gpus: [{ name: "Apple GPU (Metal)", vendor: "apple", vramMb: null, driverVersion: null, cudaVersion: null, computeCap: null }],
   acceleration: "metal",
   freeDiskGb: 182,
   summary: "Apple Silicon, accelerated with Metal · 16 GB memory",

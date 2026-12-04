@@ -80,6 +80,18 @@ pub struct RuntimeStatus {
     pub chat_model: Option<String>,
     pub embed_model: Option<String>,
     pub error: Option<String>,
+    /// User choice for the engine build: "auto" | "cpu" | "vulkan" | "cuda".
+    pub backend: hardware::Backend,
+    /// The build that fits this computer + choice (None while graphics cards are being detected).
+    pub wanted_variant: Option<String>,
+    /// Download size of `wanted_variant` in bytes.
+    pub wanted_download_bytes: Option<u64>,
+    /// Graphics card the engine uses (or would use), e.g. "NVIDIA GeForce RTX 3060 (12 GB)".
+    pub gpu_name: Option<String>,
+    /// "metal" | "vulkan" | "cuda" | "cpu" for the installed engine.
+    pub acceleration: Option<hardware::Acceleration>,
+    /// Set when the graphics card failed and the engine switched to the processor.
+    pub cpu_fallback: Option<runtime::CpuFallback>,
 }
 
 // ───────────────────────────── path helpers ─────────────────────────────
@@ -236,6 +248,13 @@ impl Inner {
 
     fn status(&self) -> RuntimeStatus {
         let rt = runtime::find(&self.paths);
+        let cfg = runtime::read_config(&self.paths);
+        let wanted = runtime::wanted_variant_if_ready(cfg.backend);
+        let gpu_variant = rt.as_ref().map(|r| r.variant.clone()).or_else(|| wanted.map(|w| w.variant.to_string()));
+        let gpu_name = hardware::gpus_if_ready()
+            .zip(gpu_variant)
+            .and_then(|(g, v)| hardware::adapter_for_variant(g, &v).map(|a| a.name.clone()));
+        let cpu_fallback = cfg.cpu_fallback.filter(|f| rt.as_ref().is_some_and(|r| r.variant == f.variant));
         let (mut chat, chat_err) = self.chat.state.lock().clone();
         let (mut embed, embed_err) = self.embed.state.lock().clone();
         let model = |role: ModelRole| {
@@ -250,12 +269,18 @@ impl Inner {
         RuntimeStatus {
             installed: rt.is_some(),
             version: rt.as_ref().and_then(|r| r.version.clone()),
-            variant: rt.map(|r| r.variant),
+            variant: rt.as_ref().map(|r| r.variant.clone()),
             chat,
             embed,
             chat_model: model(ModelRole::Chat),
             embed_model: model(ModelRole::Embed),
             error: chat_err.or(embed_err),
+            backend: cfg.backend,
+            wanted_variant: wanted.map(|w| w.variant.to_string()),
+            wanted_download_bytes: wanted.and_then(|w| runtime::asset(w.variant)).map(|a| a.download_size()),
+            gpu_name,
+            acceleration: rt.as_ref().map(|r| r.acceleration()),
+            cpu_fallback,
         }
     }
 
@@ -313,6 +338,7 @@ impl Inner {
             }
             ModelRole::Embed => runtime::embed_args(model, port, self.threads(role), ngl),
         };
+        let args = [args, rt.extra_args()].concat();
         let log_path = self.paths.logs().join(format!("llama-{}.log", role.as_str()));
         let log = Arc::new(Mutex::new(std::fs::File::create(&log_path).ok()));
         if let Some(f) = log.lock().as_mut() {
@@ -326,6 +352,9 @@ impl Inner {
             .kill_on_drop(true);
         if let Some(dir) = rt.binary.parent() {
             cmd.current_dir(dir);
+        }
+        for (k, v) in rt.extra_env() {
+            cmd.env(k, v);
         }
         runtime::no_window(&mut cmd);
         let mut child = cmd
@@ -475,6 +504,11 @@ impl LlmManager {
             .no_proxy()
             .build()
             .unwrap_or_default();
+        // Detect graphics cards in the background (can take seconds on Windows), so status
+        // queries never wait for it.
+        std::thread::spawn(|| {
+            hardware::gpus();
+        });
         Self {
             inner: Arc::new(Inner {
                 paths,
@@ -652,6 +686,30 @@ impl LlmManager {
                 }
                 Err(e) => break Err(e.msg),
             }
+        };
+        // A Vulkan / CUDA build that cannot start on the graphics card (driver problem, too little
+        // video memory, …): try once more on the processor with the same build. If that works the
+        // choice is remembered (runtime.json `cpuFallback`), so later starts don't wait for the GPU
+        // again; the user can retry the GPU in Settings → Models.
+        let res = match res {
+            Err(gpu_err) if rt.can_fall_back_to_cpu() => {
+                log::warn!("{} server failed on the graphics card ({}), trying the processor: {gpu_err}", role.as_str(), rt.variant);
+                let cpu = runtime::RuntimeInfo { force_cpu: true, ..rt.clone() };
+                match inner.spawn(role, &cpu, &model).await {
+                    Ok(p) => {
+                        log::warn!("{} server runs on the processor; the graphics card is not used from now on", role.as_str());
+                        if let Err(e) = runtime::record_cpu_fallback(&inner.paths, &rt.variant, &gpu_err) {
+                            log::warn!("could not save the CPU fallback: {e}");
+                        }
+                        Ok(p)
+                    }
+                    Err(cpu_err) => {
+                        log::warn!("{} server failed on the processor too: {}", role.as_str(), cpu_err.msg);
+                        Err(gpu_err)
+                    }
+                }
+            }
+            r => r,
         };
         match res {
             Ok(p) => {
