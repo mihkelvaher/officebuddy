@@ -97,11 +97,7 @@ impl Plugin {
             "module.json abi {} != {ABI_VERSION}",
             manifest.abi
         );
-        let file = Path::new(&manifest.library);
-        anyhow::ensure!(
-            file.components().count() == 1 && file.file_name().is_some(),
-            "library must be a file name inside the module directory"
-        );
+        let file = library_file(&manifest)?;
         let dir_c = CString::new(
             dir.to_str()
                 .ok_or_else(|| anyhow::anyhow!("module path is not UTF-8"))?,
@@ -151,6 +147,16 @@ impl Plugin {
             buf.resize(need + 1, 0);
         }
     }
+}
+
+/// The manifest's library as a plain file name inside the module directory.
+fn library_file(manifest: &Manifest) -> anyhow::Result<&Path> {
+    let file = Path::new(&manifest.library);
+    anyhow::ensure!(
+        file.components().count() == 1 && matches!(file.components().next(), Some(std::path::Component::Normal(_))),
+        "library must be a file name inside the module directory"
+    );
+    Ok(file)
 }
 
 /// Parses plugin output into folded terms: lemmas, then (optionally) compound parts.
@@ -231,20 +237,7 @@ pub(super) fn load(
     builtin: Box<dyn LanguageModule>,
 ) -> Result<Box<dyn LanguageModule>, Box<dyn LanguageModule>> {
     let code = builtin.code();
-    let Ok(entries) = std::fs::read_dir(paths.modules()) else {
-        return Err(builtin);
-    };
-    let mut dirs: Vec<PathBuf> = entries
-        .filter_map(|e| e.ok().map(|e| e.path()))
-        .filter(|dir| {
-            std::fs::read(dir.join("module.json"))
-                .ok()
-                .and_then(|json| serde_json::from_slice::<serde_json::Value>(&json).ok())
-                .is_some_and(|m| m.get("code").and_then(|c| c.as_str()) == Some(code))
-        })
-        .collect();
-    dirs.sort();
-    for dir in dirs {
+    for dir in candidate_dirs(paths, code) {
         let mut cache = cache().lock();
         let plugin = match cache.get(&dir) {
             Some(plugin) => plugin.clone(),
@@ -267,6 +260,26 @@ pub(super) fn load(
         return Ok(Box::new(ExternalModule { plugin, builtin }));
     }
     Err(builtin)
+}
+
+/// Module folders whose manifest is for `code`, in name order.
+fn candidate_dirs(paths: &DataPaths, code: &str) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(paths.modules()) else {
+        return vec![];
+    };
+    let mut dirs: Vec<PathBuf> = entries
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        // `.import-*`: a module being installed (or left by an interrupted install)
+        .filter(|dir| !dir.file_name().is_some_and(|n| n.to_string_lossy().starts_with('.')))
+        .filter(|dir| {
+            std::fs::read(dir.join("module.json"))
+                .ok()
+                .and_then(|json| serde_json::from_slice::<serde_json::Value>(&json).ok())
+                .is_some_and(|m| m.get("code").and_then(|c| c.as_str()) == Some(code))
+        })
+        .collect();
+    dirs.sort();
+    dirs
 }
 
 
@@ -294,7 +307,9 @@ pub(super) fn install(paths: &DataPaths, src: &Path, known_codes: &[&str]) -> an
             "unknown language code {:?}",
             manifest.code
         );
-        let lib = root.join(&manifest.library);
+        // Checked before anything touches it: an absolute or `../` library would point outside
+        // the module (and get its quarantine flag removed below).
+        let lib = root.join(library_file(&manifest)?);
         anyhow::ensure!(lib.is_file(), "the module's library file {} is missing", manifest.library);
         #[cfg(target_os = "macos")]
         {
@@ -427,6 +442,52 @@ mod tests {
 
         let registry = LangRegistry::new(&["et".into()], &paths);
         assert_eq!(registry.query_terms("majade")[0][0], "majade");
+        std::fs::remove_dir_all(&paths.root).unwrap();
+    }
+
+    #[test]
+    fn install_rejects_library_outside_the_module() {
+        let paths = temp_paths();
+        let outside = paths.root.join("outside.dylib");
+        std::fs::write(&outside, b"x").unwrap();
+        #[cfg(target_os = "macos")]
+        let quarantined = || {
+            std::process::Command::new("xattr").args(["-p", "com.apple.quarantine"]).arg(&outside).output().unwrap().status.success()
+        };
+        #[cfg(target_os = "macos")]
+        {
+            let set = std::process::Command::new("xattr")
+                .args(["-w", "com.apple.quarantine", "0081;00000000;Test;"])
+                .arg(&outside)
+                .status()
+                .unwrap();
+            assert!(set.success() && quarantined());
+        }
+        for lib in [outside.to_string_lossy().into_owned(), "../outside.dylib".into()] {
+            let src = paths.root.join(format!("src-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&src).unwrap();
+            let json = serde_json::json!({"code":"et","name":"x","abi":1,"library":lib});
+            std::fs::write(src.join("module.json"), json.to_string()).unwrap();
+            let err = install(&paths, &src, &["et"]).unwrap_err().to_string();
+            assert!(err.starts_with("library must be a file name"), "{lib}: {err}");
+        }
+        #[cfg(target_os = "macos")]
+        assert!(quarantined(), "a file outside the module keeps its quarantine flag");
+        // nothing left behind in modules/
+        assert_eq!(std::fs::read_dir(paths.modules()).unwrap().count(), 0);
+        std::fs::remove_dir_all(&paths.root).unwrap();
+    }
+
+    #[test]
+    fn staging_folders_are_not_loaded() {
+        let paths = temp_paths();
+        let staging = paths.modules().join(".import-1234");
+        std::fs::create_dir_all(&staging).unwrap();
+        std::fs::write(staging.join("module.json"), r#"{"code":"et","name":"x","abi":1,"library":"lib.so"}"#).unwrap();
+        assert!(candidate_dirs(&paths, "et").is_empty());
+        std::fs::create_dir_all(paths.modules().join("et-1")).unwrap();
+        std::fs::copy(staging.join("module.json"), paths.modules().join("et-1").join("module.json")).unwrap();
+        assert_eq!(candidate_dirs(&paths, "et"), [paths.modules().join("et-1")]);
         std::fs::remove_dir_all(&paths.root).unwrap();
     }
 

@@ -479,15 +479,21 @@ fn extract_tar_gz(archive: &Path, dest: &Path) -> anyhow::Result<()> {
 
 /// Download + unpack the pinned build for `variant` (plus its extra archive, e.g. the CUDA
 /// runtime DLLs, into the same folder); writes runtime.json. Progress is reported as one
-/// download over all archives.
-pub async fn install(
+/// download over all archives. `pause` runs after the downloads; what it returns (e.g. a guard
+/// that keeps the servers stopped) is held while the engine folders are replaced and deleted, so
+/// no running llama-server keeps them locked (Windows) during the switch.
+pub async fn install<Fut, G>(
     paths: &DataPaths,
     http: &reqwest::Client,
     variant: &str,
     id: &str,
     cancel: &CancellationToken,
     report: &(dyn Fn(DownloadProgress) + Send + Sync),
-) -> Result<RuntimeInfo, DlError> {
+    pause: impl FnOnce() -> Fut,
+) -> Result<RuntimeInfo, DlError>
+where
+    Fut: std::future::Future<Output = G>,
+{
     let a = asset(variant)
         .ok_or_else(|| DlError::Failed(format!("No AI engine build is available for this computer ({variant}).")))?;
     let stem = format!("llama-{LLAMA_CPP_TAG}-bin-{}", a.platform);
@@ -532,6 +538,7 @@ pub async fn install(
         state: download::DlState::Verifying,
         error: None,
     });
+    let _paused = pause().await;
     let dest = rt_dir.join(variant);
     let (a2, d2) = (archives.clone(), dest.clone());
     let res = tokio::task::spawn_blocking(move || -> anyhow::Result<()> {

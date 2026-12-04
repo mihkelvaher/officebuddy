@@ -404,6 +404,9 @@ impl Inner {
         if let Some(pid) = pid {
             pids::record(&self.paths.runtime(), pid);
         }
+        // Forgets the PID on every way out except success, including this future being dropped
+        // mid-load (the child is then killed by `kill_on_drop`).
+        let pid_record = PidRecord { inner: self, pid };
 
         let tail: Arc<Mutex<VecDeque<String>>> = Arc::new(Mutex::new(VecDeque::new()));
         fn pump<R: tokio::io::AsyncRead + Unpin + Send + 'static>(
@@ -437,7 +440,7 @@ impl Inner {
         let deadline = Instant::now() + HEALTH_TIMEOUT;
         loop {
             if let Ok(Some(st)) = child.try_wait() {
-                self.forget_pid(pid);
+                drop(pid_record);
                 tokio::time::sleep(Duration::from_millis(200)).await; // let readers drain
                 return Err(SpawnError {
                     msg: format!(
@@ -449,7 +452,7 @@ impl Inner {
             }
             if Instant::now() > deadline {
                 let _ = child.start_kill();
-                self.forget_pid(pid);
+                drop(pid_record);
                 return Err(err(format!(
                     "The AI engine took too long to load the model. Details:\n{}",
                     tail_text(&tail)
@@ -462,7 +465,47 @@ impl Inner {
             }
             tokio::time::sleep(Duration::from_millis(300)).await;
         }
+        let pid = pid_record.keep();
         Ok(Proc { child, pid, port, model: model.to_path_buf(), binary: rt.binary.clone(), mmproj: mmproj.map(Path::to_path_buf) })
+    }
+}
+
+/// A recorded sidecar PID that is dropped from `pids.json` unless [`PidRecord::keep`] is called.
+struct PidRecord<'a> {
+    inner: &'a Inner,
+    pid: Option<u32>,
+}
+impl PidRecord<'_> {
+    fn keep(mut self) -> Option<u32> {
+        self.pid.take()
+    }
+}
+impl Drop for PidRecord<'_> {
+    fn drop(&mut self) {
+        self.inner.forget_pid(self.pid.take());
+    }
+}
+
+/// While `ensure` starts a server the role shows "starting". If that future is dropped (the user
+/// stopped the chat while the model was loading) the half-started process is killed by
+/// `kill_on_drop`; this puts the state back to "stopped" so it doesn't stay "starting".
+struct StartingGuard<'a> {
+    inner: &'a Inner,
+    role: ModelRole,
+}
+impl Drop for StartingGuard<'_> {
+    fn drop(&mut self) {
+        let reset = {
+            let mut st = self.inner.server(self.role).state.lock();
+            let starting = st.0 == ServerState::Starting;
+            if starting {
+                *st = (ServerState::Stopped, None);
+            }
+            starting
+        };
+        if reset {
+            self.inner.emit_status();
+        }
     }
 }
 
@@ -525,6 +568,12 @@ fn server_error(status: u16, body: &str) -> String {
 }
 
 // ───────────────────────────── LlmManager ─────────────────────────────
+
+/// Servers stopped and kept from starting (see [`LlmManager::pause_servers`]).
+pub struct ServersPaused<'a> {
+    _chat: tokio::sync::MutexGuard<'a, ()>,
+    _embed: tokio::sync::MutexGuard<'a, ()>,
+}
 
 pub struct LlmManager {
     inner: Arc<Inner>,
@@ -658,6 +707,34 @@ impl LlmManager {
         self.inner.stop(ModelRole::Embed);
     }
 
+    /// Stop the role's server if it is still the one listening on `port`.
+    async fn stop_if_port(&self, role: ModelRole, port: u16) {
+        let srv = self.inner.server(role);
+        let _g = srv.start_lock.lock().await;
+        let same = srv.proc.lock().as_ref().is_some_and(|p| p.port == port);
+        if same {
+            self.inner.stop(role);
+        }
+    }
+
+    /// Stop both servers, wait until their processes have exited (Windows keeps the files of a
+    /// running program locked) and keep them from starting again until the guard is dropped.
+    /// Used while the engine's files are replaced or deleted.
+    pub async fn pause_servers(&self) -> ServersPaused<'_> {
+        let chat = self.inner.chat.start_lock.lock().await;
+        let embed = self.inner.embed.start_lock.lock().await;
+        for role in [ModelRole::Chat, ModelRole::Embed] {
+            let taken = self.inner.server(role).proc.lock().take();
+            if let Some(mut p) = taken {
+                let _ = p.child.start_kill();
+                let _ = tokio::time::timeout(Duration::from_secs(10), p.child.wait()).await;
+                self.inner.forget_pid(p.pid);
+            }
+            self.inner.stop(role);
+        }
+        ServersPaused { _chat: chat, _embed: embed }
+    }
+
     /// Kill child servers and cancel downloads. Orchestrator calls this on app exit.
     pub fn shutdown(&self) {
         let a = self.inner.chat.kill();
@@ -724,14 +801,20 @@ impl LlmManager {
             }
         }
         inner.set_state(role, ServerState::Starting, None);
+        let _starting = StartingGuard { inner, role };
         let mmproj = if role == ModelRole::Embed { inner.wanted_mmproj() } else { None };
         let mut res = self.start_server(role, &rt, &model, mmproj.as_deref()).await;
         if let (Err(msg), Some(mm)) = (&res, &mmproj) {
             // A projector that does not fit the model (or a build without vision support) must
-            // not break text search: run text-only and report it.
+            // not break text search: run text-only and report it. Blame the projector only when
+            // the text-only start works; otherwise the engine itself is the problem and pictures
+            // must be tried again once it is fixed.
             log::warn!("search engine failed to start with the image projector, starting without it: {msg}");
-            *inner.image_error.lock() = Some((mm.clone(), msg.clone()));
+            let msg = msg.clone();
             res = self.start_server(role, &rt, &model, None).await;
+            if res.is_ok() {
+                *inner.image_error.lock() = Some((mm.clone(), msg));
+            }
         }
         match res {
             Ok(p) => {
@@ -812,7 +895,9 @@ impl LlmManager {
                 Err(e) if is_connect_error(&e) && !retried => {
                     retried = true;
                     log::warn!("{} server unreachable, restarting: {e}", role.as_str());
-                    self.inner.stop(role);
+                    // Only the server this request used: a concurrent request may already have
+                    // started a new one on another port.
+                    self.stop_if_port(role, port).await;
                 }
                 Err(e) => return Err(anyhow!("Could not reach the AI engine: {e}")),
             }
@@ -1029,6 +1114,116 @@ mod tests {
         assert_eq!(resolve_model_path(root, "/other/a.gguf"), PathBuf::from("/other/a.gguf"));
         let p = root.join("models").join("b.gguf");
         assert_eq!(resolve_model_path(root, &relativize(root, &p)), p);
+    }
+
+    /// A data folder whose "engine" is a shell script (`body`) and a configured model file.
+    #[cfg(unix)]
+    fn fake_engine(body: &str, settings: Settings) -> (DataPaths, LlmManager) {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!("ob-llm-{}", uuid::Uuid::new_v4()));
+        let paths = DataPaths { root };
+        for d in [paths.models(), paths.runtime().join("custom"), paths.logs()] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let bin = paths.runtime().join("custom").join(runtime::binary_name());
+        std::fs::write(&bin, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        runtime::write_config(&paths, &runtime::RuntimeInfo::new(bin, runtime::VARIANT_CUSTOM, None)).unwrap();
+        std::fs::write(paths.models().join("m.gguf"), b"GGUF").unwrap();
+        std::fs::write(paths.models().join("mmproj-m.gguf"), b"GGUF").unwrap();
+        let settings = Settings {
+            chat_model: Some("models/m.gguf".into()),
+            embed_model: Some("models/m.gguf".into()),
+            ..settings
+        };
+        let llm = LlmManager::new(paths.clone(), settings);
+        (paths, llm)
+    }
+
+    /// Stopping the chat while the model is still loading must not leave the engine "starting"
+    /// (nor its PID recorded for orphan cleanup).
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn cancel_while_loading_does_not_stay_starting() {
+        let (paths, llm) = fake_engine("exec sleep 30", Settings::default());
+        let cancel = CancellationToken::new();
+        let c2 = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(700)).await;
+            c2.cancel();
+        });
+        let req = ChatRequest { messages: vec![serde_json::json!({"role":"user","content":"hi"})], ..Default::default() };
+        let r = llm.chat(req, cancel, &mut |_| {}).await.unwrap();
+        assert_eq!(r.finish_reason, "cancelled");
+        assert_eq!(llm.status().chat, ServerState::Stopped);
+        assert!(!paths.runtime().join("pids.json").exists(), "killed child is not left in pids.json");
+        drop(llm);
+        let _ = std::fs::remove_dir_all(&paths.root);
+    }
+
+    /// When the engine fails with and without the image projector, the projector is not blamed
+    /// (pictures are retried once the engine works).
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn engine_failure_is_not_blamed_on_the_projector() {
+        let s = Settings { image_search: Some(true), embed_mmproj: Some("models/mmproj-m.gguf".into()), ..Default::default() };
+        let (paths, llm) = fake_engine("exit 1", s);
+        assert!(llm.inner.wanted_mmproj().is_some());
+        assert!(llm.embed_query("x").await.is_err());
+        let st = llm.status();
+        assert_eq!(st.embed, ServerState::Error);
+        assert_eq!(st.image_error, None);
+        assert!(llm.inner.wanted_mmproj().is_some());
+        drop(llm);
+        let _ = std::fs::remove_dir_all(&paths.root);
+    }
+
+    /// A request that lost its server restarts only that server, never a newer one another
+    /// request already started on a different port.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn connect_retry_stops_only_the_failed_server() {
+        let (paths, llm) = fake_engine("exit 1", Settings::default());
+        let child = tokio::process::Command::new("sleep").arg("30").kill_on_drop(true).spawn().unwrap();
+        let pid = child.id();
+        *llm.inner.chat.proc.lock() = Some(Proc {
+            child,
+            pid,
+            port: 2,
+            model: paths.models().join("m.gguf"),
+            binary: PathBuf::new(),
+            mmproj: None,
+        });
+        llm.stop_if_port(ModelRole::Chat, 1).await;
+        assert!(llm.inner.chat.proc.lock().is_some(), "newer server on another port kept");
+        llm.stop_if_port(ModelRole::Chat, 2).await;
+        assert!(llm.inner.chat.proc.lock().is_none());
+        drop(llm);
+        let _ = std::fs::remove_dir_all(&paths.root);
+    }
+
+    /// While paused, servers are stopped and a start waits for the pause to end.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pause_servers_blocks_starts() {
+        let (paths, llm) = fake_engine("exit 1", Settings::default());
+        let child = tokio::process::Command::new("sleep").arg("30").kill_on_drop(true).spawn().unwrap();
+        let pid = child.id();
+        *llm.inner.embed.proc.lock() = Some(Proc {
+            child,
+            pid,
+            port: 2,
+            model: PathBuf::new(),
+            binary: PathBuf::new(),
+            mmproj: None,
+        });
+        let paused = llm.pause_servers().await;
+        assert!(llm.inner.embed.proc.lock().is_none());
+        assert!(tokio::time::timeout(Duration::from_millis(200), llm.ensure(ModelRole::Embed)).await.is_err(), "start waits");
+        drop(paused);
+        assert!(tokio::time::timeout(Duration::from_secs(20), llm.ensure(ModelRole::Embed)).await.is_ok());
+        drop(llm);
+        let _ = std::fs::remove_dir_all(&paths.root);
     }
 
     #[test]

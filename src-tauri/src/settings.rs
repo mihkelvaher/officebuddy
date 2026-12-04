@@ -75,10 +75,39 @@ impl Settings {
     }
 
     pub fn load(path: &Path) -> Self {
-        std::fs::read_to_string(path)
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default()
+        let Ok(text) = std::fs::read_to_string(path) else { return Self::default() };
+        match Self::parse(&text) {
+            Some(s) => s,
+            None => {
+                // Not JSON at all: keep a copy instead of overwriting it with defaults on next save.
+                log::warn!("settings.json could not be read; starting with default settings");
+                let _ = std::fs::copy(path, path.with_extension("json.broken"));
+                Self::default()
+            }
+        }
+    }
+
+    /// Parse settings.json. A field with a value of the wrong type (an older or newer version,
+    /// a hand edit, `null`) falls back to its default on its own instead of resetting every
+    /// setting (onboarding, models, folders). None when the text is not a JSON object.
+    pub fn parse(text: &str) -> Option<Self> {
+        if let Ok(s) = serde_json::from_str::<Self>(text) {
+            return Some(s);
+        }
+        let serde_json::Value::Object(file) = serde_json::from_str::<serde_json::Value>(text).ok()? else {
+            return None;
+        };
+        let mut merged = serde_json::to_value(Self::default()).ok()?;
+        for (key, value) in file {
+            let mut candidate = merged.clone();
+            candidate[key.as_str()] = value;
+            if serde_json::from_value::<Self>(candidate.clone()).is_ok() {
+                merged = candidate;
+            } else {
+                log::warn!("settings.json: ignoring invalid value for {key:?}");
+            }
+        }
+        serde_json::from_value(merged).ok()
     }
     pub fn save(&self, path: &Path) -> anyhow::Result<()> {
         let tmp = path.with_extension("json.tmp");
@@ -95,6 +124,35 @@ pub fn image_search_default(ram_gb: f64) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn one_bad_field_does_not_reset_all_settings() {
+        let s = super::Settings::parse(
+            r#"{"onboarded":true,"chatModel":"models/a.gguf","chatContext":"8192","maxThreads":null,"workspaceFolders":["/w"]}"#,
+        )
+        .unwrap();
+        assert!(s.onboarded);
+        assert_eq!(s.chat_model.as_deref(), Some("models/a.gguf"));
+        assert_eq!(s.workspace_folders, ["/w"]);
+        assert_eq!(s.chat_context, 8192, "bad value → default");
+        assert_eq!(s.max_threads, 0);
+        // partial files (older versions) keep working
+        let s = super::Settings::parse(r#"{"onboarded":true,"uiLanguage":"et"}"#).unwrap();
+        assert!(s.onboarded && s.ui_language == "et" && s.languages == ["en", "et"]);
+        assert!(super::Settings::parse("{not json").is_none());
+        assert!(super::Settings::parse("[1]").is_none());
+    }
+
+    #[test]
+    fn unreadable_settings_file_is_kept() {
+        let dir = std::env::temp_dir().join(format!("ob-settings-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("settings.json");
+        std::fs::write(&p, "{\"onboarded\": tru").unwrap();
+        assert!(!super::Settings::load(&p).onboarded);
+        assert_eq!(std::fs::read_to_string(dir.join("settings.json.broken")).unwrap(), "{\"onboarded\": tru");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn image_search_default_by_memory() {
         assert!(!super::image_search_default(8.0));

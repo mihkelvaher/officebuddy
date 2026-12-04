@@ -24,12 +24,28 @@ pub struct DataPaths {
 
 /// Folder that holds the app: the parent of `OfficeBuddy.app` on macOS, else the exe's folder.
 fn app_dir(exe: &Path) -> PathBuf {
-    if let Some(app) = exe.ancestors().find(|a| a.extension().is_some_and(|e| e == "app")) {
-        if let Some(p) = app.parent() {
-            return p.to_path_buf();
+    app_dir_for(exe, cfg!(target_os = "macos"))
+}
+
+/// Only macOS has app bundles: elsewhere a folder that happens to end in ".app" (e.g.
+/// `C:\Tools\my.app\OfficeBuddy\officebuddy.exe`) must not move the data folder.
+fn app_dir_for(exe: &Path, macos: bool) -> PathBuf {
+    if macos {
+        if let Some(app) = exe.ancestors().find(|a| a.extension().is_some_and(|e| e == "app")) {
+            if let Some(p) = app.parent() {
+                return p.to_path_buf();
+            }
         }
     }
     exe.parent().map(Path::to_path_buf).unwrap_or_default()
+}
+
+/// `OFFICEBUDDY_DATA`: ignored when empty; a relative folder is made absolute. Model and engine
+/// paths are passed to llama-server, which runs in the engine's folder, so a relative data
+/// folder would point somewhere else for it.
+fn data_dir_override(v: Option<std::ffi::OsString>) -> Option<PathBuf> {
+    let p = PathBuf::from(v.filter(|v| !v.is_empty())?);
+    Some(std::path::absolute(&p).unwrap_or(p))
 }
 
 fn is_writable_dir(dir: &Path) -> bool {
@@ -74,8 +90,8 @@ pub fn resolve_release(app_dir: &Path, standard: Option<PathBuf>) -> PathBuf {
 
 impl DataPaths {
     pub fn resolve() -> anyhow::Result<Self> {
-        let root = if let Ok(p) = std::env::var("OFFICEBUDDY_DATA") {
-            PathBuf::from(p)
+        let root = if let Some(p) = data_dir_override(std::env::var_os("OFFICEBUDDY_DATA")) {
+            p
         } else if cfg!(debug_assertions) {
             PathBuf::from(env!("CARGO_MANIFEST_DIR")).parent().unwrap().join(DATA_DIR_NAME)
         } else {
@@ -110,6 +126,23 @@ mod tests {
         let exe = Path::new("/Applications/OfficeBuddy.app/Contents/MacOS/officebuddy");
         assert_eq!(app_dir(exe), Path::new("/Applications"));
         assert_eq!(app_dir(Path::new("/opt/ob/officebuddy")), Path::new("/opt/ob"));
+    }
+
+    #[test]
+    fn dot_app_folder_counts_only_on_macos() {
+        let exe = Path::new("/tools/my.app/OfficeBuddy/officebuddy");
+        assert_eq!(app_dir_for(exe, false), Path::new("/tools/my.app/OfficeBuddy"));
+        assert_eq!(app_dir_for(exe, true), Path::new("/tools"));
+    }
+
+    #[test]
+    fn data_override_is_absolute_and_not_empty() {
+        assert_eq!(data_dir_override(None), None);
+        assert_eq!(data_dir_override(Some("".into())), None);
+        let rel = data_dir_override(Some("some/data".into())).unwrap();
+        assert!(rel.is_absolute() && rel.ends_with("some/data"), "{rel:?}");
+        let abs = std::env::temp_dir().join("ob-data");
+        assert_eq!(data_dir_override(Some(abs.clone().into())), Some(abs));
     }
 
     #[test]

@@ -192,8 +192,15 @@ async fn import_gguf(state: &AppState, path: &str, copy: bool) -> CmdResult<Path
         }
         tokio::fs::create_dir_all(&models).await?;
         let tmp = download::partial_path(&dest);
-        tokio::fs::copy(&src, &tmp).await?;
-        tokio::fs::rename(&tmp, &dest).await?;
+        let copied = match tokio::fs::copy(&src, &tmp).await {
+            Ok(_) => tokio::fs::rename(&tmp, &dest).await,
+            Err(e) => Err(e),
+        };
+        if let Err(e) = copied {
+            // e.g. disk full: don't leave gigabytes of half-copied model behind
+            let _ = tokio::fs::remove_file(&tmp).await;
+            return Err(e.into());
+        }
     }
     Ok(dest)
 }
@@ -286,8 +293,23 @@ pub fn model_file_in_dir(models: &Path, p: &Path) -> Option<PathBuf> {
 }
 
 /// Deletes model files inside officebuddy_data/models; files elsewhere are only unregistered.
+/// Remove a file, retrying for a few seconds: on Windows a model file stays locked (mapped) until
+/// the llama-server that used it has really exited, and killing it is asynchronous.
+async fn remove_file_retrying(file: &Path) -> std::io::Result<()> {
+    let mut tries = 0;
+    loop {
+        match std::fs::remove_file(file) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound && tries < 30 => {
+                tries += 1;
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+            r => return r,
+        }
+    }
+}
+
 #[tauri::command]
-pub fn delete_model(state: State<'_, Arc<AppState>>, path: String) -> CmdResult<()> {
+pub async fn delete_model(state: State<'_, Arc<AppState>>, path: String) -> CmdResult<()> {
     if has_parent_dir(&path) {
         return Err(msg("Invalid model path."));
     }
@@ -301,7 +323,7 @@ pub fn delete_model(state: State<'_, Arc<AppState>>, path: String) -> CmdResult<
         set_mmproj(&state, None)?;
     }
     if let Some(file) = model_file_in_dir(&state.paths.models(), &p) {
-        std::fs::remove_file(&file)?;
+        remove_file_retrying(&file).await?;
     }
     let partial = download::partial_path(&p);
     if std::fs::symlink_metadata(&partial).is_ok_and(|m| m.file_type().is_file())
@@ -502,9 +524,11 @@ pub async fn install_runtime(app: AppHandle, state: State<'_, Arc<AppState>>) ->
                 emit_progress(&app2, p);
             }
         };
-        // Servers must not hold the old binary while it is replaced.
-        st.llm.stop_all();
-        let res = runtime::install(&st.paths, &st.llm.net_client(), variant, &id2, &token, &report).await;
+        // Servers keep running during the download; they are stopped (and kept from restarting)
+        // only while the engine folders are replaced: a running one would lock them on Windows.
+        let res =
+            runtime::install(&st.paths, &st.llm.net_client(), variant, &id2, &token, &report, || st.llm.pause_servers())
+                .await;
         st.llm.finish_download(&id2);
         let ev = match res {
             Ok(_) => final_progress(&id2, label, 0, DlState::Done, None),
@@ -544,20 +568,21 @@ pub async fn set_runtime_from_disk(state: State<'_, Arc<AppState>>, path: String
     if !name.starts_with("llama-server") {
         return Err(msg("Please choose the llama-server program (llama-server or llama-server.exe)."));
     }
-    // Servers must not hold the old custom copy while it is replaced.
-    state.llm.stop_all();
-    let paths = state.paths.clone();
-    let (bin, libs) = tauri::async_runtime::spawn_blocking(move || runtime::copy_custom_runtime(&paths, &bin))
-        .await
-        .map_err(|e| msg(e.to_string()))?
-        .map_err(|e| msg(format!("Could not copy the AI engine into OfficeBuddy's folder: {e}")))?;
-    runtime::prepare_binary(&bin, &libs).await;
-    let version = runtime::probe_version(&bin)
-        .await
-        .ok_or_else(|| msg("That program did not start correctly. Is it a llama-server build for this computer?"))?;
-    let info = runtime::RuntimeInfo::new(bin, runtime::VARIANT_CUSTOM, Some(version));
-    runtime::write_config(&state.paths, &info)?;
-    state.llm.stop_all();
+    {
+        // Servers must not hold (or restart from) the old custom copy while it is replaced.
+        let _paused = state.llm.pause_servers().await;
+        let paths = state.paths.clone();
+        let (bin, libs) = tauri::async_runtime::spawn_blocking(move || runtime::copy_custom_runtime(&paths, &bin))
+            .await
+            .map_err(|e| msg(e.to_string()))?
+            .map_err(|e| msg(format!("Could not copy the AI engine into OfficeBuddy's folder: {e}")))?;
+        runtime::prepare_binary(&bin, &libs).await;
+        let version = runtime::probe_version(&bin)
+            .await
+            .ok_or_else(|| msg("That program did not start correctly. Is it a llama-server build for this computer?"))?;
+        let info = runtime::RuntimeInfo::new(bin, runtime::VARIANT_CUSTOM, Some(version));
+        runtime::write_config(&state.paths, &info)?;
+    }
     state.llm.emit_status();
     Ok(state.llm.status())
 }
