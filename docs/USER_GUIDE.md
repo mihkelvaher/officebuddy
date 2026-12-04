@@ -80,7 +80,9 @@ neid lugeda ja kokku võtta.
 Assistent **ei muuda midagi ise**. Ta võib muuta ainult avatud faile ja iga muudatus on ettepanek:
 dokumendis näed rohelisega uut ja läbikriipsutatult vana teksti.
 
-- **Jäta** või **Võta tagasi** iga muudatuse juures eraldi, või
+- **Jäta** või **Võta tagasi** iga muudatuse juures eraldi. Wordi failis on vana tekst punasega märgitud
+  ja selle juures on väike kaart uue tekstiga (hiirega peale minnes näed kogu muudatust), või
+- **Jäta kõik / Võta kõik tagasi** dokumendi all hõljuval nupuribal (ainult selle faili muudatused), või
 - **Jäta kõik / Võta kõik tagasi** vestluse all olevas ribal (kehtib kõigile failidele korraga; ribalt saab ka
   ühe faili kaupa otsustada).
 
@@ -198,7 +200,9 @@ Type in the box on the right and press Enter. The assistant can **search your fi
 The assistant **never changes anything on its own**. It may only change files that are open, and every change
 is a suggestion: you see the new text in green and the old text crossed out.
 
-- **Keep** or **Undo** each change, or
+- **Keep** or **Undo** each change. In a Word file the old text is marked red with a small card next to it
+  holding the new text (hover it to see the whole change), or
+- **Keep all / Undo all** on the floating bar at the bottom of the document (just that file's changes), or
 - **Keep all / Undo all** in the bar below the chat (covers every file at once; the bar also lets you decide
   per file).
 

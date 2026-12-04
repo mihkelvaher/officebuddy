@@ -42,6 +42,8 @@ export const et: Record<string, string> = {
   // chat
   "chat.title": "Assistent",
   "chat.newChat": "Uus vestlus",
+  "chat.copy": "Kopeeri",
+  "chat.copied": "Kopeeritud",
   "chat.untitled": "Pealkirjata vestlus",
   "chat.closeTab": "Sulge vestlus",
   "chat.renameTip": "ümbernimetamiseks topeltklõpsa",
@@ -126,6 +128,12 @@ export const et: Record<string, string> = {
   "proposals.pending.other": "{n} muudatust üle vaadata",
   "proposals.applyFailedOne": "Üht muudatust ei saanud rakendada, sest tekst oli vahepeal muutunud.",
   "proposals.applyFailedMany": "{n} muudatust ei saanud rakendada, sest tekst oli vahepeal muutunud.",
+  "review.bar": "Assistendi muudatused",
+  "review.inFile.one": "1 muudatus selles failis",
+  "review.inFile.other": "{n} muudatust selles failis",
+  "review.addStart": "Lisatakse algusesse",
+  "review.addEnd": "Lisatakse lõppu",
+  "review.change": "Pakutud muudatus",
   "review.waiting.one": "1 muudatus ootab ülevaatamist",
   "review.waiting.other": "{n} muudatust ootab ülevaatamist",
 

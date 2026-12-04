@@ -42,6 +42,8 @@ export const en: Record<string, string> = {
   // chat
   "chat.title": "Assistant",
   "chat.newChat": "New chat",
+  "chat.copy": "Copy",
+  "chat.copied": "Copied",
   "chat.untitled": "Untitled chat",
   "chat.closeTab": "Close chat",
   "chat.renameTip": "double-click to rename",
@@ -126,6 +128,12 @@ export const en: Record<string, string> = {
   "proposals.pending.other": "{n} changes to review",
   "proposals.applyFailedOne": "Couldn't apply one change because the text changed.",
   "proposals.applyFailedMany": "Couldn't apply {n} changes because the text changed.",
+  "review.bar": "Changes from the assistant",
+  "review.inFile.one": "1 change in this file",
+  "review.inFile.other": "{n} changes in this file",
+  "review.addStart": "Added at the start",
+  "review.addEnd": "Added at the end",
+  "review.change": "Suggested change",
   "review.waiting.one": "1 change waiting for review",
   "review.waiting.other": "{n} changes waiting for review",
 

@@ -4,6 +4,7 @@
   // parts it does not model are carried through untouched.
   import { onMount } from "svelte";
   import {
+    acceptedTextRanges,
     createDocxEditor,
     runToolbarCommand,
     textOffsetFromAccepted,
@@ -23,6 +24,9 @@
   import { attachDocxSpell } from "./docxSpell";
   import { printDocx } from "./docxPrint";
   import { markdownToHtml } from "./markdownHtml";
+  import ReviewCards from "./ReviewCards.svelte";
+  import { proposals } from "$lib/stores/proposals.svelte";
+  import type { EditHunk, EditProposal } from "$lib/api";
   import { fileMtime, isTooLarge, saveChecked } from "./fileSync";
   import TooLarge from "./TooLarge.svelte";
   import { i18n, t, tn } from "$lib/i18n";
@@ -33,6 +37,10 @@
   const fonts = docxFonts();
 
   let host = $state<HTMLDivElement>();
+  let rootEl = $state<HTMLDivElement>();
+  let surfaceEl = $state<HTMLDivElement>();
+  /** bumped whenever the document changes (review cards and marks follow) */
+  let layoutN = $state(0);
   let editor = $state.raw<DocxEditorInstance | null>(null);
   let loading = $state(true);
   /** TOO_LARGE or a read error */
@@ -122,6 +130,7 @@
       if (import.meta.env.DEV) (window as unknown as { __obDocxEditor?: unknown }).__obDocxEditor = ed;
       unsubs.push(
         ed.on("change", (c) => {
+          layoutN++;
           if (c.source) return; // load / refresh / recovery
           revision++;
           workspace.setDirty(tab.id, revision !== savedRevision);
@@ -270,6 +279,69 @@
     return r.ok;
   }
 
+  // ── the assistant's pending changes, shown in the document ──
+  const REVIEW_SET = "ob-review";
+  const reviewList = $derived(proposals.forPath(tab.path));
+
+  /** Paragraph where a change is (the last one it touches; first / last for added text). */
+  function hunkParagraph(h: EditHunk, ps: Para[]): string | null {
+    if (!ps.length) return null;
+    if (h.insert) return (h.insert === "start" ? ps[0] : ps[ps.length - 1]).id;
+    if (!h.oldText) return null;
+    const m = findFirst(ps, h.oldText);
+    return m ? ps[m.parts[m.parts.length - 1].para].id : null;
+  }
+
+  /** Where a change is on screen (client coordinates), or null when its page is not painted. */
+  function locateHunk(h: EditHunk): DOMRect | null {
+    if (!editor || !host) return null;
+    const id = hunkParagraph(h, paras());
+    if (!id) return null;
+    let r: DOMRect | null = null;
+    for (const el of host.querySelectorAll<HTMLElement>(`[data-paragraph-id="${CSS.escape(id)}"]`)) {
+      const b = el.getBoundingClientRect();
+      if (!b.width && !b.height) continue;
+      r = r
+        ? new DOMRect(Math.min(r.left, b.left), Math.min(r.top, b.top), Math.max(r.right, b.right) - Math.min(r.left, b.left), Math.max(r.bottom, b.bottom) - Math.min(r.top, b.top))
+        : b;
+    }
+    return r;
+  }
+
+  /** Mark the text each pending change would replace. */
+  function markReview(list: EditProposal[]) {
+    if (!editor) return;
+    const raw = editor.getParagraphs();
+    const ps = toParas(raw);
+    const ranges = [];
+    for (const p of list) {
+      for (const h of p.hunks) {
+        if (h.status !== "pending" || !h.oldText || h.insert) continue;
+        const m = findFirst(ps, h.oldText);
+        if (!m) continue;
+        for (const part of m.parts) {
+          const pa = ps[part.para];
+          if (!part.text.length) continue;
+          const s = pa.map[part.at] ?? pa.accLen;
+          const e = (pa.map[part.at + part.text.length - 1] ?? pa.accLen - 1) + 1;
+          ranges.push(...acceptedTextRanges(raw[part.para], s, e));
+        }
+      }
+    }
+    try {
+      if (ranges.length) editor.setHighlights(REVIEW_SET, ranges, { color: "var(--diff-del)", className: "ob-review-old", priority: 5 });
+      else editor.clearHighlights(REVIEW_SET);
+    } catch (e) {
+      console.warn("review marks", e);
+    }
+  }
+
+  $effect(() => {
+    const list = reviewList;
+    void layoutN;
+    if (editor && !loading) markReview(list);
+  });
+
   function highlight(text: string) {
     if (!editor) return;
     const ps = paras();
@@ -335,7 +407,7 @@
 
 <svelte:window onkeydown={onKey} />
 
-<div class="docx">
+<div class="docx" bind:this={rootEl}>
   <div class="toolbar" class:disabled={loading || !editor}>
     <button class="tb" title={t("editor.undo")} disabled={!slot("history.undo").enabled} onclick={() => run("history.undo")}>
       <Icon name="undo" size={15} />
@@ -417,15 +489,19 @@
     {/if}
   {/if}
   <!-- class names the engine's stylesheet expects (as its own React/Vue adapters render them) -->
-  <div class="surface docx-editor docx-editor__scroll-container" class:hidden={!!error || fallback !== undefined}>
+  <div class="surface docx-editor docx-editor__scroll-container" class:hidden={!!error || fallback !== undefined} bind:this={surfaceEl}>
     <div class="docx-content-mount">
       <div class="docx-paginated-surface" bind:this={host}></div>
     </div>
   </div>
+  {#if editor && rootEl && surfaceEl && reviewList.length}
+    <ReviewCards path={tab.path} container={rootEl} scroller={surfaceEl} locate={locateHunk} pageRight={() => host?.querySelector(".docx-page")?.getBoundingClientRect().right ?? null} tick={layoutN} />
+  {/if}
 </div>
 
 <style>
   .docx {
+    position: relative;
     flex: 1;
     min-height: 0;
     display: flex;

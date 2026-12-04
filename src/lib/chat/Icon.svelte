@@ -15,6 +15,7 @@
     chevronDown: "M6 9l6 6 6-6",
     chevronRight: "M9 6l6 6-6 6",
     check: "M20 6 9 17l-5-5",
+    copy: "M9 9h11v11H9zM5 15H4V4h11v1",
     undo: "M3 7v6h6M3 13a9 9 0 1 0 3-7.7L3 8",
     trash: "M3 6h18M8 6V4h8v2M6 6l1 14h10l1-14",
     edit: "M12 20h9M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4z",

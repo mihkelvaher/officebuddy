@@ -116,6 +116,12 @@
     const ranges: { from: number; to: number; p: string; h: string; nt: string }[] = [];
     for (const p of list) {
       for (const h of p.hunks) {
+        // added text: a widget at the start / end of the file
+        if (h.status === "pending" && h.insert && h.newText != null) {
+          const at = h.insert === "start" ? 0 : text.length;
+          ranges.push({ from: at, to: at, p: p.id, h: h.id, nt: h.newText });
+          continue;
+        }
         if (h.status !== "pending" || h.oldText == null || h.newText == null || !h.oldText) continue;
         // only where the change can actually apply: exactly one match
         if (countOccurrences(text, h.oldText) !== 1) continue;
@@ -128,8 +134,10 @@
     let last = -1;
     for (const r of ranges) {
       if (r.from < last) continue;
-      b.add(r.from, r.to, Decoration.mark({ class: "cm-hunk-old" }));
-      b.add(r.to, r.to, Decoration.widget({ widget: new HunkWidget(r.p, r.h, r.nt), side: 1 }));
+      if (r.from !== r.to) b.add(r.from, r.to, Decoration.mark({ class: "cm-hunk-old" }));
+      // added text shows as its own block above / below the text
+      const added = r.from === r.to;
+      b.add(r.to, r.to, Decoration.widget({ widget: new HunkWidget(r.p, r.h, r.nt), side: r.from === 0 && added ? -1 : 1, block: added }));
       last = r.to;
     }
     return b.finish();

@@ -152,3 +152,5 @@ class Proposals {
 }
 
 export const proposals = new Proposals();
+// dev-only handle for automated checks (browser preview)
+if (import.meta.env.DEV && typeof window !== "undefined") (window as unknown as { __obProposals: Proposals }).__obProposals = proposals;

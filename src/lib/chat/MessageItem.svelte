@@ -1,6 +1,6 @@
 <script lang="ts">
   import type { UiMessage } from "./chat.svelte";
-  import Markdown from "./Markdown.svelte";
+  import Markdown, { renderMarkdown } from "./Markdown.svelte";
   import ToolCallRow from "./ToolCallRow.svelte";
   import ProposalCard from "./ProposalCard.svelte";
   import Icon from "./Icon.svelte";
@@ -8,6 +8,31 @@
 
   let { message }: { message: UiMessage } = $props();
   let showReasoning = $state(false);
+  let copied = $state(false);
+
+  /** Copy the message: formatted (pastes into Word / email with headings and lists) and plain. */
+  async function copy() {
+    const text = message.content ?? "";
+    if (!text) return;
+    try {
+      if (message.role === "assistant" && typeof ClipboardItem !== "undefined") {
+        const html = renderMarkdown(text);
+        const plain = new DOMParser().parseFromString(html, "text/html").body.innerText || text;
+        await navigator.clipboard.write([
+          new ClipboardItem({
+            "text/html": new Blob([html], { type: "text/html" }),
+            "text/plain": new Blob([plain], { type: "text/plain" }),
+          }),
+        ]);
+      } else {
+        await navigator.clipboard.writeText(text);
+      }
+      copied = true;
+      setTimeout(() => (copied = false), 1500);
+    } catch (e) {
+      console.warn("copy failed", e);
+    }
+  }
   const thinking = $derived(!!message.streaming && !message.content && !(message.toolCalls?.length));
 </script>
 
@@ -20,7 +45,14 @@
         {/each}
       </div>
     {/if}
-    <div class="bubble">{message.content}</div>
+    <div class="bubble selectable">{message.content}</div>
+    {#if message.content}
+      <div class="msg-actions">
+        <button class="copy" onclick={copy} title={copied ? t("chat.copied") : t("chat.copy")} aria-label={t("chat.copy")}>
+          <Icon name={copied ? "check" : "copy"} size={13} />
+        </button>
+      </div>
+    {/if}
   </div>
 {:else}
   <div class="msg assistant">
@@ -30,7 +62,7 @@
         {message.streaming && !message.content ? t("chat.thinking") : t("chat.reasoning")}
       </button>
       {#if showReasoning}
-        <div class="reasoning">{message.reasoning}</div>
+        <div class="reasoning selectable">{message.reasoning}</div>
       {/if}
     {/if}
     {#if message.toolCalls?.length}
@@ -41,7 +73,14 @@
       </div>
     {/if}
     {#if message.content}
-      <Markdown text={message.content} streaming={message.streaming} />
+      <div class="selectable"><Markdown text={message.content} streaming={message.streaming} /></div>
+      {#if !message.streaming}
+        <div class="msg-actions">
+          <button class="copy" onclick={copy} title={copied ? t("chat.copied") : t("chat.copy")} aria-label={t("chat.copy")}>
+            <Icon name={copied ? "check" : "copy"} size={13} />{#if copied}<span>{t("chat.copied")}</span>{/if}
+          </button>
+        </div>
+      {/if}
     {:else if thinking && !message.reasoning}
       <div class="dots" aria-label={t("chat.thinking")}><span></span><span></span><span></span></div>
     {/if}
@@ -94,6 +133,47 @@
   }
   .assistant {
     align-items: stretch;
+  }
+  .selectable {
+    cursor: text;
+  }
+  /* copy button: shown when the message is hovered (always for keyboard focus and touch) */
+  .msg-actions {
+    display: flex;
+    height: 22px;
+    margin-top: 2px;
+  }
+  .user .msg-actions {
+    justify-content: flex-end;
+  }
+  .copy {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    background: none;
+    border: none;
+    border-radius: var(--radius);
+    color: var(--fg-2);
+    font: inherit;
+    font-size: 0.78em;
+    padding: 2px 6px;
+    cursor: pointer;
+    opacity: 0;
+    transition: opacity 0.12s;
+  }
+  .msg:hover .copy,
+  .copy:focus-visible,
+  .copy:has(span) {
+    opacity: 1;
+  }
+  .copy:hover {
+    background: var(--bg-2);
+    color: var(--fg);
+  }
+  @media (hover: none) {
+    .copy {
+      opacity: 1;
+    }
   }
   .tools {
     margin-bottom: 4px;

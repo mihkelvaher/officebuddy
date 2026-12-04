@@ -5,6 +5,7 @@
   import Icon from "$lib/workbench/Icon.svelte";
   import { modLabel, revealLabel } from "$lib/workbench/paths";
   import EditorHost from "./EditorHost.svelte";
+  import { proposals } from "$lib/stores/proposals.svelte";
   import { fileIcon, iconColor } from "./kinds";
   // aliased: `t` is used for tabs in this component
   import { t as tr } from "$lib/i18n";
@@ -45,6 +46,20 @@
     if (e.button === 1) {
       e.preventDefault();
       void workspace.closeTab(t.path);
+    }
+  }
+
+  // the assistant's pending changes in the open file: one floating bar to keep / undo them all
+  const reviewCount = $derived(workspace.activePath ? proposals.pendingCount(workspace.activePath) : 0);
+  let reviewBusy = $state(false);
+  async function reviewAll(keep: boolean) {
+    const path = workspace.activePath;
+    if (!path) return;
+    reviewBusy = true;
+    try {
+      await (keep ? proposals.acceptAll(path) : proposals.rejectAll(path));
+    } finally {
+      reviewBusy = false;
     }
   }
 </script>
@@ -92,6 +107,17 @@
           <EditorHost tab={t} active={t.path === workspace.activePath} />
         </div>
       {/each}
+      {#if reviewCount > 0}
+        <div class="review-bar" role="toolbar" aria-label={tr("review.bar")}>
+          <span class="review-n">{tr(reviewCount === 1 ? "review.inFile.one" : "review.inFile.other", { n: reviewCount })}</span>
+          <button class="rb keep" disabled={reviewBusy} onclick={() => reviewAll(true)}>
+            <Icon name="check" size={14} />{tr("proposals.keepAll")}
+          </button>
+          <button class="rb" disabled={reviewBusy} onclick={() => reviewAll(false)}>
+            <Icon name="undo" size={14} />{tr("proposals.undoAll")}
+          </button>
+        </div>
+      {/if}
     </div>
   {:else}
     <div class="welcome">
@@ -239,6 +265,48 @@
   }
   .hidden {
     display: none;
+  }
+  .review-bar {
+    position: absolute;
+    left: 50%;
+    bottom: 18px;
+    transform: translateX(-50%);
+    z-index: 20;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 6px 8px 6px 14px;
+    background: var(--bg);
+    border: 1px solid var(--border);
+    border-radius: 999px;
+    box-shadow: 0 6px 24px rgba(0, 0, 0, 0.22);
+    font-size: 0.85rem;
+    white-space: nowrap;
+  }
+  .review-n {
+    color: var(--fg-2);
+    margin-right: 4px;
+  }
+  .rb {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 4px 12px;
+    border-radius: 999px;
+    border: 1px solid var(--border);
+    background: var(--bg-2);
+    color: var(--fg);
+    font: inherit;
+    cursor: pointer;
+  }
+  .rb.keep {
+    background: var(--ok);
+    border-color: var(--ok);
+    color: #fff;
+  }
+  .rb:disabled {
+    opacity: 0.6;
+    cursor: default;
   }
   .welcome {
     flex: 1;
