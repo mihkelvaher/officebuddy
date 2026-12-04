@@ -544,8 +544,8 @@ async function streamChat(args: Args): Promise<void> {
   asst.toolCalls!.push(done);
   send({ type: "toolEnd", messageId: mid, call: done });
 
-  const target = openDocs.find((d) => d.active && d.editable && (d.kind === "markdown" || d.kind === "text")) ??
-    openDocs.find((d) => d.editable && (d.kind === "markdown" || d.kind === "text"));
+  const textual = (d: OpenDoc) => d.kind === "markdown" || d.kind === "text" || d.kind === "docx";
+  const target = openDocs.find((d) => d.active && d.editable && textual(d)) ?? openDocs.find((d) => d.editable && textual(d));
   let edit: { oldText: string; newText: string } | null = null;
   if (target) {
     const call2: ToolCallInfo = { id: `t${msgSeq++}`, name: "read_file", args: { path: target.path } };
@@ -742,11 +742,8 @@ const handlers: Record<string, (a: Args) => unknown> = {
     }
     return touch(n);
   },
-  // The mock can't parse real .docx zips: make the editor use its fallback (full rebuild) path.
-  read_docx_paragraphs: () => {
-    throw "Not available in the browser preview";
-  },
-  write_docx_text: (a) => touch(need(a.path)),
+  // Plain text for the Word editor's read-only fallback view.
+  read_docx_paragraphs: (a) => need(a.path).paras ?? [],
   read_slides: (a) => {
     const n = need(a.path);
     if (!n.slides) throw "Could not read this presentation";

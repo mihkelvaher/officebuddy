@@ -396,6 +396,3 @@ export const analyzeText = (text: string) => invoke<{ token: string; terms: stri
 
 export type { UnlistenFn };
 
-export const writeDocxText = (
-  path: string, edits: { paragraphIndex: number; oldText: string; newText: string }[], expectedMtime?: number | null,
-) => invoke<number>("write_docx_text", { path, edits, expectedMtime: expectedMtime ?? null });

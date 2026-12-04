@@ -1,125 +1,156 @@
 <script lang="ts">
+  // Word editor on @docx-editor.dev/core (Apache-2.0). The engine edits the .docx XML tree
+  // directly and saves it back losslessly: headers, pictures, fields, tracked changes and other
+  // parts it does not model are carried through untouched.
   import { onMount } from "svelte";
-  import { Editor } from "@tiptap/core";
-  import StarterKit from "@tiptap/starter-kit";
-  import TextAlign from "@tiptap/extension-text-align";
-  import { Table, TableRow, TableCell, TableHeader } from "@tiptap/extension-table";
-  import type { Mark, Node as PMNode } from "@tiptap/pm/model";
-  import { TextSelection } from "@tiptap/pm/state";
-  import { duplicatePath, readBinaryFile, writeBinaryFile, writeDocxText } from "$lib/api";
+  import {
+    createDocxEditor,
+    runToolbarCommand,
+    textOffsetFromAccepted,
+    toolbarCommandState,
+    type ChromeSlotId,
+    type DocxEditorInstance,
+    type EditorCommand,
+  } from "@docx-editor.dev/core";
+  import "@docx-editor.dev/core/styles/editor.css";
+  import { openWithOs, readBinaryFile, writeBinaryFile } from "$lib/api";
   import { workspace, type EditorTab } from "$lib/stores/workspace.svelte";
-  import { errText, ui } from "$lib/stores/ui.svelte";
+  import { ui } from "$lib/stores/ui.svelte";
   import Icon from "$lib/workbench/Icon.svelte";
-  import { basename } from "$lib/workbench/paths";
-  import { buildDocx } from "./docxExport";
-  import { docText, findRange, findUnique, subRange } from "./pmText";
-  import { changedBlocks, difference, docxEdits } from "./docxEdits";
-  import { inspectDocx, readDocxParagraphs, type DocxFeature } from "./docxInspect";
+  import { docText, findFirst, planEdit, toParas, wordCount, type AccPoint, type Para } from "./docxText";
+  import { readDocxParagraphs } from "./docxInspect";
   import { fileMtime, isTooLarge, saveChecked } from "./fileSync";
   import TooLarge from "./TooLarge.svelte";
-  import { t, tn } from "$lib/i18n";
+  import { i18n, t, tn } from "$lib/i18n";
 
   let { tab, active }: { tab: EditorTab; active: boolean } = $props();
 
-  const NOTICE_KEY = "ob.docxNoticeSeen";
   let host = $state<HTMLDivElement>();
-  let editor: Editor | null = null;
-  let saved: PMNode | null = null;
-  let original: string[] | null = null;
-  let structure = 0;
-  let savedStructure = 0;
+  let editor = $state.raw<DocxEditorInstance | null>(null);
   let loading = $state(true);
+  /** TOO_LARGE or a read error */
   let error = $state<string | null>(null);
-  let lossy = $state<DocxFeature[]>([]); // content of the original file a save from here would drop
+  /** the engine could not open the file: its text, read-only (null = text unavailable) */
+  let fallback = $state<string[] | null | undefined>(undefined);
   /** disk mtime of the loaded / last saved file (sent as expectedMtime) */
   let mtime: number | null = null;
-  let showNotice = $state(false);
-  let tickN = $state(0); // toolbar refresh
   let saving = $state(false);
+  let tickN = $state(0); // toolbar refresh
+  /** bumped on every document edit; a save only marks the tab clean if nothing changed meanwhile */
+  let revision = 0;
+  let savedRevision = 0;
+  let words = 0;
+  let wordsAt = -1;
+  const unsubs: (() => void)[] = [];
 
-  function is(name: string, attrs?: Record<string, unknown>) {
+  const STYLES = [
+    { id: "Normal", label: () => t("editor.docx.normal") },
+    { id: "Heading1", label: () => t("editor.docx.heading", { n: 1 }) },
+    { id: "Heading2", label: () => t("editor.docx.heading", { n: 2 }) },
+    { id: "Heading3", label: () => t("editor.docx.heading", { n: 3 }) },
+  ];
+
+  function slot(id: ChromeSlotId) {
     void tickN;
-    return editor?.isActive(name, attrs) ?? false;
+    return editor ? toolbarCommandState(editor, id) : { enabled: false, active: false, disabledReason: null };
   }
-  function isAlign(a: string) {
+  function run(id: ChromeSlotId) {
+    if (!editor) return;
+    runToolbarCommand(editor, id);
+    tickN++;
+  }
+  const styleId = $derived.by(() => {
     void tickN;
-    return editor?.isActive({ textAlign: a }) ?? false;
+    return editor?.getSelectionFormatting()?.styleId ?? "Normal";
+  });
+  const knownStyles = $derived.by(() => {
+    void tickN;
+    const ids = new Set((editor?.getDocumentStyles() ?? []).map((s) => s.styleId));
+    return STYLES.filter((s) => ids.has(s.id) || s.id === "Normal");
+  });
+
+  /** Wait for the engine to finish opening; throws when it refused the file. */
+  async function opened(ed: DocxEditorInstance) {
+    for (let i = 0; i < 600; i++) {
+      const s = ed.snapshot();
+      if (s.openFailure || s.parseError) throw new Error(s.parseError ?? s.openFailure?.reason ?? "open failed");
+      if (!s.isLoading && !s.isOpening) return;
+      await new Promise((r) => setTimeout(r, 50));
+    }
   }
-  const chain = () => editor!.chain().focus();
-  /** "headers and footers, comments, pictures", in the current UI language */
-  const lossyText = () => lossy.map((k) => t("editor.docx.lossy." + k)).join(", ");
+
+  function destroyEditor() {
+    unsubs.splice(0).forEach((u) => u());
+    editor?.destroy();
+    editor = null;
+  }
 
   async function load() {
     loading = true;
     error = null;
+    fallback = undefined;
+    let bytes: Uint8Array;
     try {
       // mtime first: if the file changes while we read it, the next save reports a conflict instead of overwriting
-      const mt = await fileMtime(tab.path);
-      const bytes = await readBinaryFile(tab.path);
-      const paragraphs = await readDocxParagraphs(tab.path).catch(() => null);
-      const mammoth = (await import("mammoth")).default;
-      const arrayBuffer = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer;
-      const res = await mammoth.convertToHtml({ arrayBuffer }, { ignoreEmptyParagraphs: false });
-      const html = res.value;
-      const l = new Set(await inspectDocx(bytes));
-      if (/<img\b/i.test(html)) l.add("images");
-      if (res.messages.some((m) => /footnote|endnote/i.test(m.message))) l.add("footnotes");
-      if (res.messages.some((m) => /comment/i.test(m.message))) l.add("comments");
-      if (res.messages.some((m) => /textbox|text box/i.test(m.message))) l.add("textboxes");
-      const order: DocxFeature[] = ["headers", "footnotes", "comments", "textboxes", "images", "fonts", "tracked", "fields"];
-      lossy = order.filter((f) => l.has(f));
-      mtime = mt;
-      if (editor) {
-        editor.commands.setContent(html, { emitUpdate: false, parseOptions: { preserveWhitespace: "full" } });
-      } else {
-        createEditor(html);
-      }
-      saved = editor!.state.doc;
-      original = paragraphs;
-      savedStructure = structure;
-      showNotice = false;
-      workspace.setDirty(tab.id, false);
+      mtime = await fileMtime(tab.path);
+      bytes = await readBinaryFile(tab.path);
     } catch (e) {
       error = String(e);
+      loading = false;
+      return;
+    }
+    try {
+      destroyEditor();
+      const ed = createDocxEditor({
+        container: host!,
+        document: bytes,
+        mode: "edit",
+        author: "OfficeBuddy",
+        locale: i18n.locale,
+        zoomMode: "auto",
+        onFontError: (e) => console.warn("docx font", e),
+      });
+      editor = ed;
+      unsubs.push(
+        ed.on("change", (c) => {
+          if (c.source) return; // load / refresh / recovery
+          revision++;
+          workspace.setDirty(tab.id, revision !== savedRevision);
+          tickN++;
+        }),
+        ed.on("selectionChange", () => {
+          tickN++;
+          reportSel();
+        }),
+        ed.on("error", (e) => console.warn("docx editor", e)),
+      );
+      await opened(ed);
+      revision = savedRevision = 0;
+      workspace.setDirty(tab.id, false);
+    } catch (e) {
+      console.warn("docx open failed", e);
+      destroyEditor();
+      // A file the engine refuses still shows its text, read-only.
+      fallback = await readDocxParagraphs(tab.path).catch(() => null);
+      workspace.setDirty(tab.id, false);
+      if (active) ui.cursorInfo = "";
     }
     loading = false;
   }
 
-  function createEditor(html: string) {
-    editor = new Editor({
-      element: host!,
-      extensions: [
-        StarterKit.configure({ link: { openOnClick: false } }),
-        TextAlign.configure({ types: ["heading", "paragraph"] }),
-        Table.configure({ resizable: false }),
-        TableRow,
-        TableHeader,
-        TableCell,
-      ],
-      content: html,
-      parseOptions: { preserveWhitespace: "full" },
-      editorProps: { attributes: { class: "doc-page", spellcheck: "true" } },
-      onUpdate: ({ editor: ed }) => {
-        workspace.setDirty(tab.id, !saved || !ed.state.doc.eq(saved));
-      },
-      onTransaction: ({ transaction, appendedTransactions, editor: ed }) => {
-        if ([transaction, ...appendedTransactions].some(changedBlocks)) structure++;
-        if (structure !== savedStructure && saved && ed.state.doc.eq(saved)) savedStructure = structure;
-        tickN++;
-      },
-      onSelectionUpdate: ({ editor: ed }) => reportSel(ed),
-      onBlur: () => {},
-    });
+  function paras(): Para[] {
+    return editor ? toParas(editor.getParagraphs()) : [];
   }
 
-  function reportSel(ed: Editor) {
-    const { from, to } = ed.state.selection;
-    const text = ed.state.doc.textBetween(from, to, "\n\n", "\n");
+  function reportSel() {
+    if (!editor) return;
+    const text = editor.query({ type: "selectedText" }) ?? "";
     if (active) {
-      const words = ed.state.doc.textContent.split(/\s+/).filter(Boolean).length;
-      ui.cursorInfo = text
-        ? tn("editor.docx.wordsSelected", words, { sel: text.split(/\s+/).filter(Boolean).length })
-        : tn("editor.docx.words", words);
+      if (wordsAt !== revision) {
+        words = wordCount(docText(paras()));
+        wordsAt = revision;
+      }
+      ui.cursorInfo = text ? tn("editor.docx.wordsSelected", words, { sel: wordCount(text) }) : tn("editor.docx.words", words);
     }
     if (!text.trim()) {
       workspace.reportSelection(null);
@@ -134,73 +165,22 @@
     });
   }
 
-  const needsRebuild = (e: unknown) => errText(e).startsWith("DOCX_REBUILD:");
-  const editsFor = (doc: PMNode) =>
-    saved && original && structure === savedStructure ? docxEdits(saved, doc, original) : null;
-
-  // A second edit can arrive while a snapshot or export is being written.
-  function markSaved(doc: PMNode, revision: number) {
-    saved = doc;
-    savedStructure = revision;
-    const clean = editor?.state.doc.eq(doc) ?? false;
-    workspace.setDirty(tab.id, !clean);
-    return clean;
-  }
-
-  function warning() {
-    return lossy.length
-      ? t("editor.docx.lossy.text", { what: lossyText() })
-      : t("editor.docx.rebuild");
-  }
-
   async function save(): Promise<boolean> {
     if (!editor || saving || loading) return false;
-    const doc = editor.state.doc;
-    const revision = structure;
-    const edits = editsFor(doc);
+    const at = revision;
     saving = true;
     try {
-      if (edits !== null) {
-        try {
-          const result = await saveChecked(tab.name, mtime, (exp) => writeDocxText(tab.path, edits, exp), needsRebuild);
-          if (!result.ok) {
-            if (result.reload) await load();
-            return false;
-          }
-          mtime = result.mtime;
-          for (const edit of edits) original![edit.paragraphIndex] = edit.newText;
-          showNotice = false;
-          ui.toast(t("editor.docx.kept"), "ok");
-          return markSaved(doc, revision);
-        } catch (e) {
-          if (!needsRebuild(e)) throw e;
-          if (!lossy.includes("fields") && errText(e).includes("Word field")) lossy = [...lossy, "fields"];
-        }
-      }
-      const choice = await ui.choose(t("editor.docx.lossy.title"), warning(), [
-        { id: "cancel", label: t("common.cancel") },
-        { id: "save", label: t("editor.docx.saveAnyway") },
-        { id: "copy", label: t("editor.docx.saveCopy"), kind: "primary" },
-      ]);
-      if (choice === "cancel") return false;
-      if (choice === "copy") {
-        await writeCopy(doc, null, true);
-        return false;
-      }
-      const bytes = await buildDocx(doc.toJSON());
+      const bytes = new Uint8Array(await editor.save());
+      // the backend takes a version snapshot of the file before it overwrites it
       const result = await saveChecked(tab.name, mtime, (exp) => writeBinaryFile(tab.path, bytes, exp));
       if (!result.ok) {
         if (result.reload) await load();
         return false;
       }
       mtime = result.mtime;
-      // The exporter can add empty paragraphs after tables. Verify its actual output on the next save.
-      original = await readDocxParagraphs(tab.path).catch(() => null);
-      lossy = [];
-      try {
-        if (!localStorage.getItem(NOTICE_KEY)) showNotice = true;
-      } catch {}
-      return markSaved(doc, revision);
+      savedRevision = at;
+      workspace.setDirty(tab.id, revision !== savedRevision);
+      return revision === savedRevision;
     } catch (e) {
       ui.error(t("editor.err.save"), e);
       return false;
@@ -209,201 +189,170 @@
     }
   }
 
-  async function writeCopy(doc: PMNode, edits: ReturnType<typeof docxEdits>, confirmed = false) {
-    const confirmCopy = () => ui.confirm(t("editor.docx.lossy.title"), warning(), t("editor.docx.saveCopy"));
-    // Paragraph edits describe the file as it was loaded. A copy of a file changed since then
-    // would mix in those changes (or shift paragraphs), so rebuild from the editor instead.
-    if (edits && (mtime === null || (await fileMtime(tab.path)) !== mtime)) edits = null;
-    if (!edits && !confirmed && !(await confirmCopy())) return;
-    const path = await duplicatePath(tab.path);
-    if (edits) {
-      try {
-        await writeDocxText(path, edits);
-      } catch (e) {
-        if (!needsRebuild(e)) throw e;
-        if (!(await confirmCopy())) {
-          ui.toast(t("editor.docx.copyOriginal", { name: basename(path) }));
-          return;
-        }
-        edits = null;
-      }
-    }
-    if (!edits) await writeBinaryFile(path, await buildDocx(doc.toJSON()));
-    ui.toast(t("editor.docx.copySaved", { name: basename(path) }), "ok");
-    await workspace.openFile(path, null, false);
-  }
-
-  async function saveAsCopy() {
-    if (!editor || saving || loading) return;
-    saving = true;
-    try {
-      const doc = editor.state.doc;
-      await writeCopy(doc, editsFor(doc));
-    } catch (e) {
-      ui.error(t("editor.docx.err.copy"), e);
-    } finally {
-      saving = false;
-    }
-  }
-
-  function dismissNotice() {
-    showNotice = false;
-    try {
-      localStorage.setItem(NOTICE_KEY, "1");
-    } catch {}
+  /** Engine text position (model text, with tracked deletions) for an accepted-text point. */
+  function textPos(p: AccPoint) {
+    const para = editor!.getParagraphText(p.blockId);
+    return para ? { blockId: p.blockId, offset: textOffsetFromAccepted(para, p.offset) } : null;
   }
 
   /**
-   * Apply an AI hunk without losing formatting: only the part that differs between oldText and newText is
-   * replaced, and inserted text takes the marks (bold, italic, …) found at that spot. Fails (false → the UI
-   * says "couldn't apply") when oldText is missing or ambiguous, or when the change would cross a
-   * paragraph / table-cell boundary.
+   * Apply an AI hunk. Only the part that differs is replaced, so the runs around it keep their
+   * formatting. false (the UI says "couldn't apply") when oldText is missing or ambiguous, or the
+   * change would delete a picture or other object.
    */
   function applyEdit(oldText: string, newText: string): boolean {
-    if (!editor || !oldText) return false;
-    const { state } = editor;
-    const m = findUnique(state.doc, oldText);
-    if (!m) return false;
-    const { start, oldEnd, newEnd } = difference(oldText, newText);
-    if (start === oldText.length && start === newText.length) return true;
-    const r = subRange(m, start, oldEnd);
-    if (!r) return false;
-    const mid = newText.slice(start, newEnd);
-    const schema = state.schema;
-    const rFrom = state.doc.resolve(r.from);
-    const marks: readonly Mark[] = rFrom.nodeAfter?.marks ?? rFrom.nodeBefore?.marks ?? [];
-    const tr = state.tr.setStoredMarks(null);
-    if (r.to > r.from) tr.delete(r.from, r.to);
-    let pos = r.from;
-    mid.split("\n\n").forEach((para, i) => {
-      if (i > 0) {
-        tr.split(pos); // new paragraph of the same kind, inside the same block container
-        pos += 2;
-      }
-      para.split("\n").forEach((line, j) => {
-        if (j > 0) {
-          const br = schema.nodes.hardBreak;
-          if (br) {
-            tr.insert(pos, br.create(null, null, marks));
-            pos += 1;
-          } else {
-            line = " " + line;
-          }
-        }
-        if (line) {
-          tr.insert(pos, schema.text(line, marks));
-          pos += line.length;
-        }
+    if (!editor) return false;
+    const ps = paras();
+    const plan = planEdit(ps, oldText, newText);
+    if (!plan) return false;
+    if (plan.kind === "noop") return true;
+    if (plan.kind === "inline") {
+      const acc = ps.find((p) => p.id === plan.blockId)!.acc;
+      const r = editor.exec({
+        type: "replaceAcceptedText",
+        match: { blockId: plan.blockId, start: plan.start, length: plan.length, expectedText: acc.slice(plan.start, plan.start + plan.length) },
+        text: plan.text,
       });
-    });
-    editor.view.dispatch(tr.scrollIntoView());
-    return true;
+      if (!r.ok) console.warn("docx edit refused", r.code, r.reason);
+      return r.ok;
+    }
+    // Across paragraphs or with new paragraphs: select the range and paste the new text as plain
+    // text (a paragraph per line), as a user would.
+    const anchor = textPos(plan.from);
+    const head = textPos(plan.to);
+    if (!anchor || !head) return false;
+    const sel = editor.exec({ type: "setSelection", range: { anchor, head } });
+    if (!sel.ok) return false;
+    // deleteText without a target deletes the selection (the engine refuses other targets here)
+    const r = plan.text
+      ? editor.exec({ type: "pasteWithoutFormatting", text: plan.text })
+      : editor.exec({ type: "deleteText" } as unknown as EditorCommand);
+    if (!r.ok) console.warn("docx edit refused", r.code, r.reason);
+    return r.ok;
   }
 
   function highlight(text: string) {
     if (!editor) return;
-    const r = findRange(editor.state.doc, text, false);
-    if (!r) return;
-    const tr = editor.state.tr.setSelection(TextSelection.create(editor.state.doc, r.from, r.to)).scrollIntoView();
-    editor.view.dispatch(tr);
-    editor.view.focus();
+    const ps = paras();
+    const m = findFirst(ps, text);
+    if (!m) return;
+    const first = m.parts[0];
+    const p = ps[first.para];
+    const para = editor.getParagraphText(p.id);
+    if (!para) return;
+    const from = textOffsetFromAccepted(para, p.map[first.at] ?? p.accLen);
+    const endI = first.at + first.text.length;
+    const to = textOffsetFromAccepted(para, endI > 0 ? p.map[endI - 1] + 1 : 0);
+    editor.selectMatch({ blockId: p.id, start: from, length: Math.max(0, to - from) });
+    editor.focus();
   }
 
   onMount(() => {
     let unregister: (() => void) | null = null;
     load().then(() => {
-      if (!editor) return;
       unregister = workspace.register(tab.id, {
-        getText: () => (editor ? docText(editor.state.doc) : ""),
+        getText: () => (editor ? docText(paras()) : (fallback ?? []).join("\n\n")),
         applyEdit,
         highlight,
         save,
         reload: load,
-        focus: () => editor?.commands.focus(),
+        focus: () => editor?.focus(),
       });
     });
     return () => {
       unregister?.();
-      editor?.destroy();
-      editor = null;
+      destroyEditor();
     };
   });
 
   $effect(() => {
-    if (active && editor) queueMicrotask(() => editor && reportSel(editor));
+    if (active && editor) queueMicrotask(() => reportSel());
   });
-
-  function heading(level: 1 | 2 | 3) {
-    chain().toggleHeading({ level }).run();
-  }
 </script>
 
 <div class="docx">
-  <div class="toolbar" class:disabled={loading || !!error}>
-    <button class="tb" title={t("editor.undo")} onclick={() => chain().undo().run()}><Icon name="undo" size={15} /></button>
-    <button class="tb" title={t("editor.redo")} onclick={() => chain().redo().run()}><Icon name="redo" size={15} /></button>
+  <div class="toolbar" class:disabled={loading || !editor}>
+    <button class="tb" title={t("editor.undo")} disabled={!slot("history.undo").enabled} onclick={() => run("history.undo")}>
+      <Icon name="undo" size={15} />
+    </button>
+    <button class="tb" title={t("editor.redo")} disabled={!slot("history.redo").enabled} onclick={() => run("history.redo")}>
+      <Icon name="redo" size={15} />
+    </button>
     <span class="sep"></span>
     <select
       class="style-select"
       title={t("editor.docx.style")}
-      value={is("heading", { level: 1 }) ? "1" : is("heading", { level: 2 }) ? "2" : is("heading", { level: 3 }) ? "3" : "p"}
+      value={styleId}
       onchange={(e) => {
-        const v = (e.target as HTMLSelectElement).value;
-        if (v === "p") chain().setParagraph().run();
-        else heading(Number(v) as 1 | 2 | 3);
+        if (!editor) return;
+        runToolbarCommand(editor, "styles.style", (e.target as HTMLSelectElement).value);
+        tickN++;
       }}
     >
-      <option value="p">{t("editor.docx.normal")}</option>
-      <option value="1">{t("editor.docx.heading", { n: 1 })}</option>
-      <option value="2">{t("editor.docx.heading", { n: 2 })}</option>
-      <option value="3">{t("editor.docx.heading", { n: 3 })}</option>
+      {#each knownStyles as s (s.id)}
+        <option value={s.id}>{s.label()}</option>
+      {/each}
+      {#if !knownStyles.some((s) => s.id === styleId)}
+        <option value={styleId}>{styleId}</option>
+      {/if}
     </select>
     <span class="sep"></span>
-    <button class="tb" class:on={is("bold")} title={t("editor.docx.bold")} onclick={() => chain().toggleBold().run()}><Icon name="bold" size={15} /></button>
-    <button class="tb" class:on={is("italic")} title={t("editor.docx.italic")} onclick={() => chain().toggleItalic().run()}><Icon name="italic" size={15} /></button>
-    <button class="tb" class:on={is("underline")} title={t("editor.docx.underline")} onclick={() => chain().toggleUnderline().run()}>
+    <button class="tb" class:on={slot("text.bold").active} title={t("editor.docx.bold")} onclick={() => run("text.bold")}><Icon name="bold" size={15} /></button>
+    <button class="tb" class:on={slot("text.italic").active} title={t("editor.docx.italic")} onclick={() => run("text.italic")}>
+      <Icon name="italic" size={15} />
+    </button>
+    <button class="tb" class:on={slot("text.underline").active} title={t("editor.docx.underline")} onclick={() => run("text.underline")}>
       <Icon name="underline" size={15} />
     </button>
     <span class="sep"></span>
-    <button class="tb" class:on={is("bulletList")} title={t("editor.docx.bullets")} onclick={() => chain().toggleBulletList().run()}>
+    <button class="tb" class:on={slot("list.bullet").active} title={t("editor.docx.bullets")} onclick={() => run("list.bullet")}>
       <Icon name="list-bullet" size={15} />
     </button>
-    <button class="tb" class:on={is("orderedList")} title={t("editor.docx.numbers")} onclick={() => chain().toggleOrderedList().run()}>
+    <button class="tb" class:on={slot("list.numbered").active} title={t("editor.docx.numbers")} onclick={() => run("list.numbered")}>
       <Icon name="list-ordered" size={15} />
     </button>
     <span class="sep"></span>
-    <button class="tb" class:on={isAlign("left")} title={t("editor.docx.alignLeft")} onclick={() => chain().setTextAlign("left").run()}>
+    <button class="tb" class:on={slot("alignment.left").active} title={t("editor.docx.alignLeft")} onclick={() => run("alignment.left")}>
       <Icon name="align-left" size={15} />
     </button>
-    <button class="tb" class:on={isAlign("center")} title={t("editor.docx.center")} onclick={() => chain().setTextAlign("center").run()}>
+    <button class="tb" class:on={slot("alignment.center").active} title={t("editor.docx.center")} onclick={() => run("alignment.center")}>
       <Icon name="align-center" size={15} />
     </button>
-    <button class="tb" class:on={isAlign("right")} title={t("editor.docx.alignRight")} onclick={() => chain().setTextAlign("right").run()}>
+    <button class="tb" class:on={slot("alignment.right").active} title={t("editor.docx.alignRight")} onclick={() => run("alignment.right")}>
       <Icon name="align-right" size={15} />
     </button>
     <span class="grow"></span>
-    <button class="btn ghost small" onclick={saveAsCopy} disabled={saving} title={t("editor.docx.saveCopy.title")}>
-      {t("editor.docx.saveCopy")}
-    </button>
     <button class="btn small" class:primary={tab.dirty} onclick={() => workspace.save(tab.path)} disabled={saving}>
       <Icon name="save" size={14} /> {t("common.save")}
     </button>
   </div>
-  {#if showNotice}
-    <div class="notice">
-      <Icon name="info" size={15} />
-      <span>{t("editor.docx.notice")}</span>
-      <button class="btn ghost small" onclick={() => (ui.historyPath = tab.path)}>{t("versions.title")}</button>
-      <button class="icon-btn" title={t("common.dismiss")} onclick={dismissNotice}><Icon name="close" size={14} /></button>
-    </div>
-  {/if}
   {#if error && isTooLarge(error)}
     <TooLarge {tab} />
   {:else if error}
     <div class="msg">{t("editor.docx.err.open", { error })}</div>
+  {:else if fallback !== undefined}
+    <div class="notice">
+      <Icon name="info" size={15} />
+      <span>{fallback?.some((p) => p.trim()) ? t("editor.docx.readOnly") : t("editor.docx.cantOpen")}</span>
+      <button class="btn ghost small" onclick={() => openWithOs(tab.path).catch((e) => ui.error(t("explorer.err.open"), e))}>
+        {t("explorer.menu.openWithOs")}
+      </button>
+    </div>
+    {#if fallback?.some((p) => p.trim())}
+      <div class="scroll">
+        <div class="plain-page">
+          {#each fallback as p, i (i)}
+            <p>{p || " "}</p>
+          {/each}
+        </div>
+      </div>
+    {/if}
   {/if}
-  <div class="scroll" class:hidden={isTooLarge(error)}>
-    <div class="page-host" bind:this={host}></div>
+  <!-- class names the engine's stylesheet expects (as its own React/Vue adapters render them) -->
+  <div class="surface docx-editor docx-editor__scroll-container" class:hidden={!!error || fallback !== undefined}>
+    <div class="docx-content-mount">
+      <div class="docx-paginated-surface" bind:this={host}></div>
+    </div>
   </div>
 </div>
 
@@ -440,9 +389,12 @@
     color: var(--fg-2);
     flex: none;
   }
-  .tb:hover {
+  .tb:hover:not(:disabled) {
     background: var(--hover);
     color: var(--fg);
+  }
+  .tb:disabled {
+    opacity: 0.4;
   }
   .tb.on {
     background: var(--accent-soft);
@@ -486,6 +438,20 @@
     padding: 16px;
     color: var(--danger);
   }
+  .surface {
+    flex: 1;
+    min-height: 0;
+    position: relative;
+    overflow: auto;
+    background: var(--bg-2);
+  }
+  .surface .docx-content-mount {
+    margin: 0 auto;
+    padding: 24px 16px 60px;
+  }
+  .hidden {
+    display: none;
+  }
   .scroll {
     flex: 1;
     min-height: 0;
@@ -493,65 +459,22 @@
     background: var(--bg-2);
     padding: 24px 16px 60px;
   }
-  .hidden {
-    display: none;
-  }
-  .page-host {
+  .plain-page {
     max-width: 816px;
     margin: 0 auto;
-  }
-  .page-host :global(.doc-page) {
-    min-height: 900px;
+    min-height: 600px;
     padding: 64px 72px;
     background: var(--bg);
     border: 1px solid var(--border);
     border-radius: 4px;
-    box-shadow: 0 1px 3px rgba(0, 0, 0, 0.06);
-    outline: none;
     font-family: Calibri, Carlito, "Segoe UI", -apple-system, sans-serif;
     font-size: 15px;
     line-height: 1.55;
     user-select: text;
     -webkit-user-select: text;
-    cursor: text;
   }
-  .page-host :global(.doc-page p) {
+  .plain-page p {
     margin: 0 0 0.6em;
-  }
-  .page-host :global(.doc-page h1) {
-    font-size: 1.8em;
-    margin: 0.6em 0 0.4em;
-  }
-  .page-host :global(.doc-page h2) {
-    font-size: 1.4em;
-    margin: 0.6em 0 0.35em;
-  }
-  .page-host :global(.doc-page h3) {
-    font-size: 1.15em;
-    margin: 0.5em 0 0.3em;
-  }
-  .page-host :global(.doc-page table) {
-    border-collapse: collapse;
-    width: 100%;
-    margin: 0.6em 0;
-  }
-  .page-host :global(.doc-page td),
-  .page-host :global(.doc-page th) {
-    border: 1px solid var(--border);
-    padding: 4px 8px;
-    vertical-align: top;
-  }
-  .page-host :global(.doc-page td p),
-  .page-host :global(.doc-page th p) {
-    margin: 0;
-  }
-  .page-host :global(.doc-page blockquote) {
-    border-left: 3px solid var(--border);
-    margin-left: 0;
-    padding-left: 14px;
-    color: var(--fg-2);
-  }
-  .page-host :global(.doc-page a) {
-    color: var(--accent);
+    white-space: pre-wrap;
   }
 </style>

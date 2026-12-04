@@ -55,7 +55,40 @@ runtime status reports it as ready.
 | `llm` | hardware detection, model catalog/recommendations, downloads, `llama-server` sidecar lifecycle (lazy start, idle unload), embeddings + chat API |
 | `chat` | conversations store, agent loop with small tool set, edit proposals, memory + glossary injection, semantic history search |
 | `versions` | snapshot on save / before AI edits, list, restore, prune |
-| `docs` | office document load/save models for the editor (docx paragraphs, xlsx cells) |
+| `office` | office document models for the editors: xlsx cells, pptx slide text, csv, and `docx::read_docx_paragraphs` (plain body text for the Word editor's read-only fallback) |
+
+## Documents: Word (.docx) editing
+
+Word files open in `src/lib/editors/DocxEditor.svelte`, built on **@docx-editor.dev/core** (Apache-2.0,
+the framework-agnostic engine of eigenpal's docx editor; no React/Vue). The engine reads the .docx bytes
+into a tree of the OOXML, lays out and paints real pages, and saves the tree back as a complete package.
+Parts it does not model (headers/footers, pictures, fields, comments, tracked changes, unknown XML) are
+carried through untouched, so there is no lossy save path and no "Save as copy" warning any more.
+
+- **Open:** `read_binary_file` → `createDocxEditor({ container, document: bytes, mode: "edit" })`. The engine
+  and its stylesheet (~5.4 MB JS + 190 KB CSS + 440 KB HarfBuzz wasm) are a lazy chunk, loaded only when
+  a Word file is opened (or a new one is created).
+- **Dirty:** every non-load `change` event bumps a revision; the tab is dirty while it differs from the
+  revision of the last save.
+- **Save:** `editor.save()` → bytes → `write_binary_file` with `expectedMtime` (`saveChecked` handles
+  `CONFLICT`); the backend takes the version snapshot before it overwrites the file.
+- **Toolbar:** our own buttons driven by the engine's chrome API (`toolbarCommandState`/`runToolbarCommand`:
+  undo/redo, paragraph style, bold/italic/underline, lists, alignment).
+- **Assistant text:** `getText()` = every paragraph's accepted text (`editor.getParagraphs()`: body, then
+  headers/footers/notes), joined by a blank line; objects (U+FFFC) are left out. `edit_file` validates hunks
+  against this text (`OpenDoc.text`).
+- **AI proposals:** applied on *Keep*, like the other editors (`src/lib/editors/docxText.ts` plans them,
+  unit-tested with `npm test`). The hunk's old text must match once; only the part that differs is replaced
+  (`replaceAcceptedText`), so the run keeps its formatting. Changes that add or join paragraphs select the
+  range and paste the new text as plain text (`pasteWithoutFormatting`, or `deleteText` for a pure deletion).
+  A hunk that would delete a picture/object, or that crosses from the body into a header, is refused
+  ("couldn't apply"). Tracked changes are **not** used: authoring suggestions and accept/reject need
+  `@docx-editor.dev/pro`, which is under a non-production evaluation licence.
+- **Fallback:** if the engine refuses a file (corrupt, unsupported), the tab shows its body text read-only
+  (`read_docx_paragraphs`) with an "Open in Word" button; nothing is editable or saved.
+- **Fonts:** no font bytes are bundled, so line breaks use the engine's fixed-width estimate (fonts embedded
+  in a document are still used). Shaped (HarfBuzz) measurement would need `'wasm-unsafe-eval'` in the CSP
+  and font files (`@docx-editor.dev/fonts`, ~13 MB).
 
 ## Models and the AI engine
 
