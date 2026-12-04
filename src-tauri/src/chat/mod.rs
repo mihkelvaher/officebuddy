@@ -4,6 +4,7 @@
 pub mod agent;
 pub mod edit;
 pub mod history;
+pub mod maths;
 pub mod prompt;
 pub mod store;
 pub mod tools;

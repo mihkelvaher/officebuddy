@@ -26,6 +26,10 @@
       case "replace_in_files":
       case "replace_all":
         return t("tool.replace" + suffix, { find: str(a.find), replace: str(a.replace) });
+      case "calculate":
+        return t("tool.calculate" + suffix);
+      case "date_calc":
+        return t("tool.dateCalc" + suffix);
       case "remember":
         return t("tool.remember" + suffix);
       case "define_term":

@@ -1,4 +1,5 @@
 //! Tools exposed to the model (no shell). Read tools: search_files, read_file, list_folder.
+//! Maths tools: calculate, date_calc (see maths.rs).
 //! Write tools produce proposals only: edit_file, replace_in_files, set_cells, transform_each.
 //! remember / define_term suggest memory entries (UI asks the user).
 
@@ -27,6 +28,11 @@ pub fn tool_schemas(docs: &[OpenDoc]) -> Vec<Value> {
           json!({"path":{"type":"string"},"offset":{"type":"integer","description":"First line, 1-based"},"limit":{"type":"integer","description":"Number of lines"}}), &["path"]),
         f("list_folder", "List files and folders in a folder.",
           json!({"path":{"type":"string","description":"Absolute folder path"}}), &["path"]),
+        f("calculate", "Exact calculator; use for every calculation. '.' decimals, + - * / ^ ( ), 20% = 0.2, round(x;2) like Excel, sum/avg/min/max(a;b;...).",
+          json!({"expression":{"type":"string"},"expressions":{"type":"array","items":{"type":"string"}}}), &[]),
+        f("date_calc", "Date calculator; use for every date question. between: days and working days (Estonian holidays) from..to. add: date + days/months/working_days. holidays: a year's public holidays.",
+          json!({"op":{"type":"string","enum":["between","add","holidays"]},"from":{"type":"string"},"to":{"type":"string"},
+                 "date":{"type":"string"},"days":{"type":"integer"},"months":{"type":"integer"},"working_days":{"type":"integer"},"year":{"type":"integer"}}), &["op"]),
     ];
     if docs.iter().any(|d| d.text_editable()) {
         t.push(f("edit_file", "Propose exact text replacements in an open, editable file. Each old_text must match the current text exactly once.",
@@ -364,6 +370,8 @@ impl ToolCtx {
             "search_files" => self.search_files(args).await,
             "read_file" => self.read_file(args).await,
             "list_folder" => self.list_folder(args),
+            "calculate" => super::maths::calculate(args),
+            "date_calc" => super::maths::date_calc(args),
             "edit_file" => do_edit_file(&mut self.docs, args).map(|(p, msg)| {
                 self.propose(p);
                 msg
