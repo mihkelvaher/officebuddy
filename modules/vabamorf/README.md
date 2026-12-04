@@ -2,7 +2,9 @@
 
 Optional, runtime-loaded OfficeBuddy language module that replaces the built-in
 Snowball stemmer for Estonian (`et`) with lemmatization and compound splitting by
-[Vabamorf](https://github.com/Filosoft/vabamorf) (Filosoft, LGPL).
+[Vabamorf](https://github.com/Filosoft/vabamorf) (Filosoft, LGPL). The same module
+also provides the editors' Estonian **spell checker** (Vabamorf's speller and
+suggestor, using the same `et.dct`).
 
 ```
 koosolekul            → koosolek  (+ koos, olek)
@@ -68,6 +70,7 @@ Tests:
 cd src-tauri
 cargo test --lib lang                                           # incl. fallback tests
 cargo test --release --lib lang::external -- --ignored --nocapture   # needs the built plugin
+cargo test --lib lang::spell -- --ignored --nocapture                 # spell checker, needs the plugin
 ```
 
 ## C ABI (version 1)
@@ -77,7 +80,20 @@ int   ob_lang_abi_version(void);                        // 1
 void* ob_lang_open(const char* data_dir_utf8);           // NULL on failure (e.g. no et.dct)
 int   ob_lang_terms(void* h, const char* token_utf8, char* out, int out_len);
 void  ob_lang_close(void* h);
+
+// Optional, added later without changing the ABI version (hosts load it with
+// dlsym and treat a missing symbol as "no spell checker"):
+int   ob_lang_spell(void* h, const char* word_utf8, char* out, int out_len);
 ```
+
+`ob_lang_spell` checks one word as written (case matters: `tallinn` is wrong,
+`Tallinn` right) with `CLinguistic::SpellWord` and, for a wrong word, asks
+`CLinguistic::Suggest` for corrections. Returns `1` = correct, `0` = misspelled
+(then `out` holds up to 5 suggestions, best first, `\n`-separated,
+NUL-terminated), `-1` = error. If the suggestions do not fit, it returns
+`-(needed + 2)` (always `<= -3`) and writes nothing; retry with `needed + 1`
+bytes. `out = NULL` / `out_len = 0` only checks (no suggestions computed: a check
+takes ~0.05 ms, suggestions 2–8 ms per word).
 
 `ob_lang_terms` writes `lemma\n…\n+part\n+part` (NUL-terminated, UTF-8): all
 lemmas (no disambiguation; verbs as `-ma` infinitive like EstNLTK), then compound
@@ -98,6 +114,13 @@ whichever thread holds the mutex. (With pools, memory allocated on one thread
 and freed on another would corrupt the heap.) Built with
 `-fno-delete-null-pointer-checks` as upstream requires (the pool code tests
 `this == 0`).
+
+Spell checking on the host side is `src-tauri/src/lang/spell.rs` (commands
+`spell_status`, `spell_check`, `spell_add_word`, `spell_remove_word`,
+`spell_dictionary`; user dictionary in `officebuddy_data/spelling-dictionary.json`)
+and `src/lib/editors/spell.ts` + `docxSpell.ts` / `textSpell.ts` in the UI. Modules
+built before `ob_lang_spell` existed keep working for search; the editors then
+simply show no spelling marks and Settings says the module is needed.
 
 Host behaviour (`external.rs`): discovers `officebuddy_data/modules/*/module.json`
 with a matching `code`, checks `abi` in the manifest and the library, loads with

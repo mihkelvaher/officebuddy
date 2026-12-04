@@ -12,6 +12,9 @@
 //   void* ob_lang_open(const char* data_dir_utf8);     -> handle or NULL
 //   int   ob_lang_terms(void* h, const char* token_utf8, char* out, int out_len);
 //   void  ob_lang_close(void* h);
+// Optional (added later, still ABI 1; hosts must treat a missing symbol as
+// "no spell checker"):
+//   int   ob_lang_spell(void* h, const char* word_utf8, char* out, int out_len);
 //
 // ob_lang_terms writes the distinct search terms for one word as UTF-8
 // separated by '\n', NUL-terminated: first the lemmas (all readings, no
@@ -21,6 +24,15 @@
 // >= out_len the output was not written and the caller should retry with a
 // bigger buffer. Returns -1 on error (bad handle/args, analyzer exception).
 // 0 means "no analysis" (unknown word with no guess).
+//
+// ob_lang_spell checks one word (as written, case matters: "tallinn" is wrong,
+// "Tallinn" right). Returns 1 = correct, 0 = misspelled, <0 = error. For a
+// misspelled word `out` receives up to OB_MAX_SUGGESTIONS suggestions, best
+// first, separated by '\n' and NUL-terminated. If the suggestions do not fit
+// (bytes needed >= out_len), returns -(needed + 2) and writes nothing: the
+// caller retries with a buffer of at least `needed + 1` bytes. -1 = error.
+// out may be NULL / out_len 0 when the caller only wants correct/incorrect
+// (then 0 is returned for misspelled words without computing suggestions).
 //
 // Thread-safety: a handle is NOT thread-safe (Vabamorf keeps per-analyzer
 // state). Callers must serialize calls per handle (OfficeBuddy uses a Mutex).
@@ -223,6 +235,37 @@ OB_EXPORT int ob_lang_terms(void* handle, const char* token, char* out, int out_
             out[need] = '\0';
         }
         return need;
+    } catch (...) {
+        return -1;
+    }
+}
+
+OB_EXPORT int ob_lang_spell(void* handle, const char* word, char* out, int out_len) {
+    if (!handle || !word) return -1;
+    Analyzer* a = static_cast<Analyzer*>(handle);
+    try {
+        std::string w(word);
+        if (w.empty()) return 1;
+        CFSWString ww = from_utf8(w);
+        if (a->ling.SpellWord(ww) == SPL_NOERROR) return 1;
+        if (!out || out_len <= 0) return 0;
+        const int OB_MAX_SUGGESTIONS = 5;
+        CFSWStringArray sugg = a->ling.Suggest(ww, false);
+        std::vector<std::string> uniq;
+        for (INTPTR i = 0; i < sugg.GetSize() && (int)uniq.size() < OB_MAX_SUGGESTIONS; i++) {
+            std::string s = to_utf8(sugg[i]);
+            if (s != w) push_unique(uniq, s);
+        }
+        std::string joined;
+        for (const auto& s : uniq) {
+            if (!joined.empty()) joined.push_back('\n');
+            joined += s;
+        }
+        int need = (int)joined.size();
+        if (need >= out_len) return -(need + 2);
+        memcpy(out, joined.data(), joined.size());
+        out[need] = '\0';
+        return 0;
     } catch (...) {
         return -1;
     }

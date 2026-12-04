@@ -6,13 +6,44 @@
   import { models } from "$lib/setup/models.svelte";
   import { t } from "$lib/i18n";
   import { OPEN_ONBOARDING_EVENT } from "../ui";
+  import { spellDictionary, spellRemoveWord, spellStatus, type SpellStatus } from "$lib/api";
+  import { forgetVerdicts } from "$lib/editors/spell";
+  import { ui } from "$lib/stores/ui.svelte";
 
   const s = $derived(settingsStore.value);
   const cores = $derived(models.hardware?.cores ?? 8);
 
   let dataPath = $state("");
+  let spell = $state<SpellStatus | null>(null);
+  let dictWords = $state<string[]>([]);
+
+  function loadSpell() {
+    spellStatus()
+      .then((st) => (spell = st))
+      .catch(() => (spell = null));
+    spellDictionary()
+      .then((w) => (dictWords = w))
+      .catch(() => {});
+  }
+
+  async function removeWord(w: string) {
+    try {
+      await spellRemoveWord(w);
+      dictWords = dictWords.filter((x) => x !== w);
+      forgetVerdicts();
+    } catch (e) {
+      ui.error(t("common.remove"), e);
+    }
+  }
+
+  function openLanguages() {
+    // the dialog follows ui.settingsSection; reset first so the change is always seen
+    ui.settingsSection = undefined;
+    queueMicrotask(() => ui.openSettings("languages"));
+  }
 
   onMount(() => {
+    loadSpell();
     models.loadHardware();
     dataDir()
       .then((d) => (dataPath = d))
@@ -55,6 +86,37 @@
       <option value="dark">{t("general.theme.dark")}</option>
     </select>
   </div>
+</div>
+
+<div class="group">
+  <h3>{t("spell.group")}</h3>
+  <div class="field">
+    <div class="label">
+      <span>{t("spell.setting")}</span>
+      {#if spell && !spell.available}
+        <span class="hint">
+          {spell.reason === "languageOff" ? t("spell.needsEstonian") : t("spell.needsModule")}
+          <button class="link" onclick={openLanguages}>{t("spell.openLanguages")}</button>
+        </span>
+      {:else}
+        <span class="hint">{t("spell.settingHint")}</span>
+      {/if}
+    </div>
+    <input type="checkbox" checked={s.spellCheck} disabled={!!spell && !spell.available} onchange={(e) => set("spellCheck", e.currentTarget.checked)} />
+  </div>
+  {#if dictWords.length}
+    <div class="field">
+      <div class="label">
+        <span>{t("spell.dictionary")}</span>
+        <span class="hint">{t("spell.dictionaryHint")}</span>
+        <span class="words">
+          {#each dictWords as w (w)}
+            <span class="word">{w}<button class="x" title={t("spell.removeWord", { word: w })} aria-label={t("spell.removeWord", { word: w })} onclick={() => removeWord(w)}>×</button></span>
+          {/each}
+        </span>
+      </div>
+    </div>
+  {/if}
 </div>
 
 <div class="group">
@@ -119,6 +181,41 @@
 </div>
 
 <style>
+  .link {
+    border: none;
+    background: none;
+    padding: 0;
+    color: var(--accent);
+    cursor: pointer;
+    text-decoration: underline;
+    font: inherit;
+  }
+  .words {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px;
+    margin-top: 6px;
+  }
+  .word {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    padding: 1px 4px 1px 8px;
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    font-size: 0.9em;
+  }
+  .x {
+    border: none;
+    background: none;
+    color: var(--fg-2);
+    cursor: pointer;
+    padding: 0 3px;
+    line-height: 1;
+  }
+  .x:hover {
+    color: var(--danger);
+  }
   .path {
     display: block;
     margin-top: 4px;

@@ -14,6 +14,10 @@
 //!       // writes "lemma\nlemma\n+part\n+part\0"; returns bytes needed without NUL
 //!       // (retry with a bigger buffer if >= out_len), 0 = no analysis, <0 = error
 //! void  ob_lang_close(void*);
+//! // Optional (same ABI 1; a module without it simply has no spell checker):
+//! int   ob_lang_spell(void*, const char* word_utf8, char* out, int out_len);
+//!       // 1 = correct, 0 = misspelled ("sugg\nsugg\0" in out when out_len > 0),
+//!       // <= -3 = suggestions need -(r) - 1 bytes (retry), -1 = error
 //! ```
 //!
 //! A handle is not thread-safe, so every call goes through a mutex. Loaded
@@ -21,7 +25,7 @@
 //! every settings change; the dictionary should be read once and the library is
 //! never unloaded while a module might still be in use).
 
-use super::{fold, LanguageModule};
+use super::{fold, LanguageModule, Spelling};
 use crate::paths::DataPaths;
 use libloading::Library;
 use parking_lot::Mutex;
@@ -61,6 +65,11 @@ type AbiVersionFn = unsafe extern "C" fn() -> c_int;
 type OpenFn = unsafe extern "C" fn(*const c_char) -> *mut c_void;
 type TermsFn = unsafe extern "C" fn(*mut c_void, *const c_char, *mut c_char, c_int) -> c_int;
 type CloseFn = unsafe extern "C" fn(*mut c_void);
+type SpellFn = unsafe extern "C" fn(*mut c_void, *const c_char, *mut c_char, c_int) -> c_int;
+/// Words longer than this are never sent to the spell checker.
+const MAX_SPELL_BYTES: usize = 100;
+/// Upper bound for one word's suggestion list (the plugin returns at most ~5).
+const MAX_SUGGESTION_BYTES: usize = 64 * 1024;
 
 struct Handle(*mut c_void);
 // SAFETY: the handle is only used while holding `Plugin::handle`'s mutex, and
@@ -75,6 +84,8 @@ struct Plugin {
     quality: &'static str,
     handle: Mutex<Handle>,
     terms: TermsFn,
+    /// `ob_lang_spell`, if this build of the module has it.
+    spell: Option<SpellFn>,
     close: CloseFn,
     // Keeps the code behind `terms`/`close` mapped; dropped after `Drop::drop`.
     _lib: Library,
@@ -111,6 +122,7 @@ impl Plugin {
             let open = *lib.get::<OpenFn>(b"ob_lang_open\0")?;
             let terms = *lib.get::<TermsFn>(b"ob_lang_terms\0")?;
             let close = *lib.get::<CloseFn>(b"ob_lang_close\0")?;
+            let spell = lib.get::<SpellFn>(b"ob_lang_spell\0").ok().map(|f| *f);
             let abi = version();
             anyhow::ensure!(abi == ABI_VERSION, "library abi {abi} != {ABI_VERSION}");
             let handle = open(dir_c.as_ptr());
@@ -123,6 +135,7 @@ impl Plugin {
                 quality: leak(manifest.quality),
                 handle: Mutex::new(Handle(handle)),
                 terms,
+                spell,
                 close,
                 _lib: lib,
             })
@@ -147,6 +160,62 @@ impl Plugin {
             buf.resize(need + 1, 0);
         }
     }
+}
+
+impl Plugin {
+    /// Spell one word as written (case matters). None: no speller in this module, or an error.
+    fn spell(&self, word: &str, suggest: bool) -> Option<Spelling> {
+        let spell = self.spell?;
+        if word.is_empty() || word.len() > MAX_SPELL_BYTES {
+            return None;
+        }
+        let word = CString::new(word).ok()?;
+        let handle = self.handle.lock();
+        if !suggest {
+            // SAFETY: NULL/0 output is allowed by the ABI; handle is locked.
+            let r = unsafe { spell(handle.0, word.as_ptr(), std::ptr::null_mut(), 0) };
+            return verdict(r, Vec::new());
+        }
+        let mut buf = vec![0u8; 256];
+        loop {
+            let len = c_int::try_from(buf.len()).ok()?;
+            // SAFETY: buffer is valid for `len` bytes; handle is locked.
+            let r = unsafe { spell(handle.0, word.as_ptr(), buf.as_mut_ptr().cast(), len) };
+            if r <= -3 {
+                let need = usize::try_from(-(r as i64) - 2).ok()?;
+                if need >= MAX_SUGGESTION_BYTES || need < buf.len() {
+                    return None;
+                }
+                buf.resize(need + 1, 0);
+                continue;
+            }
+            let suggestions = if r == 0 {
+                let end = buf.iter().position(|&b| b == 0).unwrap_or(0);
+                parse_suggestions(std::str::from_utf8(&buf[..end]).ok()?)
+            } else {
+                Vec::new()
+            };
+            return verdict(r, suggestions);
+        }
+    }
+}
+
+fn verdict(r: c_int, suggestions: Vec<String>) -> Option<Spelling> {
+    match r {
+        1 => Some(Spelling::Correct),
+        0 => Some(Spelling::Misspelled(suggestions)),
+        _ => None,
+    }
+}
+
+fn parse_suggestions(raw: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for s in raw.lines().map(str::trim).filter(|s| !s.is_empty()) {
+        if !out.iter().any(|o| o == s) {
+            out.push(s.to_owned());
+        }
+    }
+    out
 }
 
 /// The manifest's library as a plain file name inside the module directory.
@@ -193,6 +262,12 @@ impl LanguageModule for ExternalModule {
     }
     fn terms(&self, token: &str) -> Vec<String> {
         self.terms_with(token, COMPOUND_PARTS)
+    }
+    fn can_spell(&self) -> bool {
+        self.plugin.spell.is_some()
+    }
+    fn spell(&self, word: &str, suggest: bool) -> Option<Spelling> {
+        self.plugin.spell(word, suggest)
     }
     fn query_terms(&self, token: &str) -> Vec<String> {
         // Lemmas only: compound parts are indexed so "aruanne" finds "raamatupidamisaruanne",

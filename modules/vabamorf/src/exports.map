@@ -4,5 +4,6 @@
     ob_lang_open;
     ob_lang_terms;
     ob_lang_close;
+    ob_lang_spell;
   local: *;
 };

@@ -210,3 +210,41 @@ button {
     scroll-behavior: auto !important;
   }
 }
+
+/* Printing a Word document (src/lib/editors/docxPrint.ts): only the print-only pages are printed. */
+.ob-print-root {
+  display: none;
+}
+@media print {
+  body.ob-printing > *:not(.ob-print-root) {
+    display: none !important;
+  }
+  body.ob-printing {
+    background: #fff !important;
+    margin: 0 !important;
+    overflow: visible !important;
+    height: auto !important;
+  }
+  body.ob-printing .ob-print-root {
+    display: block;
+  }
+  /* The painter places pages absolutely (one below the other); print them in normal flow,
+     one per sheet, keeping their own size. */
+  .ob-print-root .docx-page {
+    position: relative !important;
+    top: auto !important;
+    left: auto !important;
+    overflow: hidden;
+    box-shadow: none !important;
+    margin: 0 !important;
+    break-after: page;
+    page-break-after: always;
+    print-color-adjust: exact;
+    -webkit-print-color-adjust: exact;
+  }
+  .ob-print-root .docx-page:last-child {
+    break-after: auto;
+    page-break-after: auto;
+  }
+}
+

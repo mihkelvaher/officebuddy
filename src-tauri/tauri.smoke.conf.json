@@ -1,0 +1,16 @@
+{
+  "app": {
+    "windows": [
+      {
+        "title": "OfficeBuddy",
+        "width": 1280,
+        "height": 680,
+        "minWidth": 900,
+        "minHeight": 560,
+        "center": true,
+        "dragDropEnabled": true,
+        "backgroundThrottling": "disabled"
+      }
+    ]
+  }
+}

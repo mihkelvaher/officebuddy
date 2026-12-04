@@ -52,6 +52,13 @@ Paigalda .zip-failist…**, käivita OfficeBuddy uuesti ja vajuta **Ehita indeks
   OfficeBuddy seda ja read murduvad täpselt nagu Wordis. Microsoft pakub Aptost tasuta allalaadimiseks
   („Download Microsoft Aptos Fonts“); paigalda failid ja käivita OfficeBuddy uuesti. Ilma selleta
   kasutatakse Calibri-laadset asenduskirja, nagu vanemas Wordis.
+- **Printimine ja PDF:** Wordi failis vajuta **Prindi** (või **Cmd+P** / **Ctrl+P**). Avaneb arvuti
+  tavaline printimisaken. PDF-faili saamiseks vali seal **Salvesta PDF-ina** (Mac: vasakul all „PDF“ ›
+  „Salvesta PDF-ina“; Windows: printeriks „Microsoft Print to PDF“).
+- **Õigekiri:** valesti kirjutatud eestikeelsed sõnad saavad Wordi failides ja tekstimärkmetes punase
+  lainelise joone. **Paremklõps** sõnal näitab parandusi ning valikuid **Lisa sõnastikku** ja **Eira**.
+  Teises keeles teksti ei märgita. Vajab eesti keele täismoodulit (**Seaded › Keeled**); välja saab
+  lülitada: **Seaded › Üldine › Kontrolli eesti keele õigekirja**.
 
 ## 5. Küsi assistendilt
 
@@ -160,6 +167,13 @@ Install from .zip…**, restart OfficeBuddy and press **Rebuild index**.
   and lines break exactly as in Word. Microsoft offers Aptos as a free download ("Download Microsoft
   Aptos Fonts"); install the files and restart OfficeBuddy. Without it, a Calibri-like stand-in is used,
   as in older Word.
+- **Printing and PDF:** in a Word file press **Print** (or **Cmd+P** / **Ctrl+P**). Your computer's
+  normal print window opens. To get a PDF file choose **Save as PDF** there (Mac: "PDF" at the bottom
+  left › "Save as PDF"; Windows: the "Microsoft Print to PDF" printer).
+- **Spelling:** misspelled Estonian words get a red wavy line in Word files and text notes.
+  **Right-click** the word for corrections, **Add to dictionary** and **Ignore**. Text in other
+  languages is left alone. Needs the full Estonian module (**Settings › Languages**); turn it off under
+  **Settings › General › Check Estonian spelling**.
 
 ## 5. Asking the assistant
 

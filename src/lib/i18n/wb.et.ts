@@ -169,6 +169,8 @@ export const wbEt: Record<string, string> = {
   "editor.docx.style": "Lõigu stiil",
   "editor.docx.normal": "Tavaline tekst",
   "editor.docx.heading": "Pealkiri {n}",
+  "editor.docx.print": "Prindi või salvesta PDF-ina (Ctrl/Cmd+P)",
+  "editor.docx.printFailed": "Printimist ei õnnestunud avada",
   "editor.docx.bold": "Paks kiri",
   "editor.docx.italic": "Kaldkiri",
   "editor.docx.underline": "Allakriipsutus",

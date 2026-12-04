@@ -20,6 +20,8 @@
   import { docText, findFirst, planEdit, toParas, wordCount, type AccPoint, type Para } from "./docxText";
   import { readDocxParagraphs } from "./docxInspect";
   import { docxFonts } from "./docxFonts";
+  import { attachDocxSpell } from "./docxSpell";
+  import { printDocx } from "./docxPrint";
   import { fileMtime, isTooLarge, saveChecked } from "./fileSync";
   import TooLarge from "./TooLarge.svelte";
   import { i18n, t, tn } from "$lib/i18n";
@@ -116,6 +118,7 @@
         onFontError: (e) => console.warn("docx font", e),
       });
       editor = ed;
+      if (import.meta.env.DEV) (window as unknown as { __obDocxEditor?: unknown }).__obDocxEditor = ed;
       unsubs.push(
         ed.on("change", (c) => {
           if (c.source) return; // load / refresh / recovery
@@ -130,6 +133,7 @@
         ed.on("error", (e) => console.warn("docx editor", e)),
       );
       await opened(ed);
+      unsubs.push(attachDocxSpell(ed, host!)); // Estonian spell checking (docxSpell.ts)
       revision = savedRevision = 0;
       workspace.setDirty(tab.id, false);
     } catch (e) {
@@ -252,6 +256,27 @@
     editor.focus();
   }
 
+  // Print / save as PDF through the system print dialog (see docxPrint.ts).
+  let printing = $state(false);
+  async function print() {
+    if (!editor || !host || printing) return;
+    printing = true;
+    try {
+      await printDocx(editor, host, tab.name);
+    } catch (e) {
+      ui.error(t("editor.docx.printFailed"), e);
+    } finally {
+      printing = false;
+    }
+  }
+  function onKey(e: KeyboardEvent) {
+    if (!active || !editor) return;
+    if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "p") {
+      e.preventDefault();
+      print();
+    }
+  }
+
   onMount(() => {
     let unregister: (() => void) | null = null;
     load().then(() => {
@@ -276,6 +301,8 @@
 
 </script>
 
+
+<svelte:window onkeydown={onKey} />
 
 <div class="docx">
   <div class="toolbar" class:disabled={loading || !editor}>
@@ -329,6 +356,9 @@
       <Icon name="align-right" size={15} />
     </button>
     <span class="grow"></span>
+    <button class="tb" title={t("editor.docx.print")} disabled={!editor || printing} onclick={print}>
+      <Icon name="printer" size={15} />
+    </button>
     <button class="btn small" class:primary={tab.dirty} onclick={() => workspace.save(tab.path)} disabled={saving}>
       <Icon name="save" size={14} /> {t("common.save")}
     </button>

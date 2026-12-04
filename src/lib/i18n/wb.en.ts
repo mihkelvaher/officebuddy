@@ -169,6 +169,8 @@ export const wbEn: Record<string, string> = {
   "editor.docx.style": "Paragraph style",
   "editor.docx.normal": "Normal text",
   "editor.docx.heading": "Heading {n}",
+  "editor.docx.print": "Print or save as PDF (Ctrl/Cmd+P)",
+  "editor.docx.printFailed": "Couldn't open printing",
   "editor.docx.bold": "Bold",
   "editor.docx.italic": "Italic",
   "editor.docx.underline": "Underline",

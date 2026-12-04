@@ -28,6 +28,8 @@ export interface Settings {
   treeSort: "default" | "type" | "modified";
   showHidden: boolean;
   theme: "system" | "light" | "dark";
+  /** underline misspelled Estonian words in the editors (needs the Estonian language module) */
+  spellCheck: boolean;
 }
 export const getSettings = () => invoke<Settings>("get_settings");
 export const saveSettings = (settings: Settings) => invoke<void>("save_settings", { settings });
@@ -396,6 +398,32 @@ export const listLanguages = () => invoke<LanguageInfo[]>("list_languages");
 export const installLanguageModule = (path: string) => invoke<string>("install_language_module", { path });
 /** Debug helper for the settings page: shows how a text is normalized for search. */
 export const analyzeText = (text: string) => invoke<{ token: string; terms: string[] }[]>("analyze_text", { text });
+
+// ───────────────────────────── lang/spell.rs ─────────────────────────────
+export interface SpellStatus {
+  /** spell checking can run now (the Estonian language module is installed and turned on) */
+  available: boolean;
+  /** the user's on/off setting */
+  enabled: boolean;
+  /** languages that can be checked now, e.g. ["et"] */
+  languages: string[];
+  /** why it is not available */
+  reason: "languageOff" | "noModule" | null;
+}
+export interface SpellResult {
+  word: string;
+  ok: boolean;
+  /** best first; only when asked for (suggest = true) and the word is wrong */
+  suggestions: string[];
+}
+export const spellStatus = () => invoke<SpellStatus>("spell_status");
+/** Check up to 2000 distinct words. suggest = true also returns corrections (slower: one word at a time). */
+export const spellCheck = (lang: string, words: string[], suggest = false) =>
+  invoke<SpellResult[]>("spell_check", { lang, words, suggest });
+/** "Add to dictionary": stored in the data folder, accepted everywhere from now on. */
+export const spellAddWord = (word: string) => invoke<void>("spell_add_word", { word });
+export const spellRemoveWord = (word: string) => invoke<void>("spell_remove_word", { word });
+export const spellDictionary = () => invoke<string[]>("spell_dictionary");
 
 export type { UnlistenFn };
 

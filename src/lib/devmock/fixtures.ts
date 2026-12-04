@@ -160,6 +160,23 @@ export const PROJECT_PLAN = [
   "Budget: 18 000 € including hosting for the first year.",
   "Risks: the contract with Acme must be signed before development starts.",
 ];
+/** Estonian text with a few typos (spell-check demo; the mock speller knows these typos). */
+export const MEETING_ET = [
+  "Koosoleku protokoll",
+  "Koosolekl arutati järgmise aasta eelarvet ja uue kontori üürilepingut.",
+  "Otsustati, et raamatupidamisaruanne esitatakse hiljemalt märtsi lõpuks. Krijutatud otsus saadetakse kõigile osalejatele e-postiga.",
+  "Tanan kõiki osalejaid! Järgmine koosolek toimub Tallinnas.",
+  "The English summary of this meeting will be shared with our partners next week.",
+];
+const ESTONIAN_NOTES = `# Märkmed
+
+Homme tuleb helistada raamatupidajale ja kokuleppida uus tähtaeg.
+Arved on kaustas \`Arved/2026\` ja link on https://www.example.ee/arved.
+
+Ostunimekiri: piim, leib, kohv, õunad.
+
+This line is English and should not be underlined at all.
+`;
 const Q3_REPORT = [
   "Q3 report",
   "Revenue in the third quarter was 127 400 €, an increase of 14% from the previous quarter.",
@@ -209,6 +226,8 @@ export function buildFs(): Map<string, FsNode> {
   file(`${HOME}/Work/Project plan.docx`, { bin: "docx", paras: PROJECT_PLAN, size: 24_870, pictures: [{ entry: "word/media/image1.png", caption: "timeline chart diagram of project milestones graph" }] }, 5);
   file(`${HOME}/Work/Contract - Acme.pdf`, { bin: "pdf", paras: CONTRACT, size: 81_220 }, 12);
   file(`${HOME}/Work/clients.csv`, { text: clientsCsv }, 4);
+  file(`${HOME}/Work/Koosoleku protokoll.docx`, { bin: "docx", paras: MEETING_ET, size: 14_200 }, 3);
+  file(`${HOME}/Work/Märkmed.md`, { text: ESTONIAN_NOTES }, 3);
   file(`${HOME}/Work/Reports/Q3 report.docx`, { bin: "docx", paras: Q3_REPORT, size: 31_004 }, 40);
   file(`${HOME}/Work/Reports/Q3 summary.md`, { text: q3Summary }, 38);
   file(`${HOME}/Work/Reports/sales.csv`, { text: salesCsv }, 38);

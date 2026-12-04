@@ -2,6 +2,7 @@
 mod en;
 mod et;
 mod external;
+pub mod spell;
 
 use crate::{error::CmdResult, paths::DataPaths, state::AppState};
 use serde::Serialize;
@@ -24,6 +25,22 @@ pub trait LanguageModule: Send + Sync {
     fn query_terms(&self, token: &str) -> Vec<String> {
         self.terms(token)
     }
+    /// Whether `spell` works for this module (default: no spell checker).
+    fn can_spell(&self) -> bool {
+        false
+    }
+    /// Spelling of one word as written (case matters). `suggest` asks for corrections when
+    /// the word is wrong. None = no spell checker or an error.
+    fn spell(&self, _word: &str, _suggest: bool) -> Option<Spelling> {
+        None
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Spelling {
+    Correct,
+    /// Misspelled, with suggestions best first (empty when not asked for or none found).
+    Misspelled(Vec<String>),
 }
 
 fn builtins() -> [Box<dyn LanguageModule>; 2] {
@@ -49,6 +66,11 @@ impl LangRegistry {
             .map(|m| load_external(paths, m))
             .collect();
         Self { modules }
+    }
+
+    /// The enabled module for `code` if it can check spelling.
+    pub fn speller(&self, code: &str) -> Option<&dyn LanguageModule> {
+        self.modules.iter().find(|m| m.code() == code && m.can_spell()).map(|m| m.as_ref())
     }
 
     pub fn available() -> Vec<(&'static str, &'static str)> {

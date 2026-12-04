@@ -23,6 +23,7 @@ export const DEFAULT_SETTINGS: Settings = {
   treeSort: "default",
   showHidden: false,
   theme: "system",
+  spellCheck: true,
 };
 
 class SettingsStore {

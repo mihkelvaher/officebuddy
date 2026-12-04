@@ -45,6 +45,14 @@ fn data_dir(state: tauri::State<'_, Arc<AppState>>) -> String {
     state.paths.root.to_string_lossy().into_owned()
 }
 
+/// Open the system print dialog for the main window (the Word editor prepares print-only pages
+/// first). Both macOS and Windows offer "Save as PDF" there. `window.print()` does nothing in
+/// the macOS webview, so this goes through Tauri.
+#[tauri::command]
+fn print_window(window: tauri::WebviewWindow) -> error::CmdResult<()> {
+    window.print().map_err(|e| error::msg(format!("Printing is not available: {e}")).into())
+}
+
 /// Editor tells the backend which files are open (the assistant may only edit these).
 #[tauri::command]
 fn set_open_files(state: tauri::State<'_, Arc<AppState>>, paths: Vec<String>) {
@@ -184,6 +192,7 @@ pub fn run() {
             smoke_enabled,
             smoke_open_path,
             set_open_files,
+            print_window,
             fs_ops::list_dir,
             fs_ops::create_file,
             fs_ops::create_dir,
@@ -211,6 +220,11 @@ pub fn run() {
             lang::list_languages,
             lang::install_language_module,
             lang::analyze_text,
+            lang::spell::spell_status,
+            lang::spell::spell_check,
+            lang::spell::spell_add_word,
+            lang::spell::spell_remove_word,
+            lang::spell::spell_dictionary,
             indexer::commands::list_index_roots,
             indexer::commands::add_index_root,
             indexer::commands::remove_index_root,

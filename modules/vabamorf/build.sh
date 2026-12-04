@@ -86,7 +86,7 @@ cat > "$OUT/module.json" <<EOF
 {
   "code": "et",
   "name": "Estonian (Vabamorf)",
-  "description": "Finds Estonian words by their dictionary form (lemma) and compound parts, like “koosolekul” → “koosolek”.",
+  "description": "Finds Estonian words by their dictionary form (lemma) and compound parts, like “koosolekul” → “koosolek”, and checks Estonian spelling.",
   "quality": "full",
   "abi": 1,
   "library": "$LIB",

@@ -49,7 +49,7 @@ runtime status reports it as ready.
 | `fs_ops` | file tree listing, create/rename/move/copy/duplicate/trash, reveal, read/write files |
 | `extract` | text extraction per format → `Vec<Chunk>` with locators (page/sheet/slide) |
 | `imaging` | pictures for image search: size limits, decode → downscale → JPEG, pictures inside docx/pptx, thumbnails |
-| `lang` | language modules: normalization/stemming/lemmatization (`LanguageModule` trait), Estonian first |
+| `lang` | language modules: normalization/stemming/lemmatization (`LanguageModule` trait), Estonian first; `lang/spell.rs`: Estonian spell checking for the editors through the optional `ob_lang_spell` of the Vabamorf module (cached, user dictionary in `spelling-dictionary.json`) |
 | `indexer` | crawl roots, watch changes (notify), extract → chunk → FTS → embed, throttled background worker |
 | `search` | hybrid search: FTS5 BM25 (raw + normalized) + vector cosine (text and pictures), DigUp z-score fusion, snippets |
 | `llm` | hardware detection, model catalog/recommendations, downloads, `llama-server` sidecar lifecycle (lazy start, idle unload), embeddings + chat API |

@@ -62,6 +62,7 @@ let settings: Settings = {
   treeSort: "default",
   showHidden: false,
   theme: "system",
+  spellCheck: true,
 };
 let openFiles: string[] = [];
 
@@ -183,6 +184,13 @@ const glossary: GlossaryEntry[] = [
   { id: 2, term: "Acme", definition: "Our biggest client, bookkeeping contract since 2021", aliases: "Acme OÜ", createdAt: iso(8 * 86_400_000) },
 ];
 const VABAMORF = params.get("vabamorf") !== "0";
+const userDict = new Set<string>();
+const SPELL_TYPOS: Record<string, string[]> = {
+  koosolekl: ["koosolek", "koosolekul"],
+  krijutatud: ["kirjutatud"],
+  tanan: ["tänan", "tahan", "taban"],
+  kokuleppida: ["kokku leppida"],
+};
 const languages = LANGUAGES.map((l) => (l.code === "et" && VABAMORF ? { ...LANGUAGE_ET_FULL } : { ...l }));
 
 // ───────────────────────────── helpers ─────────────────────────────
@@ -979,6 +987,33 @@ const handlers: Record<string, (a: Args) => unknown> = {
   install_language_module: async () => { await new Promise((r) => setTimeout(r, 400)); return "et"; },
   list_languages: () =>
     languages.map((l) => ({ ...l, enabled: settings.languages.includes(l.code) })),
+  // lang/spell.rs: a tiny fake speller (the real one is Vabamorf). Knows a few typos; words
+  // that look English (w, th, c, y, q, x) are unknown, like for the real Estonian speller.
+  spell_status: () => ({
+    available: VABAMORF && settings.languages.includes("et"),
+    enabled: settings.spellCheck,
+    languages: VABAMORF && settings.languages.includes("et") ? ["et"] : [],
+    reason: !settings.languages.includes("et") ? "languageOff" : VABAMORF ? null : "noModule",
+  }),
+  spell_check: (a) => {
+    const uniq = [...new Set(a.words as string[])].slice(0, 2000);
+    return uniq.map((word) => {
+      const lower = word.toLowerCase();
+      const skip = !/^[\p{L}'’-]{2,}$/u.test(word) || word === word.toUpperCase() || userDict.has(word) || userDict.has(lower);
+      const typo = SPELL_TYPOS[lower];
+      const english = /w|th|c|y|q|x/i.test(word) && !/[õäöüšž]/i.test(word);
+      const ok = skip || (!typo && !english);
+      const suggestions = ok || !a.suggest ? [] : typo ?? [];
+      return { word, ok, suggestions };
+    });
+  },
+  spell_add_word: (a) => {
+    userDict.add(String(a.word).trim());
+  },
+  spell_remove_word: (a) => {
+    userDict.delete(String(a.word).trim());
+  },
+  spell_dictionary: () => [...userDict].sort(),
   analyze_text: (a) =>
     words(a.text).map((w) => ({ token: w, terms: [w.length > 5 ? w.slice(0, w.length - 2) : w] })),
 

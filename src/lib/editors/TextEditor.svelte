@@ -31,6 +31,7 @@
   import { isTooLarge, saveChecked } from "./fileSync";
   import { countOccurrences } from "./pmText";
   import TooLarge from "./TooLarge.svelte";
+  import { textSpell } from "./textSpell";
 
   let { tab, active }: { tab: EditorTab; active: boolean } = $props();
 
@@ -188,6 +189,8 @@
         }),
         theme,
         isProse ? Prec.highest(proseTheme) : [],
+        // Estonian spell checking in notes and Markdown (not in code / data files)
+        isProse ? textSpell({ markdown: isMd }) : [],
       ],
     });
     view = new EditorView({ state, parent: host! });

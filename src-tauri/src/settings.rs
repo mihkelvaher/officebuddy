@@ -38,6 +38,8 @@ pub struct Settings {
     pub tree_sort: String, // "default" | "type" | "modified"
     pub show_hidden: bool,
     pub theme: String, // "system" | "light" | "dark"
+    /// Underline misspelled Estonian words in the editors (needs the Estonian language module).
+    pub spell_check: bool,
 }
 
 impl Default for Settings {
@@ -61,6 +63,7 @@ impl Default for Settings {
             tree_sort: "default".into(),
             show_hidden: false,
             theme: "system".into(),
+            spell_check: true,
         }
     }
 }
