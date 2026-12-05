@@ -184,14 +184,18 @@ pub struct HistTurn {
 }
 
 impl HistTurn {
-    fn assistant_text(&self, with_tools: bool) -> String {
-        let mut s = String::new();
+    /// The user's message, followed by what the tools returned for it. The notes go on the user
+    /// side: written into the assistant's own messages, small models copy them into new answers.
+    fn user_text(&self, with_tools: bool) -> String {
+        let mut s = self.user.clone();
         if with_tools && !self.tool_notes.is_empty() {
-            s.push_str("(Tools used: ");
-            s.push_str(&self.tool_notes.join("; "));
-            s.push_str(")\n");
+            s.push_str("\n\n[Tool results you used for this answer:]\n");
+            s.push_str(&self.tool_notes.join("\n"));
         }
-        s.push_str(&self.assistant);
+        s
+    }
+    fn assistant_text(&self) -> String {
+        let mut s = self.assistant.clone();
         for n in &self.outcome_notes {
             s.push('\n');
             s.push_str(n);
@@ -199,8 +203,37 @@ impl HistTurn {
         s
     }
     fn len(&self, with_tools: bool) -> usize {
-        self.user.len() + self.assistant_text(with_tools).len()
+        self.user_text(with_tools).len() + self.assistant_text().len()
     }
+}
+
+/// Remove tool-call markup a model copied into its answer ("(Tools used: <tool_result:…>…)").
+pub fn strip_tool_markup(text: &str) -> String {
+    let mut s = text.to_string();
+    // whole "(Tools used: …)" blocks, up to the last closing tag of the block
+    while let Some(i) = s.find("(Tools used:") {
+        let rest = &s[i..];
+        let end = match rest.rfind("</tool_result:") {
+            Some(j) => {
+                let after = &rest[j..];
+                let close = after.find('>').map(|k| j + k + 1).unwrap_or(rest.len());
+                let tail = &rest[close..];
+                close + if tail.trim_start().starts_with(')') { tail.find(')').unwrap() + 1 } else { 0 }
+            }
+            None => rest.find(")\n").map(|k| k + 1).unwrap_or(rest.len()),
+        };
+        s.replace_range(i..i + end, "");
+    }
+    // stray <tool_result:…>…</tool_result:…> blocks
+    while let Some(i) = s.find("<tool_result:") {
+        let rest = &s[i..];
+        let end = match rest.find("</tool_result:") {
+            Some(j) => rest[j..].find('>').map(|k| j + k + 1).unwrap_or(rest.len()),
+            None => rest.find('>').map(|k| k + 1).unwrap_or(rest.len()),
+        };
+        s.replace_range(i..i + end, "");
+    }
+    s.trim_start().to_string()
 }
 
 /// Fit history into `budget` chars: first drop tool notes from the oldest turns, then drop whole
@@ -221,7 +254,7 @@ pub fn trim_history(turns: &[HistTurn], budget: usize) -> Vec<Value> {
     let mut out = Vec::new();
     for k in from..n {
         let t = &turns[k];
-        let (mut u, mut a) = (t.user.clone(), t.assistant_text(with_tools[k]));
+        let (mut u, mut a) = (t.user_text(with_tools[k]), t.assistant_text());
         if u.len() + a.len() > budget {
             let half = (budget / 2).max(200);
             u = truncate_chars(&u, half / 2);
@@ -460,6 +493,14 @@ mod tests {
     }
 
     #[test]
+    fn strips_copied_tool_markup() {
+        let leaked = "(Tools used: <tool_result:0d01c29a name=\"edit_file\">\nedit_file(path=\"/a.docx\") → Proposed 1 change(s).\n</tool_result:0d01c29a>)\nOlen parandanud grammatikat.";
+        assert_eq!(strip_tool_markup(leaked), "Olen parandanud grammatikat.");
+        assert_eq!(strip_tool_markup("Tere! <tool_result:ab name=\"x\">y</tool_result:ab> Valmis."), "Tere!  Valmis.");
+        assert_eq!(strip_tool_markup("Tavaline vastus (sulgudes)."), "Tavaline vastus (sulgudes).");
+    }
+
+    #[test]
     fn system_prompt_is_short() {
         // ~4 chars per token; keep well under 350 tokens without injected data
         assert!(system_message(None, None, None, "2026-01-01").len() < 350 * 4);
@@ -470,18 +511,19 @@ mod tests {
         let turns = vec![turn("q1", "a1", 3), turn("q2", "a2", 3), turn("q3", "a3", 1)];
         let all = trim_history(&turns, 100_000);
         assert_eq!(all.len(), 6);
-        assert!(all[1]["content"].as_str().unwrap().contains("Tools used"));
+        assert!(all[0]["content"].as_str().unwrap().contains("Tool results"));
+        assert!(!all[1]["content"].as_str().unwrap().contains("read_file"));
         // budget that fits all texts but only the newest tool notes
         let b = turns[2].len(true) + turns[0].len(false) + turns[1].len(false);
         let out = trim_history(&turns, b);
         assert_eq!(out.len(), 6);
-        assert!(!out[1]["content"].as_str().unwrap().contains("Tools used"));
-        assert!(!out[3]["content"].as_str().unwrap().contains("Tools used"));
-        assert!(out[5]["content"].as_str().unwrap().contains("Tools used"));
+        assert!(!out[0]["content"].as_str().unwrap().contains("Tool results"));
+        assert!(!out[2]["content"].as_str().unwrap().contains("Tool results"));
+        assert!(out[4]["content"].as_str().unwrap().contains("Tool results"));
         // tiny budget: oldest turns dropped, newest kept
         let out = trim_history(&turns, 5);
         assert_eq!(out.len(), 2);
-        assert_eq!(out[0]["content"], "q3");
+        assert!(out[0]["content"].as_str().unwrap().starts_with("q3"));
         // empty
         assert!(trim_history(&[], 100).is_empty());
     }

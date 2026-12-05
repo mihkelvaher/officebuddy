@@ -12,7 +12,7 @@
 
   /** Copy the message: formatted (pastes into Word / email with headings and lists) and plain. */
   async function copy() {
-    const text = message.content ?? "";
+    const text = message.role === "assistant" ? answer : (message.content ?? "");
     if (!text) return;
     try {
       if (message.role === "assistant" && typeof ClipboardItem !== "undefined") {
@@ -33,6 +33,13 @@
       console.warn("copy failed", e);
     }
   }
+  // Older answers may hold tool-result markup the model copied ("(Tools used: <tool_result:…>…)").
+  const answer = $derived(
+    (message.content ?? "")
+      .replace(/\(Tools used:[\s\S]*<\/tool_result:[^>]*>\s*\)?\s*/g, "")
+      .replace(/<tool_result:[^>]*>[\s\S]*?<\/tool_result:[^>]*>/g, "")
+      .trimStart(),
+  );
   const thinking = $derived(!!message.streaming && !message.content && !(message.toolCalls?.length));
 </script>
 
@@ -73,7 +80,7 @@
       </div>
     {/if}
     {#if message.content}
-      <div class="selectable"><Markdown text={message.content} streaming={message.streaming} /></div>
+      <div class="selectable"><Markdown text={answer} streaming={message.streaming} /></div>
       {#if !message.streaming}
         <div class="msg-actions">
           <button class="copy" onclick={copy} title={copied ? t("chat.copied") : t("chat.copy")} aria-label={t("chat.copy")}>

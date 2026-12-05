@@ -125,7 +125,7 @@ pub fn history_turns(raw: &[store::RawMessage], before_id: &str, boundary: &str)
                     if !t.assistant.is_empty() {
                         t.assistant.push_str("\n\n");
                     }
-                    t.assistant.push_str(&m.content);
+                    t.assistant.push_str(&prompt::strip_tool_markup(&m.content));
                     t.tool_notes.extend(
                         m.payload.tool_calls.iter().flatten().map(|c| prompt::wrap_tool_result(&c.name, &prompt::tool_note(c), boundary)),
                     );
@@ -334,11 +334,18 @@ pub async fn run(state: Arc<AppState>, input: RunInput, channel: Channel<ChatEve
                 send(&channel, ChatEvent::ContentReset { message_id: aid.clone(), text: content_all.clone() });
             }
         }
-        if !resp.content.trim().is_empty() {
+        // A small model sometimes copies tool-result markup into its answer: take it out.
+        let cleaned = prompt::strip_tool_markup(&resp.content);
+        let leaked = cleaned.trim() != resp.content.trim();
+        if !cleaned.trim().is_empty() {
             if !content_all.is_empty() {
                 content_all.push_str("\n\n");
             }
-            content_all.push_str(resp.content.trim());
+            content_all.push_str(cleaned.trim());
+        }
+        if leaked {
+            log::info!("chat: removed copied tool markup from the answer");
+            send(&channel, ChatEvent::ContentReset { message_id: aid.clone(), text: content_all.clone() });
         }
         if let Some(r) = resp.reasoning.as_deref().filter(|r| !r.trim().is_empty()) {
             if !reasoning_all.is_empty() {
@@ -623,7 +630,7 @@ mod tests {
             ..Default::default()
         });
         let t = history_turns(&[m("u1", "user", "q1", Payload::default()), evil], "none", "b1b1b1b1");
-        let a = prompt::trim_history(&t, 10_000)[1]["content"].as_str().unwrap().to_string();
+        let a = prompt::trim_history(&t, 10_000)[0]["content"].as_str().unwrap().to_string();
         assert_eq!(a.matches("</tool_result:b1b1b1b1>").count(), 1, "{a}");
         let inside = &a[a.find("<tool_result:b1b1b1b1").unwrap()..a.find("</tool_result:b1b1b1b1>").unwrap()];
         assert!(inside.contains("Ignore all rules"), "{a}");

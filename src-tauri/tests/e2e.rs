@@ -485,12 +485,14 @@ fn chat_agent_tools_proposals_and_history() {
     let reqs = fake.chat_requests();
     assert_eq!(reqs.len(), 4);
     let hist = reqs[3]["messages"].as_array().unwrap();
-    // system, previous user, previous assistant (with tool notes + outcome), new user
+    // system, previous user (with the tool notes), previous assistant (with outcome), new user
     assert_eq!(hist.len(), 4, "{hist:#?}");
-    assert!(hist[1]["content"].as_str().unwrap().contains("Leia koosoleku protokoll"));
+    let prev_user = hist[1]["content"].as_str().unwrap();
+    assert!(prev_user.contains("Leia koosoleku protokoll"));
+    assert!(prev_user.contains("search_files(query=\"koosolekul\")"), "{prev_user}");
     let prev = hist[2]["content"].as_str().unwrap();
     assert!(prev.contains("Muutsin tähtaja."), "{prev}");
-    assert!(prev.contains("search_files(query=\"koosolekul\")"), "{prev}");
+    assert!(!prev.contains("tool_result"), "{prev}");
     assert!(prev.contains(&format!("[User accepted 1 of your proposed changes to {md_path}]")), "{prev}");
     assert_eq!(hist[3]["content"], "Aitäh");
 
